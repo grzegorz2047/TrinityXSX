@@ -957,6 +957,14 @@ impl Menu {
             library::check_install_space_bytes(&inst.install_parent, inst.required_free_bytes())
         {
             let gib = 1024.0 * 1024.0 * 1024.0;
+            eprintln!(
+                "TrinityXSX: install refused '{}' [{}]: need {:.2} GiB, available {:.2} GiB at {}",
+                inst.display_name,
+                inst.kind.badge(),
+                (needed as f64) / gib,
+                (free as f64) / gib,
+                inst.install_parent.display()
+            );
             self.status = format!(
                 "{}: {} {:.2} GiB, {} {:.2} GiB",
                 tr(lang, "Not enough free space"),
@@ -972,6 +980,16 @@ impl Menu {
         let total = Arc::new(AtomicU64::new(initial_total.max(1)));
         let result = Arc::new(Mutex::new(None));
 
+        println!(
+            "TrinityXSX: installing '{}' [{}] ({}) -> {} (delete_after={}, generate_config={})",
+            inst.display_name,
+            inst.kind.badge(),
+            format_bytes_human(inst.total_bytes),
+            inst.install_parent.join(&inst.slug).display(),
+            opts.delete_after,
+            opts.generate_config
+        );
+
         let done_bg = Arc::clone(&done);
         let total_bg = Arc::clone(&total);
         let res_bg = Arc::clone(&result);
@@ -979,14 +997,27 @@ impl Menu {
         let inst_lbl = tr(lang, "Installed");
         let ext_lbl = tr(lang, "Extracted");
         std::thread::spawn(move || {
-            let outcome = library_gog::install_package(&inst, opts, done_bg, total_bg).map(|res| {
-                let msg = if let Some(note) = res.note {
-                    format!("{ext_lbl}: {} [{}] — {}", res.display_name, res.badge, tr(lang, note))
-                } else {
-                    format!("{inst_lbl}: {} [{}]", res.display_name, res.badge)
-                };
-                (msg, res.identity)
-            });
+            let outcome =
+                library_gog::install_package(&inst, opts, Arc::clone(&done_bg), Arc::clone(&total_bg)).map(|res| {
+                    let msg = if let Some(note) = res.note {
+                        format!("{ext_lbl}: {} [{}] — {}", res.display_name, res.badge, tr(lang, note))
+                    } else {
+                        format!("{inst_lbl}: {} [{}]", res.display_name, res.badge)
+                    };
+                    println!("TrinityXSX: install ok: {msg}");
+                    (msg, res.identity)
+                });
+            if let Err(ref err) = outcome {
+                let d = done_bg.load(Ordering::Relaxed);
+                let t = total_bg.load(Ordering::Relaxed);
+                eprintln!(
+                    "TrinityXSX: install failed '{}' [{}] at {}/{} bytes: {err}",
+                    inst.display_name,
+                    inst.kind.badge(),
+                    d,
+                    t
+                );
+            }
             if let Ok(mut guard) = res_bg.lock() {
                 *guard = Some(outcome);
             }
