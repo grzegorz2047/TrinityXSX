@@ -90,13 +90,56 @@ struct LaunchPreview {
     is_pc: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum LibraryFilter {
+    #[default]
+    All,
+    XboxSeries,
+    PcGog,
+    Favorites,
+}
+
+impl LibraryFilter {
+    const ALL: [LibraryFilter; 4] =
+        [LibraryFilter::All, LibraryFilter::XboxSeries, LibraryFilter::PcGog, LibraryFilter::Favorites];
+
+    fn next(self) -> Self {
+        match self {
+            LibraryFilter::All => LibraryFilter::XboxSeries,
+            LibraryFilter::XboxSeries => LibraryFilter::PcGog,
+            LibraryFilter::PcGog => LibraryFilter::Favorites,
+            LibraryFilter::Favorites => LibraryFilter::All,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            LibraryFilter::All => LibraryFilter::Favorites,
+            LibraryFilter::XboxSeries => LibraryFilter::All,
+            LibraryFilter::PcGog => LibraryFilter::XboxSeries,
+            LibraryFilter::Favorites => LibraryFilter::PcGog,
+        }
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            LibraryFilter::All => "All",
+            LibraryFilter::XboxSeries => "Xbox Series",
+            LibraryFilter::PcGog => "PC / GOG",
+            LibraryFilter::Favorites => "Favorites",
+        }
+    }
+}
+
+type InstallOutcome = Result<(String, String), String>;
+
 struct InstallJob {
     game_name: String,
     done: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     started: Instant,
     last_paint: Instant,
-    result: Arc<Mutex<Option<Result<String, String>>>>,
+    result: Arc<Mutex<Option<InstallOutcome>>>,
 }
 
 fn format_install_eta(done: u64, total: u64, elapsed_secs: f64, lang: Lang) -> String {
@@ -139,6 +182,11 @@ struct Menu {
     app_row: usize,
     paths: Vec<String>,
     catalog: Catalog,
+    /// Per-game cached platform info (same order as `catalog.games`).
+    game_is_pc: Vec<bool>,
+    game_badges: Vec<&'static str>,
+    filter: LibraryFilter,
+    pending_select_identity: Option<String>,
     folder_sig: u64,
     watch_ticks: u16,
     screen: Screen,
@@ -204,15 +252,62 @@ fn wrap_down(index: usize, len: usize) -> usize {
 }
 
 impl Menu {
+    fn is_game_pc(&self, catalog_idx: usize) -> bool {
+        self.game_is_pc.get(catalog_idx).copied().unwrap_or(false)
+    }
+
+    fn game_badge(&self, catalog_idx: usize) -> &'static str {
+        self.game_badges.get(catalog_idx).copied().unwrap_or("XSX")
+    }
+
+    fn rebuild_platform_cache(&mut self) {
+        self.game_is_pc.clear();
+        self.game_badges.clear();
+        for game in &self.catalog.games {
+            let exe = library::resolve_game_executable(game, &self.ui);
+            let kind = library_gog::detect_pe_kind(&exe);
+            self.game_is_pc.push(!matches!(kind, PeLaunchKind::XboxSeries));
+            self.game_badges.push(kind.badge());
+        }
+    }
+
+    fn filtered_indices(&self) -> Vec<usize> {
+        self.catalog
+            .games
+            .iter()
+            .enumerate()
+            .filter(|(idx, game)| match self.filter {
+                LibraryFilter::All => true,
+                LibraryFilter::XboxSeries => !self.is_game_pc(*idx),
+                LibraryFilter::PcGog => self.is_game_pc(*idx),
+                LibraryFilter::Favorites => self.ui.is_favorite(&game.identity),
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    fn selected_game_index(&self) -> Option<usize> {
+        self.filtered_indices().get(self.selected).copied()
+    }
+
+    fn selected_game(&self) -> Option<&library::Game> {
+        self.selected_game_index().and_then(|idx| self.catalog.games.get(idx))
+    }
+
+    fn select_by_executable(&mut self, exe: Option<&PathBuf>) {
+        let visible = self.filtered_indices();
+        self.selected = exe
+            .and_then(|path| {
+                visible.iter().position(|&idx| self.catalog.games.get(idx).is_some_and(|g| &g.executable == path))
+            })
+            .unwrap_or(0);
+    }
+
     fn scan(&mut self) {
         // the cache may have been cleared from the Web Companion: count it again when shown
         self.preview_shader_cache = None;
-        let before = self
-            .catalog
-            .games
-            .get(self.selected)
-            .map(|game| game.executable.clone())
-            .or_else(library::read_last_launched_game);
+        let pending_id = self.pending_select_identity.take();
+        let before = self.selected_game().map(|game| game.executable.clone()).or_else(library::read_last_launched_game);
         self.paths = library::read_paths(&self.paths_file).unwrap_or_else(|| self.paths.clone());
         self.ui = library::load_ui_settings(&self.ui_file);
         self.framegen = library::read_framegen_setting(&self.profile_file);
@@ -223,13 +318,24 @@ impl Menu {
         self.storage_line = library::format_storage_line(&library::storage_space_summary());
         self.catalog = library::scan_paths(&self.paths);
         self.ui.sort_games(&mut self.catalog.games);
+        self.rebuild_platform_cache();
         self.installers = library_gog::scan_gog_installers(&self.paths);
         if !self.installers.is_empty() && self.installer_row >= self.installers.len() {
             self.installer_row = self.installers.len() - 1;
         }
         self.folder_sig = library::folders_signature(&self.paths);
-        self.selected =
-            before.and_then(|path| self.catalog.games.iter().position(|game| game.executable == path)).unwrap_or(0);
+        if let Some(id) = pending_id {
+            let visible = self.filtered_indices();
+            if let Some(pos) =
+                visible.iter().position(|&idx| self.catalog.games.get(idx).is_some_and(|g| g.identity == id))
+            {
+                self.selected = pos;
+            } else {
+                self.select_by_executable(before.as_ref());
+            }
+        } else {
+            self.select_by_executable(before.as_ref());
+        }
         if !self.paths.is_empty() && self.path_row >= self.paths.len() {
             self.path_row = self.paths.len() - 1;
         }
@@ -245,18 +351,23 @@ impl Menu {
     }
 
     fn resort_keeping_selection(&mut self) {
-        let current = self.catalog.games.get(self.selected).map(|g| g.executable.clone());
+        let current = self.selected_game().map(|g| g.executable.clone());
         self.ui.sort_games(&mut self.catalog.games);
-        self.selected =
-            current.and_then(|path| self.catalog.games.iter().position(|g| g.executable == path)).unwrap_or(0);
+        self.rebuild_platform_cache();
+        self.select_by_executable(current.as_ref());
         self.preview_key = None;
         self.refresh_preview();
     }
 
     fn cache_visible_covers(&mut self) {
-        let first = scroll_window(self.selected, self.catalog.games.len(), GAME_ROWS);
-        let paths: Vec<PathBuf> =
-            self.catalog.games.iter().skip(first).take(GAME_ROWS).filter_map(|g| g.logo.clone()).collect();
+        let visible = self.filtered_indices();
+        let first = scroll_window(self.selected, visible.len(), GAME_ROWS);
+        let paths: Vec<PathBuf> = visible
+            .iter()
+            .skip(first)
+            .take(GAME_ROWS)
+            .filter_map(|&idx| self.catalog.games.get(idx).and_then(|g| g.logo.clone()))
+            .collect();
         for path in paths {
             self.cover_cache.load(&path, CARD_BG_RGB);
         }
@@ -264,14 +375,14 @@ impl Menu {
 
     fn refresh_preview(&mut self) {
         self.cache_visible_covers();
-        let Some(game) = self.catalog.games.get(self.selected) else {
+        let Some(game) = self.selected_game().cloned() else {
             self.preview_key = None;
             self.preview_pc_exes.clear();
             self.preview_has_custom_cfg = false;
             self.preview_saves = (0, 0);
             return;
         };
-        let active_exe = library::resolve_game_executable(game, &self.ui);
+        let active_exe = library::resolve_game_executable(&game, &self.ui);
         if self.preview_key.as_ref() == Some(&active_exe) {
             return;
         }
@@ -279,7 +390,7 @@ impl Menu {
         if let Some(path) = &game.logo {
             self.cover_cache.load(path, CARD_BG_RGB);
         }
-        let (_, has_cfg) = library::load_game_config(game);
+        let (_, has_cfg) = library::load_game_config(&game);
         self.preview_pe_kind = library_gog::detect_pe_kind(&active_exe);
         self.preview_pc_exes = if self.is_pc_preview() {
             let mut exes = library_gog::find_pc_executables(&game.root_dir);
@@ -294,7 +405,7 @@ impl Menu {
             Vec::new()
         };
         self.preview_has_custom_cfg = has_cfg;
-        self.preview_saves = library::saves_summary(game);
+        self.preview_saves = library::saves_summary(&game);
     }
 
     fn is_pc_preview(&self) -> bool {
@@ -314,7 +425,7 @@ impl Menu {
     }
 
     fn open_game_settings(&mut self) {
-        let Some(game) = self.catalog.games.get(self.selected) else { return };
+        let Some(game) = self.selected_game() else { return };
         let (cfg, _) = library::load_game_config(game);
         self.settings_cfg = cfg;
         self.settings_row = 0;
@@ -342,9 +453,9 @@ impl Menu {
             match self.settings_row {
                 2 => {
                     if self.preview_pc_exes.len() > 1 {
-                        if let Some(game) = self.catalog.games.get(self.selected) {
+                        if let Some(game) = self.selected_game().cloned() {
                             let id = game.identity.clone();
-                            let active_exe = library::resolve_game_executable(game, &self.ui);
+                            let active_exe = library::resolve_game_executable(&game, &self.ui);
                             let active_rel = active_exe
                                 .strip_prefix(&game.root_dir)
                                 .map(|p| p.to_string_lossy().replace('/', "\\"))
@@ -369,6 +480,7 @@ impl Menu {
                             };
                             self.ui.set_pc_executable(&id, override_val);
                             let _ = library::save_ui_settings(&self.ui_file, &self.ui);
+                            self.rebuild_platform_cache();
                             self.preview_key = None;
                             self.refresh_preview();
                             self.status = format!("{}: {chosen_rel}", tr(lang, "Executable"));
@@ -376,7 +488,7 @@ impl Menu {
                     }
                 }
                 3 => {
-                    if let Some(game) = self.catalog.games.get(self.selected) {
+                    if let Some(game) = self.selected_game() {
                         let id = game.identity.clone();
                         let cur = self.ui.pc_input_mode(&id);
                         let next = if forward { cur.next() } else { cur.prev() };
@@ -426,9 +538,9 @@ impl Menu {
                 // Compatibility preset
                 let presets = library::NAMED_PRESETS;
                 self.settings_preset = step(self.settings_preset, presets.len());
-                if let Some(game) = self.catalog.games.get(self.selected) {
+                if let Some(game) = self.selected_game().cloned() {
                     let preset = presets[self.settings_preset];
-                    self.settings_cfg = library::apply_named_preset(game, &self.settings_cfg, preset.id);
+                    self.settings_cfg = library::apply_named_preset(&game, &self.settings_cfg, preset.id);
                 }
             }
             1 => {
@@ -538,8 +650,8 @@ impl Menu {
             _ => {}
         }
 
-        if let Some(game) = self.catalog.games.get(self.selected) {
-            match library::save_game_config(game, &self.settings_cfg) {
+        if let Some(game) = self.selected_game().cloned() {
+            match library::save_game_config(&game, &self.settings_cfg) {
                 Ok(()) => {
                     self.preview_has_custom_cfg = true;
                     self.status = format!("{}: {}", tr(self.ui.language, "Saved settings"), game.name);
@@ -574,9 +686,7 @@ impl Menu {
                 }
                 1 => {
                     let compat = self
-                        .catalog
-                        .games
-                        .get(self.selected)
+                        .selected_game()
                         .and_then(|g| library::lookup_tested_preset_label(&g.title_id, &g.identity))
                         .map(|s| s.to_owned())
                         .unwrap_or_else(|| t("Automatic PC/GOG profile").to_owned());
@@ -587,7 +697,7 @@ impl Menu {
                     )
                 }
                 2 => {
-                    let value = if let Some(game) = self.catalog.games.get(self.selected) {
+                    let value = if let Some(game) = self.selected_game() {
                         let active_exe = library::resolve_game_executable(game, &self.ui);
                         let rel = active_exe
                             .strip_prefix(&game.root_dir)
@@ -620,12 +730,8 @@ impl Menu {
                         PeLaunchKind::PcNative { has_gamepad_api, .. } => has_gamepad_api,
                         PeLaunchKind::XboxSeries => true,
                     };
-                    let mode = self
-                        .catalog
-                        .games
-                        .get(self.selected)
-                        .map(|g| self.ui.pc_input_mode(&g.identity))
-                        .unwrap_or(PcInputMode::Auto);
+                    let mode =
+                        self.selected_game().map(|g| self.ui.pc_input_mode(&g.identity)).unwrap_or(PcInputMode::Auto);
                     let value = match mode {
                         PcInputMode::Auto => {
                             let resolved = if has_gamepad_api { t("Gamepad") } else { t("Mouse + WASD") };
@@ -665,7 +771,7 @@ impl Menu {
                     .copied()
                     .unwrap_or(library::NAMED_PRESETS[0]);
                 let label = if self.settings_preset == 0 {
-                    if let Some(game) = self.catalog.games.get(self.selected) {
+                    if let Some(game) = self.selected_game() {
                         if let Some(known) = library::lookup_tested_preset_label(&game.title_id, &game.identity) {
                             known.to_string()
                         } else {
@@ -827,6 +933,19 @@ impl Menu {
         let Some(inst) = self.installers.get(self.installer_row).cloned() else {
             return;
         };
+        let lang = self.ui.language;
+        if let Err((needed, free)) = library::check_install_space(&inst.install_parent, inst.total_bytes) {
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            self.status = format!(
+                "{}: {} {:.2} GiB, {} {:.2} GiB",
+                tr(lang, "Not enough free space"),
+                tr(lang, "need"),
+                (needed as f64) / gib,
+                tr(lang, "available"),
+                (free as f64) / gib
+            );
+            return;
+        }
         let dest_dir = inst.install_parent.join(&inst.slug);
         let done = Arc::new(AtomicU64::new(0));
         let total = Arc::new(AtomicU64::new(inst.total_bytes.max(1)));
@@ -838,7 +957,6 @@ impl Menu {
         let res_bg = Arc::clone(&result);
         let fallback_name = inst.display_name.clone();
         let game_name = inst.display_name.clone();
-        let lang = self.ui.language;
         let inst_lbl = tr(lang, "Installed");
         std::thread::spawn(move || {
             let outcome = library_gog::extract_gog_installer_in_process(&inst.setup_exe, &dest_dir, done_bg, total_bg)
@@ -847,7 +965,8 @@ impl Menu {
                     if delete_after {
                         let _ = inst.remove_installer_files();
                     }
-                    format!("{inst_lbl}: {} [{}]", fin.name, fin.pe_kind.badge())
+                    let msg = format!("{inst_lbl}: {} [{}]", fin.name, fin.pe_kind.badge());
+                    (msg, fin.identity)
                 });
             if let Ok(mut guard) = res_bg.lock() {
                 *guard = Some(outcome);
@@ -869,7 +988,11 @@ impl Menu {
             self.install_job = None;
             let lang = self.ui.language;
             match outcome {
-                Ok(msg) => {
+                Ok((msg, installed_id)) => {
+                    if matches!(self.filter, LibraryFilter::XboxSeries | LibraryFilter::Favorites) {
+                        self.filter = LibraryFilter::All;
+                    }
+                    self.pending_select_identity = Some(installed_id);
                     self.scan();
                     self.status = format!("{msg}  ·  {}", tr(lang, "Press Circle to return and play"));
                 }
@@ -1142,7 +1265,7 @@ impl Menu {
             self.screen = Screen::AppSettings;
             return false;
         }
-        if buttons & R1 != 0 && !self.catalog.games.is_empty() {
+        if buttons & R1 != 0 && self.selected_game().is_some() {
             self.crash_banner = None;
             self.open_game_settings();
             return false;
@@ -1160,7 +1283,7 @@ impl Menu {
             };
         }
         if buttons & L2 != 0 {
-            if let Some(game) = self.catalog.games.get(self.selected) {
+            if let Some(game) = self.selected_game().cloned() {
                 let id = game.identity.clone();
                 let name = game.name.clone();
                 let fav = self.ui.toggle_favorite(&id);
@@ -1170,27 +1293,37 @@ impl Menu {
                 self.status = format!("{verb}: {name}");
             }
         }
-        if buttons & (R2 | RIGHT | LEFT) != 0 {
-            self.ui.sort_mode = if (buttons & LEFT) != 0 { self.ui.sort_mode.prev() } else { self.ui.sort_mode.next() };
+        if buttons & (LEFT | RIGHT) != 0 {
+            let current = self.selected_game().map(|g| g.executable.clone());
+            self.filter = if (buttons & LEFT) != 0 { self.filter.prev() } else { self.filter.next() };
+            self.select_by_executable(current.as_ref());
+            self.preview_key = None;
+            self.refresh_preview();
+            self.status =
+                format!("{}: {}", tr(self.ui.language, "Filter"), tr(self.ui.language, self.filter.label_key()));
+        }
+        if buttons & R2 != 0 {
+            self.ui.sort_mode = self.ui.sort_mode.next();
             let _ = library::save_ui_settings(&self.ui_file, &self.ui);
             self.resort_keeping_selection();
             self.status = tr(self.ui.language, self.ui.sort_mode.label_key()).into();
         }
+        let visible_len = self.filtered_indices().len();
         if buttons & UP != 0 {
-            self.selected = wrap_up(self.selected, self.catalog.games.len());
+            self.selected = wrap_up(self.selected, visible_len);
             self.refresh_preview();
         }
         if buttons & DOWN != 0 {
-            self.selected = wrap_down(self.selected, self.catalog.games.len());
+            self.selected = wrap_down(self.selected, visible_len);
             self.refresh_preview();
         }
         if buttons & CROSS != 0 {
-            if let Some(game) = self.catalog.games.get(self.selected) {
-                let exe = library::resolve_game_executable(game, &self.ui);
+            if let Some(game) = self.selected_game().cloned() {
+                let exe = library::resolve_game_executable(&game, &self.ui);
                 let name = game.name.clone();
                 let id = game.identity.clone();
                 let logo = game.logo.clone();
-                let mut effective_game = game.clone();
+                let mut effective_game = game;
                 effective_game.executable = exe.clone();
                 match library::prepare_with_profile(&effective_game, self.ui.current_profile()) {
                     Ok(()) => {
@@ -1232,8 +1365,14 @@ impl Menu {
                     }
                     Err(error) => self.status = format!("Cannot start game: {error}"),
                 }
-            } else {
-                self.open_browser(None);
+            } else if self.catalog.games.is_empty() {
+                if self.pending_installers_count() > 0 {
+                    self.installers = library_gog::scan_gog_installers(&self.paths);
+                    self.status.clear();
+                    self.screen = Screen::Installers;
+                } else {
+                    self.open_browser(None);
+                }
             }
         }
         false
@@ -1266,8 +1405,8 @@ impl Menu {
             ) {
                 return false;
             }
-            if let Some(game) = self.catalog.games.get(self.selected) {
-                match library::reset_game_config(game) {
+            if let Some(game) = self.selected_game().cloned() {
+                match library::reset_game_config(&game) {
                     Ok(preset) => {
                         self.settings_cfg = preset;
                         self.preview_has_custom_cfg = true;
@@ -1760,6 +1899,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
         Screen::Library => {
             let active = menu.catalog.folders.iter().filter(|f| f.available).count();
             let sort_label = t(menu.ui.sort_mode.label_key());
+            let visible = menu.filtered_indices();
             text(dc, "TrinityXSX", region(left, 56, right - scale(740), 80), scale(62), 700, snow);
             let pending = menu.pending_installers_count();
             let installer_note = if pending > 0 {
@@ -1769,31 +1909,89 @@ unsafe fn paint(window: HWND, menu: &Menu) {
             } else {
                 String::new()
             };
-            let games_lbl = count_noun(lang, menu.catalog.games.len(), "game", "games", "gra", "gry", "gier");
+            let games_lbl = count_noun(lang, visible.len(), "game", "games", "gra", "gry", "gier");
             let folders_lbl = format!("{active}/{} {}", menu.catalog.folders.len(), t("folders"));
-            let header_sub = if menu.catalog.games.len() > GAME_ROWS {
+            let header_sub = if visible.len() > GAME_ROWS {
                 format!(
                     "{games_lbl}  ·  {folders_lbl}  ·  {sort_label}  ·  {} / {}{installer_note}",
                     menu.selected + 1,
-                    menu.catalog.games.len()
+                    visible.len()
                 )
             } else {
                 format!("{games_lbl}  ·  {folders_lbl}  ·  {sort_label}{installer_note}")
             };
-            text(dc, &header_sub, region(left, 142, right, 44), scale(26), 400, mint);
+
+            // Filter pills on the right of the subtitle row (when games exist)
+            let filter_strip_w = scale(520);
+            let sub_right = if menu.catalog.games.is_empty() { right } else { right - filter_strip_w };
+            text(dc, &header_sub, region(left, 142, sub_right, 44), scale(25), 400, mint);
+            if !menu.catalog.games.is_empty() {
+                let pill_y = scale(140);
+                let pill_h = scale(36);
+                let pill_gap = scale(8);
+                let pill_font = scale(19);
+                let mut widths = [0i32; 4];
+                let mut total_w = 0i32;
+                for (i, &f) in LibraryFilter::ALL.iter().enumerate() {
+                    let lbl = t(f.label_key());
+                    let w = measure_text_w(dc, lbl, pill_font, 600) + scale(24);
+                    widths[i] = w;
+                    total_w += w + if i > 0 { pill_gap } else { 0 };
+                }
+                let mut px = right - total_w;
+                let dark_text = rgb(14, 23, 29);
+                for (i, &f) in LibraryFilter::ALL.iter().enumerate() {
+                    let is_active = f == menu.filter;
+                    let w = widths[i];
+                    let r = RECT { left: px, top: pill_y, right: px + w, bottom: pill_y + pill_h };
+                    fill(dc, r, if is_active { mint } else { card_bg });
+                    text_aligned(
+                        dc,
+                        t(f.label_key()),
+                        r,
+                        pill_font,
+                        if is_active { 700 } else { 500 },
+                        if is_active { dark_text } else { muted },
+                        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                    );
+                    px += w + pill_gap;
+                }
+            }
 
             if menu.catalog.games.is_empty() {
-                text(dc, t("No Xbox Series games found"), region(left, 290, right, 60), scale(40), 600, snow);
+                text(dc, t("No games found"), region(left, 250, right, 60), scale(40), 600, snow);
+                if pending > 0 {
+                    fill(dc, region(left, 326, right, 78), card_sel);
+                    fill(dc, region(left, 326, left + scale(6), 78), mint);
+                    let cnt = count_noun(
+                        lang,
+                        pending,
+                        "installer",
+                        "installers",
+                        "instalator",
+                        "instalatory",
+                        "instalatorów",
+                    );
+                    text(
+                        dc,
+                        &format!("{cnt}: {}", t("GOG installers ready — press OPTIONS to install")),
+                        region(left + scale(24), 344, right - scale(20), 42),
+                        scale(26),
+                        700,
+                        snow,
+                    );
+                }
+                let base_y = if pending > 0 { 428 } else { 334 };
                 text(
                     dc,
                     t("Press Square to add game folders (e.g. /mnt/ext1/xboxseries or USB), or copy games into:"),
-                    region(left, 364, right, 42),
+                    region(left, base_y, right, 42),
                     scale(24),
                     400,
                     muted,
                 );
                 for (idx, folder) in menu.catalog.folders.iter().take(4).enumerate() {
-                    let y = 426 + (idx as i32) * 44;
+                    let y = base_y + 56 + (idx as i32) * 44;
                     let badge = t(if folder.available { "Available" } else { "Not found" });
                     let color = if folder.available { mint } else { muted };
                     text(
@@ -1808,20 +2006,40 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                 text(
                     dc,
                     t("Press X or Square to open Game folders  ·  Press L1 for Phone/PC Web Companion"),
-                    region(left, 630, right, 44),
+                    region(left, 680, right, 44),
                     scale(24),
                     600,
                     snow,
+                );
+            } else if visible.is_empty() {
+                fill(dc, region(left, 260, right, 210), panel_bg);
+                fill(dc, region(left, 260, right, 4), mint);
+                text(
+                    dc,
+                    &format!("{}: {}", t("No games match filter"), t(menu.filter.label_key())),
+                    region(left + scale(32), 306, right - scale(32), 48),
+                    scale(34),
+                    700,
+                    snow,
+                );
+                text(
+                    dc,
+                    t("Press Left/Right to change filter"),
+                    region(left + scale(32), 372, right - scale(32), 40),
+                    scale(24),
+                    400,
+                    mint,
                 );
             } else {
                 // Split layout: left game list (62%), right preview card with cover art (35%)
                 let list_right = left + ((right - left) * 62) / 100;
                 let preview_left = list_right + scale(34);
 
-                let first = scroll_window(menu.selected, menu.catalog.games.len(), GAME_ROWS);
-                for (i, game) in menu.catalog.games.iter().enumerate().skip(first).take(GAME_ROWS) {
-                    let top = 210 + ((i - first) as i32) * 104;
-                    let selected = i == menu.selected;
+                let first = scroll_window(menu.selected, visible.len(), GAME_ROWS);
+                for (row, &cat_idx) in visible.iter().skip(first).take(GAME_ROWS).enumerate() {
+                    let game = &menu.catalog.games[cat_idx];
+                    let top = 210 + (row as i32) * 104;
+                    let selected = first + row == menu.selected;
                     fill(dc, region(left, top, list_right, 92), if selected { card_sel } else { card_bg });
                     if selected {
                         fill(dc, region(left, top, left + scale(6), 92), mint);
@@ -1841,7 +2059,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                         );
                         text_aligned(
                             dc,
-                            "XSX",
+                            if menu.is_game_pc(cat_idx) { "PC" } else { "XSX" },
                             RECT {
                                 left: thumb_x,
                                 top: thumb_y + thumb_h / 2 - scale(14),
@@ -1861,9 +2079,10 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                         game.name.clone()
                     };
                     text(dc, &display_title, region(inset, top + 8, list_right - scale(16), 44), scale(33), 600, snow);
+                    let badge = menu.game_badge(cat_idx);
                     text(
                         dc,
-                        &format!("{}  ·  {}  ·  {}", game.identity, game.version, game.folder),
+                        &format!("[{badge}]  {}  ·  {}  ·  {}", game.identity, game.version, game.folder),
                         region(inset, top + 52, list_right - scale(16), 34),
                         scale(21),
                         400,
@@ -1871,13 +2090,35 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                     );
                 }
 
+                // Proportional scrollbar when the filtered list has more rows than fit on screen
+                if visible.len() > GAME_ROWS {
+                    let track_x = list_right + scale(10);
+                    let track_w = scale(6).max(3);
+                    let track_top = scale(210);
+                    let track_h = scale(612);
+                    fill(
+                        dc,
+                        RECT { left: track_x, top: track_top, right: track_x + track_w, bottom: track_top + track_h },
+                        card_bg,
+                    );
+                    let thumb_h = ((track_h as usize * GAME_ROWS) / visible.len()).max(scale(36) as usize) as i32;
+                    let max_first = (visible.len() - GAME_ROWS).max(1);
+                    let thumb_y = track_top + (((track_h - thumb_h) as usize * first) / max_first) as i32;
+                    fill(
+                        dc,
+                        RECT { left: track_x, top: thumb_y, right: track_x + track_w, bottom: thumb_y + thumb_h },
+                        mint,
+                    );
+                }
+
                 // Right-side preview card for selected game
-                if let Some(game) = menu.catalog.games.get(menu.selected) {
+                if let Some(game) = menu.selected_game() {
                     let card_top = 210;
                     let card_h = 612;
                     fill(dc, region(preview_left, card_top, right, card_h), panel_bg);
                     fill(dc, region(preview_left, card_top, right, 4), mint);
 
+                    let is_pc = menu.is_pc_preview();
                     let pad = scale(24);
                     let art_x = preview_left + pad;
                     let art_y = scale(card_top + 24);
@@ -1894,7 +2135,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                         );
                         text_aligned(
                             dc,
-                            "XSX",
+                            if is_pc { "PC" } else { "XSX" },
                             RECT {
                                 left: art_x,
                                 top: art_y + art_h / 2 - scale(36),
@@ -1919,7 +2160,6 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                     };
                     text(dc, &id_line, region(info_left, card_top + 378, info_right, 32), scale(21), 400, muted);
 
-                    let is_pc = menu.is_pc_preview();
                     let cfg_label: String =
                         if let Some(compat) = library::lookup_tested_preset_label(&game.title_id, &game.identity) {
                             compat.to_owned()
@@ -1932,24 +2172,45 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                         };
                     text(dc, &cfg_label, region(info_left, card_top + 428, info_right, 32), scale(22), 600, mint);
 
-                    let (sfiles, sbytes) = menu.preview_saves;
-                    let saves_line = if sfiles == 0 {
-                        t("Saves: None yet").into()
+                    if is_pc {
+                        let (_, ctrl_val, _) = menu.setting_row_info(3);
+                        let (_, exe_val, _) = menu.setting_row_info(2);
+                        text(
+                            dc,
+                            &format!("{}: {ctrl_val}", t("Controls")),
+                            region(info_left, card_top + 468, info_right, 32),
+                            scale(21),
+                            400,
+                            snow,
+                        );
+                        text(
+                            dc,
+                            &format!("{}: {exe_val}", t("Executable")),
+                            region(info_left, card_top + 506, info_right, 32),
+                            scale(20),
+                            400,
+                            muted,
+                        );
                     } else {
-                        let fl = count_noun(lang, sfiles, "file", "files", "plik", "pliki", "plików");
-                        format!("{}: {fl} ({:.1} MiB)", t("Saves"), (sbytes as f64) / (1024.0 * 1024.0))
-                    };
-                    text(dc, &saves_line, region(info_left, card_top + 468, info_right, 32), scale(21), 400, muted);
-                    text(
-                        dc,
-                        &format!("{}: {}", t("Folder"), game.folder),
-                        region(info_left, card_top + 506, info_right, 32),
-                        scale(20),
-                        400,
-                        muted,
-                    );
+                        let (sfiles, sbytes) = menu.preview_saves;
+                        let saves_line = if sfiles == 0 {
+                            t("Saves: None yet").into()
+                        } else {
+                            let fl = count_noun(lang, sfiles, "file", "files", "plik", "pliki", "plików");
+                            format!("{}: {fl} ({:.1} MiB)", t("Saves"), (sbytes as f64) / (1024.0 * 1024.0))
+                        };
+                        text(dc, &saves_line, region(info_left, card_top + 468, info_right, 32), scale(21), 400, muted);
+                        text(
+                            dc,
+                            &format!("{}: {}", t("Folder"), game.folder),
+                            region(info_left, card_top + 506, info_right, 32),
+                            scale(20),
+                            400,
+                            muted,
+                        );
+                    }
                     let r1_hint = if is_pc {
-                        t("Press R1 for game info & shader cache")
+                        t("Press R1 for executable, PC controls & shader cache")
                     } else {
                         t("Press R1 to edit xcl.toml settings")
                     };
@@ -2019,10 +2280,11 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                 left,
                 right,
                 scale(954),
-                scale(21),
+                scale(20),
                 &[
                     (BtnIcon::Cross, t("Play")),
                     (BtnIcon::Pill("R1"), t("Game")),
+                    (BtnIcon::Pill("<-/->"), t("Filter")),
                     (BtnIcon::Square, t("Folders")),
                     (BtnIcon::Pill("L1"), "Web/QR"),
                     (BtnIcon::Pill("OPTIONS"), t("Settings")),
@@ -2177,14 +2439,26 @@ unsafe fn paint(window: HWND, menu: &Menu) {
 
         Screen::Installers => {
             text(dc, t("Install GOG Games"), region(left, 56, right - scale(360), 76), scale(44), 700, snow);
+            let sub_right = if menu.storage_line.is_empty() { right } else { left + ((right - left) * 58) / 100 };
             text(
                 dc,
                 t("Place GOG installer files (setup_*.exe + .bin) in /mnt/ext1/xboxseries/installers/"),
-                region(left, 138, right, 40),
-                scale(23),
+                region(left, 138, sub_right, 40),
+                scale(22),
                 400,
                 muted,
             );
+            if !menu.storage_line.is_empty() {
+                text_aligned(
+                    dc,
+                    &menu.storage_line,
+                    region(sub_right, 138, right, 40),
+                    scale(21),
+                    600,
+                    mint,
+                    DT_SINGLELINE | DT_RIGHT | DT_END_ELLIPSIS,
+                );
+            }
             if let Some(job) = &menu.install_job {
                 let done = job.done.load(Ordering::Relaxed);
                 let total = job.total.load(Ordering::Relaxed).max(1);
@@ -2328,8 +2602,8 @@ unsafe fn paint(window: HWND, menu: &Menu) {
         Screen::GameSettings => {
             let is_pc = menu.is_pc_preview();
             let row_count = menu.active_settings_count();
-            let game_name = menu.catalog.games.get(menu.selected).map(|g| g.name.as_str()).unwrap_or("Game");
-            let game_id = menu.catalog.games.get(menu.selected).map(|g| g.identity.as_str()).unwrap_or("");
+            let game_name = menu.selected_game().map(|g| g.name.as_str()).unwrap_or("Game");
+            let game_id = menu.selected_game().map(|g| g.identity.as_str()).unwrap_or("");
             let title_prefix = if is_pc { t("Game info") } else { t("Game settings") };
             text(
                 dc,
@@ -2767,6 +3041,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
                 return 0;
             }
             if menu.web.as_ref().is_some_and(|w| w.take_dirty()) {
+                menu.cover_cache.clear();
                 menu.scan();
                 menu.status = "Updated from Web Companion".into();
                 InvalidateRect(window, null(), 0);
@@ -2858,6 +3133,10 @@ fn choose(primary_root: Option<PathBuf>) -> Result<Option<(String, String, PcInp
         app_row: 0,
         paths,
         catalog: Catalog::default(),
+        game_is_pc: Vec::new(),
+        game_badges: Vec::new(),
+        filter: LibraryFilter::All,
+        pending_select_identity: None,
         folder_sig: 0,
         watch_ticks: 0,
         screen: Screen::Library,

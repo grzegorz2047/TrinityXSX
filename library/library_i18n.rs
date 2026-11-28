@@ -226,6 +226,54 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
             "Revisa R1 (Ajustes del juego) o L1 (Panel Web → Descargar logs ZIP)"
         }
         (Lang::Es, "Triangle: Dismiss") => "Triángulo: Ocultar",
+        (Lang::Pl, "All") => "Wszystkie",
+        (Lang::Pl, "Favorites") => "Ulubione",
+        (Lang::Pl, "Filter") => "Filtr",
+        (Lang::Pl, "Controls") => "Sterowanie",
+        (Lang::Pl, "No games found") => "Nie znaleziono gier",
+        (Lang::Pl, "No games match filter") => "Brak gier pasujących do filtra",
+        (Lang::Pl, "Press Left/Right to change filter") => "Naciśnij Lewo/Prawo, aby zmienić filtr",
+        (Lang::Pl, "GOG installers ready — press OPTIONS to install") => {
+            "Gotowe instalatory GOG — naciśnij OPTIONS, aby zainstalować"
+        }
+        (Lang::Pl, "Press R1 for executable, PC controls & shader cache") => {
+            "Naciśnij R1: wybór .exe, sterowanie PC i cache shaderów"
+        }
+        (Lang::Pl, "Not enough free space") => "Za mało wolnego miejsca na dysku",
+        (Lang::Pl, "need") => "potrzeba",
+        (Lang::Pl, "available") => "dostępne",
+        (Lang::Pt, "All") => "Todos",
+        (Lang::Pt, "Favorites") => "Favoritos",
+        (Lang::Pt, "Filter") => "Filtro",
+        (Lang::Pt, "Controls") => "Controles",
+        (Lang::Pt, "No games found") => "Nenhum jogo encontrado",
+        (Lang::Pt, "No games match filter") => "Nenhum jogo corresponde ao filtro",
+        (Lang::Pt, "Press Left/Right to change filter") => "Pressione Esquerda/Direita para trocar o filtro",
+        (Lang::Pt, "GOG installers ready — press OPTIONS to install") => {
+            "Instaladores GOG prontos — pressione OPTIONS para instalar"
+        }
+        (Lang::Pt, "Press R1 for executable, PC controls & shader cache") => {
+            "Pressione R1: executável, controles PC e cache de shaders"
+        }
+        (Lang::Pt, "Not enough free space") => "Espaço livre insuficiente",
+        (Lang::Pt, "need") => "necessário",
+        (Lang::Pt, "available") => "disponível",
+        (Lang::Es, "All") => "Todos",
+        (Lang::Es, "Favorites") => "Favoritos",
+        (Lang::Es, "Filter") => "Filtro",
+        (Lang::Es, "Controls") => "Controles",
+        (Lang::Es, "No games found") => "No se encontraron juegos",
+        (Lang::Es, "No games match filter") => "Ningún juego coincide con el filtro",
+        (Lang::Es, "Press Left/Right to change filter") => "Pulsa Izquierda/Derecha para cambiar el filtro",
+        (Lang::Es, "GOG installers ready — press OPTIONS to install") => {
+            "Instaladores GOG listos — pulsa OPTIONS para instalar"
+        }
+        (Lang::Es, "Press R1 for executable, PC controls & shader cache") => {
+            "Pulsa R1: ejecutable, controles PC y caché de shaders"
+        }
+        (Lang::Es, "Not enough free space") => "Espacio libre insuficiente",
+        (Lang::Es, "need") => "necesario",
+        (Lang::Es, "available") => "disponible",
         (Lang::Pt, "PC keyboard & mouse") => "Teclado e mouse do PC",
         (Lang::Pt, "Off (USB on the PS5 only)") => "Desligado (só USB no PS5)",
         (Lang::Pt, "txin-sender program") => "Programa txin-sender",

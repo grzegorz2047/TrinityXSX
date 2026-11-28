@@ -139,9 +139,11 @@ fn metadata(raw: &[u8]) -> Result<Metadata, &'static str> {
 }
 
 fn find_logo_in_folder(folder: &Path, candidates: &[String]) -> Option<PathBuf> {
-    // Prefer custom cover.png if placed by the user, then manifest PNGs
-    for rel in
-        std::iter::once("cover.png").chain(candidates.iter().map(String::as_str)).chain(["Logo.png", "StoreLogo.png"])
+    // Prefer custom cover.png / Cover.png if placed by the user or Web Companion, then manifest PNGs
+    for rel in ["cover.png", "Cover.png"]
+        .into_iter()
+        .chain(candidates.iter().map(String::as_str))
+        .chain(["Logo.png", "StoreLogo.png"])
     {
         if !is_safe_relative_asset(rel) {
             continue;
@@ -1474,6 +1476,29 @@ fn unix_now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Pre-flight free-space check before extracting a GOG offline installer.
+/// Requires ~115% of the installer archive size for unpacked files + manifest.
+/// Returns `Ok(())` when enough space is free (or when disk space cannot be queried),
+/// or `Err((needed_bytes, available_bytes))` when space is clearly insufficient.
+pub fn check_install_space(dest_parent: &Path, archive_bytes: u64) -> Result<(), (u64, u64)> {
+    let probe = if dest_parent.is_dir() {
+        dest_parent
+    } else if let Some(p) = dest_parent.parent().filter(|p| p.is_dir()) {
+        p
+    } else {
+        return Ok(());
+    };
+    let Some((free, _total)) = query_disk_space(probe) else {
+        return Ok(());
+    };
+    let needed = archive_bytes.saturating_add(archive_bytes / 7);
+    if free < needed {
+        Err((needed, free))
+    } else {
+        Ok(())
+    }
+}
+
 /// Write a sentinel file right before launching a game. If the process hard-crashes
 /// before calling `finish_active_launch` (or `on_exit_report` on PS5), the sentinel
 /// remains on disk so the next Library session surfaces a one-shot recovery banner.
@@ -2798,6 +2823,15 @@ mod tests {
 
         save_toasts_setting(&profile, true).unwrap();
         assert!(read_toasts_setting(&profile));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_install_space_accepts_small_install_and_rejects_oversized() {
+        let dir = temp_dir("install-space");
+        assert!(check_install_space(&dir, 1024 * 1024).is_ok());
+        let err = check_install_space(&dir, u64::MAX / 2).expect_err("impossible size must fail");
+        assert!(err.0 > err.1);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -20,6 +20,7 @@ use crate::library;
 const PREFERRED_PORT: u16 = 8360;
 const MAX_LOG_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+const MAX_COVER_PNG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SAVE_ZIP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SAVE_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SAVE_FILES: usize = 4096;
@@ -459,6 +460,22 @@ fn handle_connection(
                 }
             }
             if msg.is_empty() {
+                if let Some((_, remote_str)) = form.iter().find(|(k, _)| k == "remote") {
+                    let mode = library::RemoteInput::parse(remote_str);
+                    if let Err(e) = library::save_remote_input_setting(&library::runtime_profile_file(), mode) {
+                        msg = format!("Cannot save PC input setting: {e}");
+                    }
+                }
+            }
+            if msg.is_empty() {
+                if let Some((_, toasts_str)) = form.iter().find(|(k, _)| k == "toasts") {
+                    let enabled = !matches!(toasts_str.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off");
+                    if let Err(e) = library::save_toasts_setting(&library::runtime_profile_file(), enabled) {
+                        msg = format!("Cannot save notifications setting: {e}");
+                    }
+                }
+            }
+            if msg.is_empty() {
                 msg = match library::save_ui_settings(&ui_file, &ui) {
                     Ok(()) => {
                         dirty.store(true, Ordering::Release);
@@ -478,6 +495,54 @@ fn handle_connection(
                 };
             }
             send_redirect(&mut stream, &format!("/?msg={}", url_encode(&msg)));
+        }
+        ("POST", "/pc-controls") => {
+            let body_str = String::from_utf8_lossy(body);
+            let form = parse_query(&body_str);
+            let title = form.iter().find(|(k, _)| k == "title").map(|(_, v)| v.as_str()).unwrap_or("");
+            let mode_str = form.iter().find(|(k, _)| k == "mode").map(|(_, v)| v.as_str()).unwrap_or("auto");
+            let mode = crate::library_gog::PcInputMode::parse(mode_str);
+            let ui_file = library::ui_settings_file();
+            let mut ui = library::load_ui_settings(&ui_file);
+            let msg = if !is_safe_title_id(title) {
+                "Invalid game identifier.".into()
+            } else {
+                ui.set_pc_input_mode(title, mode);
+                match library::save_ui_settings(&ui_file, &ui) {
+                    Ok(()) => {
+                        dirty.store(true, Ordering::Release);
+                        format!("Saved PC Controls ({}) for {title}.", mode.code())
+                    }
+                    Err(e) => format!("Cannot save ui_settings.toml: {e}"),
+                }
+            };
+            send_redirect(&mut stream, &format!("/?msg={}", url_encode(&msg)));
+        }
+        ("POST", "/cover") => {
+            let title = params.iter().find(|(k, _)| k == "title").map(|(_, v)| v.as_str()).unwrap_or("");
+            let paths = library::read_paths(paths_file).unwrap_or_default();
+            let catalog = library::scan_paths(&paths);
+            if let Some(game) = catalog.games.iter().find(|g| g.identity == title) {
+                match save_uploaded_cover(&game.root_dir, body) {
+                    Ok(()) => {
+                        dirty.store(true, Ordering::Release);
+                        let msg = format!("Updated cover art for {} (cover.png).", game.name);
+                        send_response(&mut stream, "200 OK", "text/plain; charset=utf-8", msg.as_bytes(), None);
+                    }
+                    Err(e) => {
+                        let msg = format!("Cover upload failed: {e}");
+                        send_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "text/plain; charset=utf-8",
+                            msg.as_bytes(),
+                            None,
+                        );
+                    }
+                }
+            } else {
+                send_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", b"Game not found", None);
+            }
         }
         ("POST", "/config") => {
             let body_str = String::from_utf8_lossy(body);
@@ -555,7 +620,13 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     let mut parts = req_line.split_whitespace();
     let method = parts.next()?.to_owned();
     let target = parts.next()?.to_owned();
-    let max_body = if target.starts_with("/saves/restore") { MAX_SAVE_ZIP_BYTES } else { MAX_HTTP_BODY_BYTES };
+    let max_body = if target.starts_with("/saves/restore") {
+        MAX_SAVE_ZIP_BYTES
+    } else if target.starts_with("/cover") {
+        MAX_COVER_PNG_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
     let mut content_length = 0usize;
     let (mut session, mut origin, mut host, mut fetch_site) = (None, None, None, None);
     for line in lines {
@@ -797,11 +868,14 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
          <pre id=logbox style='margin:10px 0 0;padding:12px;background:#0e171d;border:1px solid #35505b;border-radius:6px;max-height:280px;overflow:auto;font-size:0.8rem;white-space:pre-wrap;word-break:break-word'>Click Refresh to view recent log lines...</pre></div>"
     );
 
-    // Offline Profile, Language & Frame Generation card
+    // Offline Profile, Language, Display & PC Input card
     let ui = library::load_ui_settings(&library::ui_settings_file());
     let profile_path = library::runtime_profile_file();
     let fg = library::read_framegen_setting(&profile_path);
     let show_fps = library::read_show_fps_setting(&profile_path);
+    let toasts = library::read_toasts_setting(&profile_path);
+    let remote = library::read_remote_input_setting(&profile_path);
+    let remote_status = library::read_remote_input_status().unwrap_or_default();
     let mut lang_opts = String::new();
     for l in crate::library_i18n::Lang::ALL {
         let sel = if l == ui.language { " selected" } else { "" };
@@ -827,9 +901,51 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
         if show_fps { " selected" } else { "" },
         if !show_fps { " selected" } else { "" }
     );
+    let toasts_opts = format!(
+        "<option value='true'{}>On (top-right notifications, applies live)</option><option value='false'{}>Off</option>",
+        if toasts { " selected" } else { "" },
+        if !toasts { " selected" } else { "" }
+    );
+    let mut remote_opts = String::new();
+    for (val, label) in [
+        (library::RemoteInput::Off, "Off (USB on the PS5 only)"),
+        (library::RemoteInput::Browser, "Web browser (PIN)"),
+        (library::RemoteInput::Both, "Web browser + txin-sender"),
+        (library::RemoteInput::Sender, "txin-sender program (UDP 9396)"),
+    ] {
+        let sel = if remote == val { " selected" } else { "" };
+        remote_opts.push_str(&format!("<option value='{}'{sel}>{label}</option>", val.code()));
+    }
+    let pc_km_box = if remote_status.is_capturing() {
+        let peer = if remote_status.peer.is_empty() { "LAN" } else { remote_status.peer.as_str() };
+        let src = if remote_status.source.is_empty() { "PC" } else { remote_status.source.as_str() };
+        format!(
+            "<div class=notice>PC Keyboard &amp; Mouse session active ({} · {}).</div>",
+            html_escape(peer),
+            html_escape(src)
+        )
+    } else if !remote_status.url.is_empty() && !remote_status.pin.is_empty() {
+        let url_esc = html_escape(&remote_status.url);
+        let pin_esc = html_escape(&remote_status.pin);
+        let udp_note = if remote_status.mode == "both" { " · UDP 9396 ready" } else { "" };
+        format!(
+            "<div style='margin:12px 0;padding:12px;background:#142027;border:1px solid #35505b;border-radius:8px;display:flex;gap:10px;flex-wrap:wrap;align-items:center'>\
+             <a class=btn style='font-size:0.9rem;padding:8px 14px' href='{url_esc}' target=_blank rel=noopener>Open PC Keyboard &amp; Mouse</a>\
+             <span class=muted>PIN: <strong style='color:#eef7f8'>{pin_esc}</strong>{udp_note}</span>\
+             <button class=btn style='background:#274e48;color:#eef7f8;font-size:0.85rem;padding:6px 12px' type=button onclick=\"copyPin('{pin_esc}',this)\">Copy PIN</button>\
+             </div>"
+        )
+    } else if remote_status.mode == "sender" && !remote_status.address.is_empty() {
+        format!(
+            "<p class=muted>txin-sender target: <code>{}</code> (UDP 9396)</p>",
+            html_escape(&remote_status.address)
+        )
+    } else {
+        String::new()
+    };
     let (cache_files, cache_bytes) = library::shader_cache_summary();
     html.push_str(&format!(
-        "<div class=card><h2>Profile, Language &amp; Display</h2><form method=POST action='/ui'><label class=muted>Language:</label><br><select name=lang style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{lang_opts}</select><br><br><label class=muted>Active offline profile:</label><br><select name=profile style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{prof_opts}</select><br><br><label class=muted>Or create a new gamertag (1-15 letters/digits):</label><br><input type=text name=new_profile maxlength=15 placeholder='Optional new gamertag'><br><br><label class=muted>Frame Generation (smoother motion, restart to apply):</label><br><select name=framegen style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{fg_opts}</select><br><br><label class=muted>FPS Counter (restart to apply):</label><br><select name=show_fps style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{fps_opts}</select><br><br><button class=btn type=submit>Save settings</button></form>\
+        "<div class=card><h2>Profile, Language, Display &amp; PC Input</h2>{pc_km_box}<form method=POST action='/ui'><label class=muted>Language:</label><br><select name=lang style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{lang_opts}</select><br><br><label class=muted>Active offline profile:</label><br><select name=profile style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{prof_opts}</select><br><br><label class=muted>Or create a new gamertag (1-15 letters/digits):</label><br><input type=text name=new_profile maxlength=15 placeholder='Optional new gamertag'><br><br><label class=muted>Frame Generation (smoother motion, restart to apply):</label><br><select name=framegen style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{fg_opts}</select><br><br><label class=muted>FPS Counter (restart to apply):</label><br><select name=show_fps style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{fps_opts}</select><br><br><label class=muted>PC keyboard &amp; mouse over LAN (applies live):</label><br><select name=remote style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{remote_opts}</select><br><br><label class=muted>In-game notifications (applies live):</label><br><select name=toasts style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{toasts_opts}</select><br><br><button class=btn type=submit>Save settings</button></form>\
          <div style='margin-top:12px;display:flex;gap:10px;flex-wrap:wrap'>\
          <form method=POST action='/restart' onsubmit=\"return confirm('Restart TrinityXSX on PS5 now?')\"><button class=btn style='background:#f7c672;color:#0e171d;font-size:0.9rem;padding:8px 14px' type=submit>Restart TrinityXSX now</button></form>\
          <form method=POST action='/clear-cache' onsubmit=\"return confirm('Clear compiled shader cache? Games will recompile shaders on next launch.')\"><button class=btn style='background:#3b5d66;color:#eef7f8;font-size:0.9rem;padding:8px 14px' type=submit>Clear Shader Cache ({cache_files} files, {:.1} MiB)</button></form>\
@@ -844,12 +960,52 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
         html_escape(&joined_paths)
     ));
 
-    // Per-game xcl.toml editors, presets & save backup/restore
-    html.push_str("<h2>Per-Game Configuration, Presets &amp; Saves</h2>");
+    // Per-game configuration, PC controls, cover art & save backup/restore
+    html.push_str("<h2>Per-Game Configuration, Covers &amp; Saves</h2>");
     if catalog.games.is_empty() {
-        html.push_str("<div class=card><p class=muted>No Xbox Series games detected yet.</p></div>");
+        html.push_str("<div class=card><p class=muted>No games detected yet.</p></div>");
     } else {
         for game in &catalog.games {
+            let active_exe = library::resolve_game_executable(game, &ui);
+            let pe_kind = crate::library_gog::detect_pe_kind(&active_exe);
+            let is_pc = !matches!(pe_kind, crate::library_gog::PeLaunchKind::XboxSeries);
+            let title_enc = url_encode(&game.identity);
+            let cover_box = format!(
+                "<div style='margin:10px 0;padding:10px;background:#142027;border-radius:8px'>\
+                 <span class=muted>Custom cover art (<code>cover.png</code>, max 4 MiB):</span><br>\
+                 <input type=file accept='.png,image/png' id='cv-{title_enc}' style='color:#b2c7cb;font-size:0.85rem;margin-top:6px'>\
+                 <button class=btn style='background:#3b5d66;color:#eef7f8;font-size:0.88rem;padding:7px 12px;margin-left:6px' type=button onclick=\"uploadCover('{title_enc}')\">Upload Cover (.png)</button>\
+                 </div>"
+            );
+            if is_pc {
+                let cur_mode = ui.pc_input_mode(&game.identity);
+                let mut pc_opts = String::new();
+                for (m, lbl) in [
+                    (crate::library_gog::PcInputMode::Auto, "Auto"),
+                    (crate::library_gog::PcInputMode::Gamepad, "Gamepad (XInput)"),
+                    (crate::library_gog::PcInputMode::MouseKeyboard, "Mouse + WASD (RTS / RPG)"),
+                    (crate::library_gog::PcInputMode::ArrowsAction, "Arrows + Action (Classic)"),
+                    (crate::library_gog::PcInputMode::FpsWasd, "FPS (WASD + Right Stick)"),
+                ] {
+                    let sel = if cur_mode == m { " selected" } else { "" };
+                    pc_opts.push_str(&format!("<option value='{}'{sel}>{lbl}</option>", m.code()));
+                }
+                html.push_str(&format!(
+                    "<div class=card><strong>{}</strong> <span class=muted>([{}] · {} · {})</span>\
+                     <form method=POST action='/pc-controls' style='margin:10px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center'>\
+                     <input type=hidden name=title value='{}'>\
+                     <label class=muted>PC Controls:</label>\
+                     <select name=mode style='padding:7px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{pc_opts}</select>\
+                     <button class=btn style='font-size:0.88rem;padding:7px 12px' type=submit>Save</button>\
+                     </form>{cover_box}</div>",
+                    html_escape(&game.name),
+                    html_escape(pe_kind.badge()),
+                    html_escape(&game.identity),
+                    html_escape(&game.folder),
+                    html_escape(&game.identity),
+                ));
+                continue;
+            }
             let (cfg, has_file) = library::load_game_config(game);
             let toml_text = toml::to_string_pretty(&cfg).unwrap_or_default();
             let (save_files, save_bytes) = library::saves_summary(game);
@@ -866,7 +1022,6 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
                     html_escape(p.label),
                 ));
             }
-            let title_enc = url_encode(&game.identity);
             html.push_str(&format!(
                 "<div class=card><strong>{}</strong> <span class=muted>({} · TitleId {} · {} · {} · Saves: {} files, {:.1} MiB{})</span>\
                  <div style='margin:10px 0'><span class=muted>Quick presets:</span><br>{preset_btns}</div>\
@@ -875,7 +1030,7 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
                  <a class=btn style='font-size:0.88rem;padding:7px 12px;margin:6px 8px 6px 0' href='/saves.zip?title={title_enc}'>Backup Saves (.zip)</a>\
                  <input type=file accept='.zip' id='zf-{title_enc}' style='color:#b2c7cb;font-size:0.85rem'>\
                  <button class=btn style='background:#3b5d66;color:#eef7f8;font-size:0.88rem;padding:7px 12px;margin-left:6px' type=button onclick=\"restoreSave('{title_enc}')\">Restore Saves (.zip)</button>\
-                 </div>\
+                 </div>{cover_box}\
                  <form method=POST action='/config'><input type=hidden name=title value='{}'><textarea name=toml rows=11>{}</textarea><br><br><button class=btn type=submit>Save xcl.toml</button></form></div>",
                 html_escape(&game.name),
                 html_escape(&game.identity),
@@ -891,9 +1046,21 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
         }
     }
     html.push_str(
-        "<script>let logTimer=null;async function loadLog(){const sel=document.getElementById('logsel');const box=document.getElementById('logbox');if(!sel||!box)return;try{const r=await fetch('/logs/tail?file='+encodeURIComponent(sel.value));if(r.status===401||r.status===403||r.status===429){if(logTimer){clearInterval(logTimer);logTimer=null;}const cb=document.getElementById('logauto');if(cb)cb.checked=false;box.textContent='TrinityXSX restarted with a new PIN (or is locked). Scan the QR code on your TV again.';return;}box.textContent=await r.text();box.scrollTop=box.scrollHeight;}catch(e){box.textContent='Error loading log: '+e;}}function toggleAutoLog(){const cb=document.getElementById('logauto');if(logTimer){clearInterval(logTimer);logTimer=null;}if(cb&&cb.checked){loadLog();logTimer=setInterval(loadLog,3000);}}async function restoreSave(t){const inp=document.getElementById('zf-'+t);if(!inp||!inp.files||!inp.files[0]){alert('Choose a .zip backup file first.');return;}if(!confirm('Restore saves for '+decodeURIComponent(t)+'? Existing saves will be backed up to pls.before-restore.'))return;const r=await fetch('/saves/restore?title='+t,{method:'POST',body:await inp.files[0].arrayBuffer()});if(r.status===401||r.status===403||r.status===429){alert('TrinityXSX restarted with a new PIN (or is locked). Scan the QR code on your TV again.');return;}const txt=await r.text();window.location='/?msg='+encodeURIComponent(txt);}</script></body></html>"
+        "<script>let logTimer=null;async function loadLog(){const sel=document.getElementById('logsel');const box=document.getElementById('logbox');if(!sel||!box)return;try{const r=await fetch('/logs/tail?file='+encodeURIComponent(sel.value));if(r.status===401||r.status===403||r.status===429){if(logTimer){clearInterval(logTimer);logTimer=null;}const cb=document.getElementById('logauto');if(cb)cb.checked=false;box.textContent='TrinityXSX restarted with a new PIN (or is locked). Scan the QR code on your TV again.';return;}box.textContent=await r.text();box.scrollTop=box.scrollHeight;}catch(e){box.textContent='Error loading log: '+e;}}function toggleAutoLog(){const cb=document.getElementById('logauto');if(logTimer){clearInterval(logTimer);logTimer=null;}if(cb&&cb.checked){loadLog();logTimer=setInterval(loadLog,3000);}}function copyPin(p,btn){if(navigator.clipboard){navigator.clipboard.writeText(p).then(()=>{const old=btn.textContent;btn.textContent='Copied!';setTimeout(()=>btn.textContent=old,1500);}).catch(()=>{});}}async function uploadCover(t){const inp=document.getElementById('cv-'+t);if(!inp||!inp.files||!inp.files[0]){alert('Choose a .png image first.');return;}const r=await fetch('/cover?title='+t,{method:'POST',body:await inp.files[0].arrayBuffer()});if(r.status===401||r.status===403||r.status===429){alert('TrinityXSX restarted with a new PIN (or is locked). Scan the QR code on your TV again.');return;}const txt=await r.text();window.location='/?msg='+encodeURIComponent(txt);}async function restoreSave(t){const inp=document.getElementById('zf-'+t);if(!inp||!inp.files||!inp.files[0]){alert('Choose a .zip backup file first.');return;}if(!confirm('Restore saves for '+decodeURIComponent(t)+'? Existing saves will be backed up to pls.before-restore.'))return;const r=await fetch('/saves/restore?title='+t,{method:'POST',body:await inp.files[0].arrayBuffer()});if(r.status===401||r.status===403||r.status===429){alert('TrinityXSX restarted with a new PIN (or is locked). Scan the QR code on your TV again.');return;}const txt=await r.text();window.location='/?msg='+encodeURIComponent(txt);}</script></body></html>"
     );
     html
+}
+
+fn save_uploaded_cover(game_dir: &Path, png_bytes: &[u8]) -> Result<(), String> {
+    if png_bytes.is_empty() {
+        return Err("empty image".into());
+    }
+    if png_bytes.len() > MAX_COVER_PNG_BYTES {
+        return Err("image exceeds 4 MiB limit".into());
+    }
+    crate::library_art::decode_png(png_bytes, (24, 37, 44)).map_err(|e| format!("invalid PNG image: {e}"))?;
+    let target = game_dir.join("cover.png");
+    fs::write(&target, png_bytes).map_err(|e| format!("cannot write cover.png: {e}"))
 }
 
 fn read_tail_file(path: &Path, max_bytes: usize) -> Option<String> {
@@ -1497,5 +1664,25 @@ mod tests {
         assert!(is_safe_title_id("Microsoft.MinecraftBeta"));
         assert!(!is_safe_title_id("../escape"));
         assert!(!is_safe_title_id("a/b"));
+    }
+
+    #[test]
+    fn save_uploaded_cover_rejects_non_png_and_accepts_valid_png() {
+        let dir = std::env::temp_dir().join(format!("txsx-cover-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(save_uploaded_cover(&dir, b"not a png").is_err());
+        assert!(!dir.join("cover.png").exists());
+
+        // Minimal valid 1x1 RGBA PNG
+        const PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+            0x0d, b'I', b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff,
+            0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+        save_uploaded_cover(&dir, PNG_1X1).unwrap();
+        assert_eq!(fs::read(dir.join("cover.png")).unwrap(), PNG_1X1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
