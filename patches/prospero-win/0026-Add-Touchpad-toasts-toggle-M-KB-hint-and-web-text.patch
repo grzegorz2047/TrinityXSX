@@ -1,4 +1,4 @@
-From 5c3d83aa0b135b688eae67e2dc8c5f88a02f4dc3 Mon Sep 17 00:00:00 2001
+From 88007a6f6a5adffd55f481b8483a534f30418611 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 20:52:20 +0100
 Subject: [PATCH] Add Touchpad toasts toggle, DualSense M+KB hint, and web text
@@ -13,7 +13,7 @@ Subject: [PATCH] Add Touchpad toasts toggle, DualSense M+KB hint, and web text
  5 files changed, 90 insertions(+), 22 deletions(-)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index db29e58..c123421 100644
+index db29e58..2568082 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -1534,15 +1534,37 @@ static int remote_session_refresh(void)
@@ -38,11 +38,11 @@ index db29e58..c123421 100644
 +            int cross_is_mouse = 1;
 +            if (mouse_kb) {
 +                for (size_t i = 0; i < PW_GAME_BUTTON_COUNT; i++) {
-+                    if (mouse_kb->bindings[i].button == 0x0010u &&
++                    if (mouse_kb->bindings[i].mask == 0x0010u &&
 +                        mouse_kb->bindings[i].kind == PW_GAME_BIND_KEY &&
 +                        mouse_kb->bindings[i].code == 0x26u)
 +                        dpad = "ARROWS";
-+                    if (mouse_kb->bindings[i].button == 0x4000u &&
++                    if (mouse_kb->bindings[i].mask == 0x4000u &&
 +                        mouse_kb->bindings[i].kind != PW_GAME_BIND_MOUSE)
 +                        cross_is_mouse = 0;
 +                }
