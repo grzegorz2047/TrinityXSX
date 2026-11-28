@@ -1433,6 +1433,222 @@ pub fn take_restart_game_target() -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
+/// Threshold below which a returning game is surfaced as a quick/unexpected exit.
+pub const QUICK_EXIT_SECS: u64 = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchExitReason {
+    NonZeroExit(i32),
+    QuickExit,
+    Crash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOutcome {
+    pub game: String,
+    pub identity: String,
+    pub kind: String,
+    pub reason: LaunchExitReason,
+    pub duration_secs: Option<u64>,
+    pub detail: String,
+}
+
+fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' {
+            break;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Write a sentinel file right before launching a game. If the process hard-crashes
+/// before calling `finish_active_launch` (or `on_exit_report` on PS5), the sentinel
+/// remains on disk so the next Library session surfaces a one-shot recovery banner.
+pub fn record_active_launch(root: &Path, game: &str, identity: &str, kind: &str) -> io::Result<()> {
+    fs::create_dir_all(root)?;
+    let _ = fs::remove_file(root.join("last_exit.txt"));
+    let body = format!(
+        "game={}\nidentity={}\nkind={}\nstarted_epoch={}\n",
+        sanitize_single_line(game, 96),
+        sanitize_single_line(identity, 96),
+        sanitize_single_line(kind, 16),
+        unix_now_secs()
+    );
+    fs::write(root.join("active_launch.txt"), body)
+}
+
+/// Remove any active-launch sentinel (for clean intentional exits/restarts).
+pub fn clear_active_launch(root: &Path) {
+    let _ = fs::remove_file(root.join("active_launch.txt"));
+}
+
+/// Finalize a game launch that returned in-process: clears the crash sentinel and,
+/// when the game failed (non-zero exit code) or exited unexpectedly quickly, writes a
+/// one-shot `last_exit.txt` summary for the Library banner.
+pub fn finish_active_launch(
+    root: &Path,
+    game: &str,
+    identity: &str,
+    kind: &str,
+    exit_code: i32,
+    duration_secs: u64,
+    detail: Option<&str>,
+) {
+    clear_active_launch(root);
+    if exit_code == 0 && duration_secs >= QUICK_EXIT_SECS {
+        let _ = fs::remove_file(root.join("last_exit.txt"));
+        return;
+    }
+    let reason = if exit_code != 0 { "non-zero" } else { "quick-exit" };
+    let clean_detail = detail.map(|d| sanitize_single_line(d, 140)).unwrap_or_default();
+    let body = format!(
+        "game={}\nidentity={}\nkind={}\nreason={reason}\ncode={exit_code}\nduration_s={duration_secs}\ndetail={clean_detail}\n",
+        sanitize_single_line(game, 96),
+        sanitize_single_line(identity, 96),
+        sanitize_single_line(kind, 16),
+    );
+    let _ = fs::create_dir_all(root);
+    let _ = fs::write(root.join("last_exit.txt"), body);
+}
+
+/// Read the tail of a log file (up to 16 KiB) and return the last error/panic line, if any.
+pub fn extract_recent_log_error(log_path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(log_path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return String::new();
+    }
+    const TAIL_BYTES: u64 = 16 * 1024;
+    if len > TAIL_BYTES {
+        let _ = file.seek(SeekFrom::End(-(TAIL_BYTES as i64)));
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("panic")
+            || lower.contains("fatal")
+            || lower.contains("exception")
+            || lower.contains(" error")
+            || lower.starts_with("error")
+            || lower.contains("[error]")
+            || lower.contains("failed:")
+        {
+            return sanitize_single_line(trimmed, 120);
+        }
+    }
+    String::new()
+}
+
+/// Look up the most recent error line from an Xbox title's `xcl.log`.
+pub fn latest_title_log_error(identity: &str) -> String {
+    if identity.trim().is_empty() {
+        return String::new();
+    }
+    let Some(title_dir) = config_path_for_title(identity).parent().map(Path::to_path_buf) else {
+        return String::new();
+    };
+    extract_recent_log_error(&title_dir.join("logs").join("xcl.log"))
+}
+
+fn parse_kv_map(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            out.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+        }
+    }
+    out
+}
+
+fn kv_get<'a>(pairs: &'a [(String, String)], key: &str) -> &'a str {
+    pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or("")
+}
+
+/// One-shot consumer for the previous game's unexpected exit or hard crash.
+/// Deletes `last_exit.txt` / `active_launch.txt` upon reading so banners never loop.
+pub fn take_launch_outcome(root: &Path) -> Option<LaunchOutcome> {
+    let last_exit_path = root.join("last_exit.txt");
+    let active_path = root.join("active_launch.txt");
+
+    if let Ok(text) = fs::read_to_string(&last_exit_path) {
+        let _ = fs::remove_file(&last_exit_path);
+        let _ = fs::remove_file(&active_path);
+        let pairs = parse_kv_map(&text);
+        let game = kv_get(&pairs, "game").to_owned();
+        if game.is_empty() {
+            return None;
+        }
+        let identity = kv_get(&pairs, "identity").to_owned();
+        let kind = kv_get(&pairs, "kind").to_owned();
+        let code = kv_get(&pairs, "code").parse::<i32>().unwrap_or(0);
+        let duration_secs = kv_get(&pairs, "duration_s").parse::<u64>().ok();
+        let reason = match kv_get(&pairs, "reason") {
+            "non-zero" => LaunchExitReason::NonZeroExit(code),
+            "crash" => LaunchExitReason::Crash,
+            _ => {
+                if code != 0 {
+                    LaunchExitReason::NonZeroExit(code)
+                } else {
+                    LaunchExitReason::QuickExit
+                }
+            }
+        };
+        let mut detail = kv_get(&pairs, "detail").to_owned();
+        if detail.is_empty() && kind == "xbox" && !identity.is_empty() {
+            detail = latest_title_log_error(&identity);
+        }
+        return Some(LaunchOutcome { game, identity, kind, reason, duration_secs, detail });
+    }
+
+    if let Ok(text) = fs::read_to_string(&active_path) {
+        let _ = fs::remove_file(&active_path);
+        let pairs = parse_kv_map(&text);
+        let game = kv_get(&pairs, "game").to_owned();
+        if game.is_empty() {
+            return None;
+        }
+        let identity = kv_get(&pairs, "identity").to_owned();
+        let kind = kv_get(&pairs, "kind").to_owned();
+        let detail =
+            if kind == "xbox" && !identity.is_empty() { latest_title_log_error(&identity) } else { String::new() };
+        return Some(LaunchOutcome {
+            game,
+            identity,
+            kind,
+            reason: LaunchExitReason::Crash,
+            duration_secs: None,
+            detail,
+        });
+    }
+
+    None
+}
+
 /// vkd3d-proton's cache folder for titles run by this process (`VKD3D_SHADER_CACHE_PATH` from the
 /// runtime profile).
 fn vkd3d_cache_dir() -> Option<PathBuf> {
@@ -2582,6 +2798,58 @@ mod tests {
 
         save_toasts_setting(&profile, true).unwrap();
         assert!(read_toasts_setting(&profile));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_outcome_clears_clean_exit_and_records_nonzero_or_quick_exit() {
+        let dir = temp_dir("launch-outcome");
+        record_active_launch(&dir, "Test Game", "test.id", "xbox").unwrap();
+        finish_active_launch(&dir, "Test Game", "test.id", "xbox", 0, QUICK_EXIT_SECS, None);
+        assert_eq!(take_launch_outcome(&dir), None);
+
+        record_active_launch(&dir, "Test Game", "test.id", "xbox").unwrap();
+        finish_active_launch(&dir, "Test Game", "test.id", "xbox", 1, 25, Some("ERROR: device lost"));
+        let outcome = take_launch_outcome(&dir).expect("non-zero exit recorded");
+        assert_eq!(outcome.game, "Test Game");
+        assert_eq!(outcome.reason, LaunchExitReason::NonZeroExit(1));
+        assert_eq!(outcome.duration_secs, Some(25));
+        assert_eq!(outcome.detail, "ERROR: device lost");
+        assert_eq!(take_launch_outcome(&dir), None, "outcome must be one-shot");
+
+        record_active_launch(&dir, "Quick PC", "pc.id", "pc").unwrap();
+        finish_active_launch(&dir, "Quick PC", "pc.id", "pc", 0, 3, None);
+        let quick = take_launch_outcome(&dir).expect("quick exit recorded");
+        assert_eq!(quick.reason, LaunchExitReason::QuickExit);
+        assert_eq!(quick.duration_secs, Some(3));
+        assert_eq!(take_launch_outcome(&dir), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_outcome_detects_stale_active_launch_as_crash_one_shot() {
+        let dir = temp_dir("launch-crash");
+        record_active_launch(&dir, "The Witcher 2", "witcher2", "pc").unwrap();
+        let crash = take_launch_outcome(&dir).expect("stale active launch reports crash");
+        assert_eq!(crash.game, "The Witcher 2");
+        assert_eq!(crash.identity, "witcher2");
+        assert_eq!(crash.kind, "pc");
+        assert_eq!(crash.reason, LaunchExitReason::Crash);
+        assert_eq!(take_launch_outcome(&dir), None, "crash sentinel must be one-shot");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_recent_log_error_picks_last_error_line_from_tail() {
+        let dir = temp_dir("log-err");
+        let log = dir.join("xcl.log");
+        fs::write(
+            &log,
+            "INFO boot ok\nERROR first warning\nINFO frame 1\nFATAL Vulkan device lost (VK_ERROR_DEVICE_LOST)\nINFO shutting down\n",
+        )
+        .unwrap();
+        assert_eq!(extract_recent_log_error(&log), "FATAL Vulkan device lost (VK_ERROR_DEVICE_LOST)");
+        assert_eq!(extract_recent_log_error(&dir.join("missing.log")), "");
         let _ = fs::remove_dir_all(&dir);
     }
 

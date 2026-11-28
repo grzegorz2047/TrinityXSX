@@ -156,6 +156,76 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Es, "Show semi-transparent top-right notifications for PC K+M handoff and live controls (applies immediately).") => {
             "Muestra avisos semitransparentes arriba a la derecha para PC K+M y controles (se aplica al instante)."
         }
+        (Lang::Pl, "Press Circle again to exit TrinityXSX") => "Naciśnij Kółko ponownie, aby wyjść z TrinityXSX",
+        (Lang::Pl, "Press R1 again to permanently delete installer") => "Naciśnij R1 ponownie, aby trwale usunąć instalator",
+        (Lang::Pl, "Press X again to clear shader cache for ALL games") => {
+            "Naciśnij X ponownie, aby wyczyścić cache shaderów WSZYSTKICH gier"
+        }
+        (Lang::Pl, "Shader cache is already empty") => "Cache shaderów jest już pusty",
+        (Lang::Pl, "Press Triangle again to reset xcl.toml to recommended preset") => {
+            "Naciśnij Trójkąt ponownie, aby przywrócić domyślny preset xcl.toml"
+        }
+        (Lang::Pl, "Launching") => "Uruchamianie",
+        (Lang::Pl, "Initializing graphics & shaders...") => "Inicjalizacja grafiki i shaderów...",
+        (Lang::Pl, "Switching to PC/GOG runtime...") => "Przełączanie na środowisko PC/GOG...",
+        (Lang::Pl, "Touchpad (right) / L3+R3: Quick Menu   ·   F9: PC Menu") => {
+            "Touchpad (prawa strona) / L3+R3: Szybkie menu   ·   F9: Menu z PC"
+        }
+        (Lang::Pl, "Previous launch ended unexpectedly") => "Poprzednia gra zamknęła się nieoczekiwanie",
+        (Lang::Pl, "Previous launch failed") => "Poprzednie uruchomienie zakończyło się błędem",
+        (Lang::Pl, "Previous launch exited quickly") => "Poprzednia gra zamknęła się zaraz po starcie",
+        (Lang::Pl, "Check R1 (Game settings) or L1 (Web Companion -> Logs ZIP)") => {
+            "Sprawdź R1 (Opcje gry / preset) lub L1 (Web Companion → Pobierz logi ZIP)"
+        }
+        (Lang::Pl, "Triangle: Dismiss") => "Trójkąt: Ukryj",
+        (Lang::Pt, "Press Circle again to exit TrinityXSX") => "Pressione Círculo novamente para sair do TrinityXSX",
+        (Lang::Pt, "Press R1 again to permanently delete installer") => {
+            "Pressione R1 novamente para apagar o instalador permanentemente"
+        }
+        (Lang::Pt, "Press X again to clear shader cache for ALL games") => {
+            "Pressione X novamente para limpar o cache de shaders de TODOS os jogos"
+        }
+        (Lang::Pt, "Shader cache is already empty") => "O cache de shaders já está vazio",
+        (Lang::Pt, "Press Triangle again to reset xcl.toml to recommended preset") => {
+            "Pressione Triângulo novamente para restaurar o preset recomendado"
+        }
+        (Lang::Pt, "Launching") => "Iniciando",
+        (Lang::Pt, "Initializing graphics & shaders...") => "Inicializando gráficos e shaders...",
+        (Lang::Pt, "Switching to PC/GOG runtime...") => "Alternando para o ambiente PC/GOG...",
+        (Lang::Pt, "Touchpad (right) / L3+R3: Quick Menu   ·   F9: PC Menu") => {
+            "Touchpad (direita) / L3+R3: Menu rápido   ·   F9: Menu do PC"
+        }
+        (Lang::Pt, "Previous launch ended unexpectedly") => "O jogo anterior fechou inesperadamente",
+        (Lang::Pt, "Previous launch failed") => "A execução anterior falhou",
+        (Lang::Pt, "Previous launch exited quickly") => "O jogo anterior fechou logo após iniciar",
+        (Lang::Pt, "Check R1 (Game settings) or L1 (Web Companion -> Logs ZIP)") => {
+            "Verifique R1 (Opções do jogo) ou L1 (Web Companion → Baixar logs ZIP)"
+        }
+        (Lang::Pt, "Triangle: Dismiss") => "Triângulo: Ocultar",
+        (Lang::Es, "Press Circle again to exit TrinityXSX") => "Pulsa Círculo de nuevo para salir de TrinityXSX",
+        (Lang::Es, "Press R1 again to permanently delete installer") => {
+            "Pulsa R1 de nuevo para borrar el instalador permanentemente"
+        }
+        (Lang::Es, "Press X again to clear shader cache for ALL games") => {
+            "Pulsa X de nuevo para borrar la caché de shaders de TODOS los juegos"
+        }
+        (Lang::Es, "Shader cache is already empty") => "La caché de shaders ya está vacía",
+        (Lang::Es, "Press Triangle again to reset xcl.toml to recommended preset") => {
+            "Pulsa Triángulo de nuevo para restaurar el preset recomendado"
+        }
+        (Lang::Es, "Launching") => "Iniciando",
+        (Lang::Es, "Initializing graphics & shaders...") => "Inicializando gráficos y shaders...",
+        (Lang::Es, "Switching to PC/GOG runtime...") => "Cambiando al entorno PC/GOG...",
+        (Lang::Es, "Touchpad (right) / L3+R3: Quick Menu   ·   F9: PC Menu") => {
+            "Touchpad (derecha) / L3+R3: Menú rápido   ·   F9: Menú de PC"
+        }
+        (Lang::Es, "Previous launch ended unexpectedly") => "El juego anterior se cerró inesperadamente",
+        (Lang::Es, "Previous launch failed") => "El inicio anterior falló",
+        (Lang::Es, "Previous launch exited quickly") => "El juego anterior se cerró justo al iniciar",
+        (Lang::Es, "Check R1 (Game settings) or L1 (Web Companion -> Logs ZIP)") => {
+            "Revisa R1 (Ajustes del juego) o L1 (Panel Web → Descargar logs ZIP)"
+        }
+        (Lang::Es, "Triangle: Dismiss") => "Triángulo: Ocultar",
         (Lang::Pt, "PC keyboard & mouse") => "Teclado e mouse do PC",
         (Lang::Pt, "Off (USB on the PS5 only)") => "Desligado (só USB no PS5)",
         (Lang::Pt, "txin-sender program") => "Programa txin-sender",
