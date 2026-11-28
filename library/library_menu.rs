@@ -47,7 +47,8 @@ const REPEAT_DELAY_TICKS: u8 = 14; // ~350 ms at 25 ms timer
 const REPEAT_INTERVAL_TICKS: u8 = 4; // ~100 ms
 const AUTO_WATCH_TICKS: u16 = 200; // ~5 s at 25 ms timer
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
-const LAUNCH_SPLASH_TICKS: u8 = 6; // ~150 ms so the Launching card presents before handoff/launch
+const LAUNCH_SPLASH_TICKS_PC: u8 = 8; // ~200 ms before seamless handoff to pw_runner's animated loading card
+const LAUNCH_SPLASH_TICKS_XBOX: u8 = 14; // ~350 ms so the Launching card is readable before in-process XCL startup
 const CARD_BG_RGB: (u8, u8, u8) = (24, 37, 44);
 
 type ReadPad = unsafe extern "system" fn(u32, *mut PadState) -> u32;
@@ -1224,7 +1225,7 @@ impl Menu {
                             logo,
                             is_pc,
                         });
-                        self.launch_ticks = LAUNCH_SPLASH_TICKS;
+                        self.launch_ticks = if is_pc { LAUNCH_SPLASH_TICKS_PC } else { LAUNCH_SPLASH_TICKS_XBOX };
                         self.chosen = Some((name, id, input_mode, exe));
                         self.screen = Screen::Launching;
                         return false;
