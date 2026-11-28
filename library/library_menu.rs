@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use xcl::config::Config;
 use xcl::library::{self, BrowserEntry, Catalog, UiSettings};
 use xcl::library_art::{self, DibImage, QrCode};
-use xcl::library_gog::{self, GogInstaller, PcInputMode, PeLaunchKind};
+use xcl::library_gog::{self, GogInstaller, InstallOptions, InstallerKind, PcInputMode, PeLaunchKind};
 use xcl::library_i18n::{count_noun, tr, Lang};
 use xcl::library_web::WebCompanion;
 
@@ -131,7 +131,7 @@ impl LibraryFilter {
     }
 }
 
-type InstallOutcome = Result<(String, String), String>;
+type InstallOutcome = Result<(String, Option<String>), String>;
 
 struct InstallJob {
     game_name: String,
@@ -140,6 +140,24 @@ struct InstallJob {
     started: Instant,
     last_paint: Instant,
     result: Arc<Mutex<Option<InstallOutcome>>>,
+}
+
+struct ZipPrompt {
+    installer_idx: usize,
+    row: usize,
+    delete_after: bool,
+    generate_config: bool,
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else {
+        format!("{:.1} MiB", b / MIB)
+    }
 }
 
 fn format_install_eta(done: u64, total: u64, elapsed_secs: f64, lang: Lang) -> String {
@@ -201,10 +219,11 @@ struct Menu {
     /// Shader cache size, counted once per session: the caches are shared by all titles, and RADV's
     /// can hold many files.
     preview_shader_cache: Option<(usize, u64)>,
-    // GOG offline installers state
+    // GOG & ZIP installers state
     installers: Vec<GogInstaller>,
     installer_row: usize,
     delete_installer_after: bool,
+    zip_prompt: Option<ZipPrompt>,
     install_job: Option<InstallJob>,
     // Per-game xcl.toml editor state
     settings_cfg: Config,
@@ -926,15 +945,17 @@ impl Menu {
         done
     }
 
-    fn start_selected_install(&mut self) {
+    fn start_install_with_options(&mut self, idx: usize, opts: InstallOptions) {
         if self.install_job.is_some() {
             return;
         }
-        let Some(inst) = self.installers.get(self.installer_row).cloned() else {
+        let Some(inst) = self.installers.get(idx).cloned() else {
             return;
         };
         let lang = self.ui.language;
-        if let Err((needed, free)) = library::check_install_space(&inst.install_parent, inst.total_bytes) {
+        if let Err((needed, free)) =
+            library::check_install_space_bytes(&inst.install_parent, inst.required_free_bytes())
+        {
             let gib = 1024.0 * 1024.0 * 1024.0;
             self.status = format!(
                 "{}: {} {:.2} GiB, {} {:.2} GiB",
@@ -946,28 +967,26 @@ impl Menu {
             );
             return;
         }
-        let dest_dir = inst.install_parent.join(&inst.slug);
         let done = Arc::new(AtomicU64::new(0));
-        let total = Arc::new(AtomicU64::new(inst.total_bytes.max(1)));
+        let initial_total = if inst.kind.is_zip() { inst.uncompressed_bytes } else { inst.total_bytes };
+        let total = Arc::new(AtomicU64::new(initial_total.max(1)));
         let result = Arc::new(Mutex::new(None));
-        let delete_after = self.delete_installer_after;
 
         let done_bg = Arc::clone(&done);
         let total_bg = Arc::clone(&total);
         let res_bg = Arc::clone(&result);
-        let fallback_name = inst.display_name.clone();
         let game_name = inst.display_name.clone();
         let inst_lbl = tr(lang, "Installed");
+        let ext_lbl = tr(lang, "Extracted");
         std::thread::spawn(move || {
-            let outcome = library_gog::extract_gog_installer_in_process(&inst.setup_exe, &dest_dir, done_bg, total_bg)
-                .and_then(|()| library_gog::finalize_gog_game(&dest_dir, &fallback_name))
-                .map(|fin| {
-                    if delete_after {
-                        let _ = inst.remove_installer_files();
-                    }
-                    let msg = format!("{inst_lbl}: {} [{}]", fin.name, fin.pe_kind.badge());
-                    (msg, fin.identity)
-                });
+            let outcome = library_gog::install_package(&inst, opts, done_bg, total_bg).map(|res| {
+                let msg = if let Some(note) = res.note {
+                    format!("{ext_lbl}: {} [{}] — {}", res.display_name, res.badge, tr(lang, note))
+                } else {
+                    format!("{inst_lbl}: {} [{}]", res.display_name, res.badge)
+                };
+                (msg, res.identity)
+            });
             if let Ok(mut guard) = res_bg.lock() {
                 *guard = Some(outcome);
             }
@@ -989,11 +1008,19 @@ impl Menu {
             let lang = self.ui.language;
             match outcome {
                 Ok((msg, installed_id)) => {
-                    if matches!(self.filter, LibraryFilter::XboxSeries | LibraryFilter::Favorites) {
-                        self.filter = LibraryFilter::All;
+                    if let Some(id) = installed_id {
+                        if self.filter != LibraryFilter::All {
+                            self.filter = LibraryFilter::All;
+                        }
+                        self.pending_select_identity = Some(id);
                     }
-                    self.pending_select_identity = Some(installed_id);
                     self.scan();
+                    self.installers = library_gog::scan_gog_installers(&self.paths);
+                    if !self.installers.is_empty() && self.installer_row >= self.installers.len() {
+                        self.installer_row = self.installers.len() - 1;
+                    } else if self.installers.is_empty() {
+                        self.installer_row = 0;
+                    }
                     self.status = format!("{msg}  ·  {}", tr(lang, "Press Circle to return and play"));
                 }
                 Err(err) => {
@@ -1018,6 +1045,46 @@ impl Menu {
             return false; // ignore input while extraction thread is running
         }
         let lang = self.ui.language;
+        if let Some(mut prompt) = self.zip_prompt.take() {
+            if buttons & CIRCLE != 0 {
+                self.status.clear();
+                return false;
+            }
+            if buttons & UP != 0 {
+                prompt.row = wrap_up(prompt.row, 3);
+            }
+            if buttons & DOWN != 0 {
+                prompt.row = wrap_down(prompt.row, 3);
+            }
+            if buttons & (LEFT | RIGHT) != 0 {
+                match prompt.row {
+                    0 => prompt.delete_after = !prompt.delete_after,
+                    1 => prompt.generate_config = !prompt.generate_config,
+                    _ => {}
+                }
+            }
+            if buttons & SQUARE != 0 {
+                prompt.delete_after = !prompt.delete_after;
+            }
+            if buttons & CROSS != 0 {
+                match prompt.row {
+                    0 => prompt.delete_after = !prompt.delete_after,
+                    1 => prompt.generate_config = !prompt.generate_config,
+                    _ => {
+                        self.start_install_with_options(
+                            prompt.installer_idx,
+                            InstallOptions {
+                                delete_after: prompt.delete_after,
+                                generate_config: prompt.generate_config,
+                            },
+                        );
+                        return false;
+                    }
+                }
+            }
+            self.zip_prompt = Some(prompt);
+            return false;
+        }
         if buttons & CIRCLE != 0 {
             self.screen = Screen::Library;
             return false;
@@ -1050,9 +1117,9 @@ impl Menu {
         }
         if buttons & R1 != 0 {
             if let Some(inst) = self.installers.get(self.installer_row).cloned() {
-                let gib = (inst.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                let sz = format_bytes_human(inst.total_bytes);
                 let prompt = format!(
-                    "{}: {} ({gib:.2} GiB)",
+                    "{}: {} ({sz})",
                     tr(lang, "Press R1 again to permanently delete installer"),
                     inst.display_name
                 );
@@ -1078,7 +1145,22 @@ impl Menu {
             self.installer_row = wrap_down(self.installer_row, self.installers.len());
         }
         if buttons & CROSS != 0 && !self.installers.is_empty() {
-            self.start_selected_install();
+            if let Some(inst) = self.installers.get(self.installer_row) {
+                if inst.kind == InstallerKind::GenericZip {
+                    self.status.clear();
+                    self.zip_prompt = Some(ZipPrompt {
+                        installer_idx: self.installer_row,
+                        row: 0,
+                        delete_after: self.delete_installer_after,
+                        generate_config: true,
+                    });
+                } else {
+                    self.start_install_with_options(
+                        self.installer_row,
+                        InstallOptions { delete_after: self.delete_installer_after, generate_config: true },
+                    );
+                }
+            }
         }
         false
     }
@@ -1112,6 +1194,7 @@ impl Menu {
                 0 => {
                     if buttons & CROSS != 0 {
                         self.installers = library_gog::scan_gog_installers(&self.paths);
+                        self.zip_prompt = None;
                         self.status.clear();
                         self.screen = Screen::Installers;
                     }
@@ -2363,7 +2446,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
             };
             let toasts_val = t(if menu.toasts { "On" } else { "Off" }).to_owned();
             let rows = [
-                (t("Install GOG Games"), gog_val),
+                (t("Install Games (GOG & ZIP)"), gog_val),
                 (t("Interface language"), menu.ui.language.display_name().to_owned()),
                 (t("Active offline profile"), profile_val),
                 (t("Frame Generation"), fg_val),
@@ -2438,13 +2521,13 @@ unsafe fn paint(window: HWND, menu: &Menu) {
         }
 
         Screen::Installers => {
-            text(dc, t("Install GOG Games"), region(left, 56, right - scale(360), 76), scale(44), 700, snow);
+            text(dc, t("Install Games (GOG & ZIP)"), region(left, 56, right - scale(360), 76), scale(44), 700, snow);
             let sub_right = if menu.storage_line.is_empty() { right } else { left + ((right - left) * 58) / 100 };
             text(
                 dc,
-                t("Place GOG installer files (setup_*.exe + .bin) in /mnt/ext1/xboxseries/installers/"),
+                t("Place GOG installers (setup_*.exe + .bin) or .zip archives in /mnt/ext1/xboxseries/installers/"),
                 region(left, 138, sub_right, 40),
-                scale(22),
+                scale(21),
                 400,
                 muted,
             );
@@ -2503,11 +2586,79 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                     400,
                     muted,
                 );
+            } else if let Some(prompt) = &menu.zip_prompt {
+                if let Some(inst) = menu.installers.get(prompt.installer_idx) {
+                    fill(dc, region(left, 212, right, 560), panel_bg);
+                    fill(dc, region(left, 212, right, 4), mint);
+                    text(
+                        dc,
+                        &format!("{}  ·  {}", t("Extract ZIP Archive"), inst.display_name),
+                        region(left + scale(32), 240, right - scale(32), 46),
+                        scale(34),
+                        700,
+                        snow,
+                    );
+                    let files_lbl = count_noun(lang, inst.zip_entry_count, "file", "files", "plik", "pliki", "plików");
+                    let meta_line = format!(
+                        "{}  ·  {files_lbl}  ·  {} {}",
+                        library::display_path(&inst.setup_exe),
+                        t("Unpacked:"),
+                        format_bytes_human(inst.uncompressed_bytes)
+                    );
+                    text(dc, &meta_line, region(left + scale(32), 296, right - scale(32), 32), scale(21), 400, muted);
+                    let dest_line = format!(
+                        "{} {}",
+                        t("Destination:"),
+                        library::display_path(&inst.install_parent.join(&inst.slug))
+                    );
+                    text(dc, &dest_line, region(left + scale(32), 332, right - scale(32), 32), scale(21), 400, mint);
+
+                    let opt_rows: [(&str, String); 3] = [
+                        (
+                            t("Delete .zip after extraction"),
+                            t(if prompt.delete_after { "On" } else { "Off" }).to_owned(),
+                        ),
+                        (
+                            t("Generate game configuration (MicrosoftGame.config & cover)"),
+                            t(if prompt.generate_config { "On" } else { "Off" }).to_owned(),
+                        ),
+                        (t("Start extraction"), t("Confirm").to_owned()),
+                    ];
+                    for (r_idx, (label, val)) in opt_rows.iter().enumerate() {
+                        let top = 392 + (r_idx as i32) * 92;
+                        let sel = r_idx == prompt.row;
+                        fill(
+                            dc,
+                            region(left + scale(32), top, right - scale(32), 74),
+                            if sel { card_sel } else { card_bg },
+                        );
+                        if sel {
+                            fill(dc, region(left + scale(32), top, left + scale(38), 74), mint);
+                        }
+                        text(
+                            dc,
+                            label,
+                            region(left + scale(56), top + 20, right - scale(260), 36),
+                            scale(26),
+                            if r_idx == 2 { 700 } else { 500 },
+                            if r_idx == 2 && sel { mint } else { snow },
+                        );
+                        text_aligned(
+                            dc,
+                            val,
+                            region(right - scale(250), top + 20, right - scale(56), 36),
+                            scale(26),
+                            700,
+                            if sel { mint } else { muted },
+                            DT_SINGLELINE | DT_RIGHT,
+                        );
+                    }
+                }
             } else if menu.installers.is_empty() {
                 fill(dc, region(left, 230, right, 240), panel_bg);
                 text(
                     dc,
-                    t("No GOG installers found."),
+                    t("No installers or ZIP archives found."),
                     region(left + scale(28), 270, right - scale(28), 44),
                     scale(32),
                     600,
@@ -2515,7 +2666,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                 );
                 text(
                     dc,
-                    t("Copy setup_<game>.exe (+ .bin files) to /mnt/ext1/xboxseries/installers/ and press Triangle to rescan."),
+                    t("Copy GOG setup_*.exe (+ .bin) or .zip archives to /mnt/ext1/xboxseries/installers/ and press Triangle to rescan."),
                     region(left + scale(28), 336, right - scale(28), 72),
                     scale(24),
                     400,
@@ -2532,22 +2683,34 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                     if selected {
                         fill(dc, region(left, top, left + scale(6), 82), mint);
                     }
+                    let badge = inst.kind.badge();
                     let title = if installed {
-                        format!("{}   [{}]", inst.display_name, t("Installed"))
+                        format!("[{badge}]  {}   [{}]", inst.display_name, t("Installed"))
                     } else {
-                        inst.display_name.clone()
+                        format!("[{badge}]  {}", inst.display_name)
                     };
                     text(
                         dc,
                         &title,
                         region(left + scale(24), top + 10, right - scale(280), 38),
-                        scale(30),
+                        scale(29),
                         600,
                         if installed && !selected { muted } else { snow },
                     );
-                    let files_lbl =
-                        count_noun(lang, 1 + inst.slice_files.len(), "file", "files", "plik", "pliki", "plików");
-                    let detail = format!("{}  ·  {files_lbl}", library::display_path(&inst.setup_exe));
+                    let detail = if inst.kind.is_zip() {
+                        let files_lbl =
+                            count_noun(lang, inst.zip_entry_count, "file", "files", "plik", "pliki", "plików");
+                        format!(
+                            "{}  ·  {files_lbl}  ·  {} {}",
+                            library::display_path(&inst.setup_exe),
+                            t("Unpacked:"),
+                            format_bytes_human(inst.uncompressed_bytes)
+                        )
+                    } else {
+                        let files_lbl =
+                            count_noun(lang, 1 + inst.slice_files.len(), "file", "files", "plik", "pliki", "plików");
+                        format!("{}  ·  {files_lbl}", library::display_path(&inst.setup_exe))
+                    };
                     text(
                         dc,
                         &detail,
@@ -2556,7 +2719,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                         400,
                         muted,
                     );
-                    let size_lbl = format!("{:.2} GiB", (inst.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
+                    let size_lbl = format_bytes_human(inst.total_bytes);
                     text_aligned(
                         dc,
                         &size_lbl,
@@ -2580,6 +2743,15 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                     scale(22),
                     600,
                     amber,
+                );
+            } else if menu.zip_prompt.is_some() {
+                draw_button_hints(
+                    dc,
+                    left,
+                    right,
+                    scale(954),
+                    scale(21),
+                    &[(BtnIcon::Cross, t("Select")), (BtnIcon::Circle, t("Cancel"))],
                 );
             } else {
                 draw_button_hints(
@@ -3151,6 +3323,7 @@ fn choose(primary_root: Option<PathBuf>) -> Result<Option<(String, String, PcInp
         installers: Vec::new(),
         installer_row: 0,
         delete_installer_after: false,
+        zip_prompt: None,
         install_job: None,
         settings_cfg: Config::default(),
         settings_row: 0,

@@ -10,7 +10,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -135,19 +135,64 @@ fn is_gamepad_import(dll_lower: &str) -> bool {
         || matches!(dll_lower, "sdl2.dll" | "sdl3.dll" | "unityplayer.dll" | "gameinput.dll")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallerKind {
+    /// Loose GOG Inno Setup offline installer (`setup_*.exe` + optional `-N.bin` slices).
+    GogExe,
+    /// `.zip` archive containing a GOG Inno Setup installer (`setup_*.exe` + optional `.bin`).
+    GogZip,
+    /// `.zip` archive containing an Xbox Series X|S title (`MicrosoftGame.config`).
+    XboxZip,
+    /// Any other `.zip` archive (portable PC game, loose game files, etc.) — prompts user before
+    /// extracting whether to remove the `.zip` and generate TrinityXSX game configuration.
+    GenericZip,
+}
+
+impl InstallerKind {
+    pub fn badge(self) -> &'static str {
+        match self {
+            InstallerKind::GogExe => "GOG",
+            InstallerKind::GogZip => "GOG ZIP",
+            InstallerKind::XboxZip => "XSX ZIP",
+            InstallerKind::GenericZip => "ZIP",
+        }
+    }
+
+    pub fn is_zip(self) -> bool {
+        !matches!(self, InstallerKind::GogExe)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallOptions {
+    pub delete_after: bool,
+    pub generate_config: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstallSuccess {
+    pub display_name: String,
+    pub identity: Option<String>,
+    pub badge: &'static str,
+    pub note: Option<&'static str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct GogInstaller {
+    pub kind: InstallerKind,
     pub display_name: String,
     pub slug: String,
     pub setup_exe: PathBuf,
     pub slice_files: Vec<PathBuf>,
     pub total_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub zip_entry_count: usize,
     pub install_parent: PathBuf,
 }
 
 impl GogInstaller {
     /// Returns true if this installer's target game directory already contains a finalized
-    /// `MicrosoftGame.config` (either at root or under `app/`).
+    /// `MicrosoftGame.config` (either at root or under `app/`) or unpacked executables.
     pub fn is_installed(&self) -> bool {
         let dest = self.install_parent.join(&self.slug);
         dest.join("MicrosoftGame.config").is_file()
@@ -155,8 +200,24 @@ impl GogInstaller {
             || (dest.is_dir() && !find_pc_executables(&dest).is_empty())
     }
 
-    /// Delete the installer executable and all `.bin` slices from disk, returning the number
-    /// of removed files.
+    /// Estimated free bytes required on `install_parent`'s volume before starting installation.
+    pub fn required_free_bytes(&self) -> u64 {
+        const PAD_128M: u64 = 128 * 1024 * 1024;
+        match self.kind {
+            InstallerKind::GogExe => self.total_bytes.saturating_add(self.total_bytes / 7),
+            InstallerKind::GogZip => {
+                // Peak disk use holds both the unpacked installer (.tmp-zip) and extracted game.
+                let unpacked = self.uncompressed_bytes.max(self.total_bytes);
+                unpacked.saturating_mul(2).saturating_add(PAD_128M)
+            }
+            InstallerKind::XboxZip | InstallerKind::GenericZip => {
+                self.uncompressed_bytes.max(self.total_bytes).saturating_add(PAD_128M)
+            }
+        }
+    }
+
+    /// Delete the installer archive / executable and all `.bin` slices from disk, returning the
+    /// number of removed files.
     pub fn remove_installer_files(&self) -> usize {
         let mut removed = 0;
         if fs::remove_file(&self.setup_exe).is_ok() {
@@ -186,6 +247,10 @@ fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
 
 fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
 }
 
 /// Read a PE file's bitness (`true` = PE32+, `false` = PE32) and lowercased imported DLL names.
@@ -741,15 +806,614 @@ fn prettify_installer_name(stem: &str) -> (String, String) {
     (display, slug)
 }
 
-fn collect_installers_in_dir(scan_dir: &Path, install_parent: &Path, out: &mut Vec<GogInstaller>) {
-    let Ok(rd) = fs::read_dir(scan_dir) else { return };
-    let mut exes = Vec::new();
+// ---------------------------------------------------------------------------
+// Pure-Rust streaming ZIP32 / ZIP64 inspector & extractor (Store + Deflate)
+// ---------------------------------------------------------------------------
+
+const ZIP_MAX_CD_BYTES: u64 = 128 * 1024 * 1024;
+const ZIP_MAX_ENTRIES: usize = 500_000;
+
+#[derive(Debug, Clone)]
+struct ZipCdEntry {
+    raw_name: String,
+    flags: u16,
+    method: u16,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_header_offset: u64,
+    is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZipInspection {
+    pub kind: InstallerKind,
+    pub uncompressed_bytes: u64,
+    pub file_count: usize,
+    pub strip_root: Option<String>,
+}
+
+fn read_zip_central_directory(file: &mut File) -> Result<Vec<ZipCdEntry>, String> {
+    let file_len = file.seek(SeekFrom::End(0)).map_err(|e| format!("ZIP seek failed: {e}"))?;
+    if file_len < 22 {
+        return Err("File is too small to be a ZIP archive".into());
+    }
+    let tail_len = file_len.min(65_557) as usize;
+    let tail_start = file_len - tail_len as u64;
+    file.seek(SeekFrom::Start(tail_start)).map_err(|e| format!("ZIP tail seek failed: {e}"))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail).map_err(|e| format!("ZIP tail read failed: {e}"))?;
+
+    let mut eocd_pos = None;
+    for pos in (0..=tail.len() - 22).rev() {
+        if &tail[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = read_u16_le(&tail, pos + 20).unwrap_or(u16::MAX) as usize;
+            if pos + 22 + comment_len == tail.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let pos = eocd_pos.ok_or_else(|| "Not a valid ZIP archive (EOCD not found)".to_owned())?;
+    let eocd_file_off = tail_start + pos as u64;
+
+    let mut total_entries = read_u16_le(&tail, pos + 10).unwrap_or(0) as u64;
+    let mut cd_size = read_u32_le(&tail, pos + 12).unwrap_or(0) as u64;
+    let mut cd_offset = read_u32_le(&tail, pos + 16).unwrap_or(0) as u64;
+
+    // Check for ZIP64 End of Central Directory Locator (20 bytes right before EOCD).
+    if eocd_file_off >= 20 {
+        let mut loc = [0u8; 20];
+        if file.seek(SeekFrom::Start(eocd_file_off - 20)).is_ok()
+            && file.read_exact(&mut loc).is_ok()
+            && &loc[0..4] == b"PK\x06\x07"
+        {
+            if let Some(z64_off) = read_u64_le(&loc, 8) {
+                if z64_off + 56 <= file_len {
+                    let mut rec = [0u8; 56];
+                    file.seek(SeekFrom::Start(z64_off)).map_err(|e| format!("ZIP64 EOCD seek failed: {e}"))?;
+                    file.read_exact(&mut rec).map_err(|e| format!("ZIP64 EOCD read failed: {e}"))?;
+                    if &rec[0..4] != b"PK\x06\x06" {
+                        return Err("Corrupt ZIP64 EOCD record".into());
+                    }
+                    total_entries = read_u64_le(&rec, 32).unwrap_or(total_entries);
+                    cd_size = read_u64_le(&rec, 40).unwrap_or(cd_size);
+                    cd_offset = read_u64_le(&rec, 48).unwrap_or(cd_offset);
+                }
+            }
+        }
+    }
+
+    if cd_size > ZIP_MAX_CD_BYTES || cd_offset.saturating_add(cd_size) > file_len {
+        return Err("ZIP central directory out of bounds".into());
+    }
+    if total_entries as usize > ZIP_MAX_ENTRIES {
+        return Err("ZIP archive contains too many entries".into());
+    }
+
+    file.seek(SeekFrom::Start(cd_offset)).map_err(|e| format!("ZIP CD seek failed: {e}"))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd).map_err(|e| format!("ZIP CD read failed: {e}"))?;
+
+    let mut entries = Vec::with_capacity((total_entries as usize).min(4096));
+    let mut off = 0usize;
+    while off + 46 <= cd.len() {
+        if &cd[off..off + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let flags = read_u16_le(&cd, off + 8).ok_or("Truncated ZIP entry")?;
+        let method = read_u16_le(&cd, off + 10).ok_or("Truncated ZIP entry")?;
+        let comp32 = read_u32_le(&cd, off + 20).ok_or("Truncated ZIP entry")?;
+        let uncomp32 = read_u32_le(&cd, off + 24).ok_or("Truncated ZIP entry")?;
+        let name_len = read_u16_le(&cd, off + 28).ok_or("Truncated ZIP entry")? as usize;
+        let extra_len = read_u16_le(&cd, off + 30).ok_or("Truncated ZIP entry")? as usize;
+        let comment_len = read_u16_le(&cd, off + 32).ok_or("Truncated ZIP entry")? as usize;
+        let lh_off32 = read_u32_le(&cd, off + 42).ok_or("Truncated ZIP entry")?;
+
+        let name_start = off + 46;
+        let extra_start = name_start.saturating_add(name_len);
+        let next_off = extra_start.saturating_add(extra_len).saturating_add(comment_len);
+        if next_off > cd.len() {
+            return Err("Truncated ZIP central directory entry".into());
+        }
+
+        let mut compressed_size = comp32 as u64;
+        let mut uncompressed_size = uncomp32 as u64;
+        let mut local_header_offset = lh_off32 as u64;
+
+        if comp32 == u32::MAX || uncomp32 == u32::MAX || lh_off32 == u32::MAX {
+            let extra = &cd[extra_start..extra_start + extra_len];
+            let mut ex = 0usize;
+            while ex + 4 <= extra.len() {
+                let tag = read_u16_le(extra, ex).unwrap_or(0);
+                let sz = read_u16_le(extra, ex + 2).unwrap_or(0) as usize;
+                let data_end = ex + 4 + sz;
+                if data_end > extra.len() {
+                    break;
+                }
+                if tag == 0x0001 {
+                    let mut p = ex + 4;
+                    if uncomp32 == u32::MAX && p + 8 <= data_end {
+                        uncompressed_size = read_u64_le(extra, p).unwrap_or(uncompressed_size);
+                        p += 8;
+                    }
+                    if comp32 == u32::MAX && p + 8 <= data_end {
+                        compressed_size = read_u64_le(extra, p).unwrap_or(compressed_size);
+                        p += 8;
+                    }
+                    if lh_off32 == u32::MAX && p + 8 <= data_end {
+                        local_header_offset = read_u64_le(extra, p).unwrap_or(local_header_offset);
+                    }
+                    break;
+                }
+                ex = data_end;
+            }
+        }
+
+        let raw = String::from_utf8_lossy(&cd[name_start..extra_start]).replace('\\', "/");
+        let is_dir = raw.ends_with('/');
+        entries.push(ZipCdEntry {
+            raw_name: raw,
+            flags,
+            method,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+            is_dir,
+        });
+        if entries.len() > ZIP_MAX_ENTRIES {
+            return Err("ZIP archive contains too many entries".into());
+        }
+        off = next_off;
+    }
+
+    if entries.is_empty() {
+        return Err("ZIP archive is empty".into());
+    }
+    Ok(entries)
+}
+
+fn is_zip_metadata_noise(segments: &[&str]) -> bool {
+    segments.first().is_some_and(|s| s.eq_ignore_ascii_case("__macosx"))
+        || segments.last().is_some_and(|s| s.eq_ignore_ascii_case(".ds_store") || s.eq_ignore_ascii_case("thumbs.db"))
+}
+
+fn sanitize_zip_segments(raw_name: &str) -> Result<Vec<&str>, String> {
+    if raw_name.contains('\0') {
+        return Err("ZIP entry contains NUL byte".into());
+    }
+    let mut parts = Vec::new();
+    for seg in raw_name.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return Err(format!("Unsafe ZIP path rejected: {raw_name}"));
+        }
+        parts.push(seg);
+    }
+    Ok(parts)
+}
+
+fn classify_zip_entries(entries: &[ZipCdEntry]) -> Result<ZipInspection, String> {
+    let mut uncompressed_bytes = 0u64;
+    let mut file_count = 0usize;
+    let mut has_gog_setup_exe = false;
+    let mut has_xbox_manifest = false;
+    let mut manifest_under_top_dir = false;
+    let mut has_ps5_package_marker = false;
+    let mut common_root: Option<Option<String>> = None;
+
+    for e in entries {
+        let Ok(segs) = sanitize_zip_segments(&e.raw_name) else { continue };
+        if segs.is_empty() || is_zip_metadata_noise(&segs) {
+            continue;
+        }
+        if segs.len() >= 2
+            && segs[segs.len() - 2].eq_ignore_ascii_case("sce_sys")
+            && segs[segs.len() - 1].eq_ignore_ascii_case("param.json")
+        {
+            has_ps5_package_marker = true;
+        }
+        if e.is_dir {
+            continue;
+        }
+        file_count += 1;
+        uncompressed_bytes = uncompressed_bytes.saturating_add(e.uncompressed_size);
+
+        if segs.len() >= 2 {
+            match &mut common_root {
+                None => common_root = Some(Some(segs[0].to_owned())),
+                Some(Some(existing)) if !existing.eq_ignore_ascii_case(segs[0]) => {
+                    common_root = Some(None);
+                }
+                _ => {}
+            }
+        } else {
+            common_root = Some(None);
+        }
+
+        let file_low = segs.last().copied().unwrap_or("").to_ascii_lowercase();
+        let in_redist = segs.iter().any(|s| s.eq_ignore_ascii_case("__redist"));
+        if !in_redist && file_low.starts_with("setup_") && file_low.ends_with(".exe") {
+            has_gog_setup_exe = true;
+        }
+        if file_low == "microsoftgame.config" && segs.len() <= 3 {
+            has_xbox_manifest = true;
+            if segs.len() == 2 {
+                manifest_under_top_dir = true;
+            }
+        }
+    }
+
+    if file_count == 0 {
+        return Err("ZIP archive contains no files".into());
+    }
+    if has_ps5_package_marker {
+        return Err("PS5 homebrew package ZIP skipped".into());
+    }
+
+    let kind = if has_gog_setup_exe {
+        InstallerKind::GogZip
+    } else if has_xbox_manifest {
+        InstallerKind::XboxZip
+    } else {
+        InstallerKind::GenericZip
+    };
+
+    const KEEP_TOP_DIRS: &[&str] =
+        &["app", "data", "bin", "content", "pack", "mods", "plugins", "save", "saves", "config"];
+    let strip_root = match common_root.flatten() {
+        Some(top) if manifest_under_top_dir || !KEEP_TOP_DIRS.iter().any(|k| top.eq_ignore_ascii_case(k)) => Some(top),
+        _ => None,
+    };
+
+    Ok(ZipInspection { kind, uncompressed_bytes, file_count, strip_root })
+}
+
+/// Inspect a `.zip` archive's Central Directory without decompressing any payload.
+pub fn inspect_zip_archive(zip_path: &Path) -> Result<ZipInspection, String> {
+    let mut file = File::open(zip_path).map_err(|e| format!("Cannot open ZIP: {e}"))?;
+    let entries = read_zip_central_directory(&mut file)?;
+    classify_zip_entries(&entries)
+}
+
+/// Stream-extract a ZIP32/ZIP64 archive (Store or Deflate) into `dest_dir` with live atomic byte
+/// progress, sequential disk reads, 1 MiB write buffering, and strict Zip-Slip protection.
+pub fn extract_zip_archive(
+    zip_path: &Path,
+    dest_dir: &Path,
+    done_bytes: &Arc<AtomicU64>,
+    total_bytes: &Arc<AtomicU64>,
+) -> Result<(), String> {
+    let mut file = File::open(zip_path).map_err(|e| format!("Cannot open ZIP: {e}"))?;
+    let mut entries = read_zip_central_directory(&mut file)?;
+    let info = classify_zip_entries(&entries)?;
+    done_bytes.store(0, Ordering::Relaxed);
+    total_bytes.store(info.uncompressed_bytes.max(1), Ordering::Relaxed);
+
+    fs::create_dir_all(dest_dir).map_err(|e| format!("Cannot create {}: {e}", dest_dir.display()))?;
+
+    // Sort by local header offset so PS5 USB/SSD reads stay strictly sequential.
+    entries.sort_by_key(|e| e.local_header_offset);
+
+    const IO_CHUNK: usize = 256 * 1024;
+    let mut in_buf = vec![0u8; IO_CHUNK];
+    let mut out_buf = vec![0u8; IO_CHUNK];
+
+    for entry in &entries {
+        let segs = sanitize_zip_segments(&entry.raw_name)?;
+        if segs.is_empty() || is_zip_metadata_noise(&segs) {
+            continue;
+        }
+        let rel_segs = match &info.strip_root {
+            Some(prefix) if segs.first().is_some_and(|s| s.eq_ignore_ascii_case(prefix)) => &segs[1..],
+            _ => &segs[..],
+        };
+        if rel_segs.is_empty() {
+            continue;
+        }
+        let mut target = dest_dir.to_path_buf();
+        for seg in rel_segs {
+            target.push(seg);
+        }
+        if entry.is_dir {
+            fs::create_dir_all(&target).map_err(|e| format!("Cannot create dir {}: {e}", target.display()))?;
+            continue;
+        }
+        if entry.flags & 1 != 0 {
+            return Err("Password-protected ZIP archives are not supported".into());
+        }
+        if entry.method != 0 && entry.method != 8 {
+            return Err(format!(
+                "Unsupported ZIP compression method {} in {} (repack with Store or Deflate)",
+                entry.method, entry.raw_name
+            ));
+        }
+
+        // Read 30-byte Local File Header to locate exact payload start.
+        file.seek(SeekFrom::Start(entry.local_header_offset))
+            .map_err(|e| format!("ZIP seek failed for {}: {e}", entry.raw_name))?;
+        let mut lfh = [0u8; 30];
+        file.read_exact(&mut lfh).map_err(|e| format!("ZIP header read failed for {}: {e}", entry.raw_name))?;
+        if &lfh[0..4] != b"PK\x03\x04" {
+            return Err(format!("Corrupt ZIP local header for {}", entry.raw_name));
+        }
+        let lfh_name_len = read_u16_le(&lfh, 26).unwrap_or(0) as u64;
+        let lfh_extra_len = read_u16_le(&lfh, 28).unwrap_or(0) as u64;
+        let data_start =
+            entry.local_header_offset.saturating_add(30).saturating_add(lfh_name_len).saturating_add(lfh_extra_len);
+        file.seek(SeekFrom::Start(data_start))
+            .map_err(|e| format!("ZIP payload seek failed for {}: {e}", entry.raw_name))?;
+
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+        }
+        let out_file = File::create(&target).map_err(|e| format!("Cannot create {}: {e}", target.display()))?;
+        let mut writer = BufWriter::with_capacity(1024 * 1024, out_file);
+        let mut written_total = 0u64;
+
+        if entry.method == 0 {
+            let mut rem = entry.compressed_size;
+            while rem > 0 {
+                let want = (rem as usize).min(in_buf.len());
+                let got = file.read(&mut in_buf[..want]).map_err(|e| format!("ZIP read failed: {e}"))?;
+                if got == 0 {
+                    return Err(format!("Unexpected EOF reading {} from ZIP", entry.raw_name));
+                }
+                writer.write_all(&in_buf[..got]).map_err(|e| format!("Write failed for {}: {e}", target.display()))?;
+                rem -= got as u64;
+                written_total += got as u64;
+                done_bytes.fetch_add(got as u64, Ordering::Relaxed);
+            }
+        } else {
+            let mut state = miniz_oxide::inflate::stream::InflateState::new_boxed(miniz_oxide::DataFormat::Raw);
+            let mut rem = entry.compressed_size;
+            let mut in_pos = 0usize;
+            let mut in_len = 0usize;
+            loop {
+                if in_pos == in_len && rem > 0 {
+                    let want = (rem as usize).min(in_buf.len());
+                    let got = file.read(&mut in_buf[..want]).map_err(|e| format!("ZIP read failed: {e}"))?;
+                    if got == 0 {
+                        return Err(format!("Unexpected EOF decompressing {} from ZIP", entry.raw_name));
+                    }
+                    rem -= got as u64;
+                    in_pos = 0;
+                    in_len = got;
+                }
+                let flush = if rem == 0 { miniz_oxide::MZFlush::Finish } else { miniz_oxide::MZFlush::None };
+                let res =
+                    miniz_oxide::inflate::stream::inflate(&mut state, &in_buf[in_pos..in_len], &mut out_buf, flush);
+                in_pos += res.bytes_consumed;
+                if res.bytes_written > 0 {
+                    writer
+                        .write_all(&out_buf[..res.bytes_written])
+                        .map_err(|e| format!("Write failed for {}: {e}", target.display()))?;
+                    written_total += res.bytes_written as u64;
+                    done_bytes.fetch_add(res.bytes_written as u64, Ordering::Relaxed);
+                }
+                match res.status {
+                    Ok(miniz_oxide::MZStatus::StreamEnd) => break,
+                    Ok(_) => {
+                        if res.bytes_consumed == 0 && res.bytes_written == 0 {
+                            if rem == 0 {
+                                break;
+                            }
+                            return Err(format!("Deflate stream stalled on {}", entry.raw_name));
+                        }
+                    }
+                    Err(err) => {
+                        return Err(format!("Corrupt DEFLATE stream in {} ({err:?})", entry.raw_name));
+                    }
+                }
+            }
+        }
+
+        writer.flush().map_err(|e| format!("Flush failed for {}: {e}", target.display()))?;
+        if written_total != entry.uncompressed_size {
+            return Err(format!(
+                "Size mismatch for {} (expected {} B, got {} B)",
+                entry.raw_name, entry.uncompressed_size, written_total
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn find_extracted_setup_exe(dir: &Path, depth: usize) -> Option<PathBuf> {
+    let rd = fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    let mut fallback = None;
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            if fname.starts_with("setup_") {
+                if contains_inno_signature(&p) {
+                    return Some(p);
+                }
+                if fallback.is_none() {
+                    fallback = Some(p);
+                }
+            }
+        } else if p.is_dir() && depth > 0 {
+            subdirs.push(p);
+        }
+    }
+    for sub in subdirs {
+        if let Some(found) = find_extracted_setup_exe(&sub, depth - 1) {
+            return Some(found);
+        }
+    }
+    fallback
+}
+
+fn setup_installer_total_bytes(setup_exe: &Path) -> u64 {
+    let mut total = fs::metadata(setup_exe).map(|m| m.len()).unwrap_or(0);
+    if let (Some(dir), Some(stem)) = (setup_exe.parent(), setup_exe.file_stem().and_then(|s| s.to_str())) {
+        for idx in 1..=99u32 {
+            if let Ok(meta) = fs::metadata(dir.join(format!("{stem}-{idx}.bin"))) {
+                total = total.saturating_add(meta.len());
+            } else {
+                break;
+            }
+        }
+    }
+    total.max(1)
+}
+
+/// Install any discovered package (`GogExe`, `GogZip`, `XboxZip`, or `GenericZip`) with live
+/// progress updates, optional config generation, and optional source archive cleanup.
+pub fn install_package(
+    inst: &GogInstaller,
+    opts: InstallOptions,
+    done_bytes: Arc<AtomicU64>,
+    total_bytes: Arc<AtomicU64>,
+) -> Result<InstallSuccess, String> {
+    let dest_dir = inst.install_parent.join(&inst.slug);
+    match inst.kind {
+        InstallerKind::GogExe => {
+            extract_gog_installer_in_process(&inst.setup_exe, &dest_dir, done_bytes, total_bytes)?;
+            let fin = finalize_gog_game(&dest_dir, &inst.display_name)?;
+            if opts.delete_after {
+                let _ = inst.remove_installer_files();
+            }
+            Ok(InstallSuccess {
+                display_name: fin.name,
+                identity: Some(fin.identity),
+                badge: fin.pe_kind.badge(),
+                note: None,
+            })
+        }
+        InstallerKind::GogZip => {
+            let tmp_dir = inst.install_parent.join(format!(".tmp-zip-{}", inst.slug));
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let _guard = TempDirGuard(tmp_dir.clone());
+            extract_zip_archive(&inst.setup_exe, &tmp_dir, &done_bytes, &total_bytes)?;
+            let inner_exe = find_extracted_setup_exe(&tmp_dir, 2)
+                .ok_or_else(|| "No Inno Setup setup_*.exe found inside ZIP archive".to_owned())?;
+            done_bytes.store(0, Ordering::Relaxed);
+            total_bytes.store(setup_installer_total_bytes(&inner_exe), Ordering::Relaxed);
+            extract_gog_installer_in_process(&inner_exe, &dest_dir, done_bytes, total_bytes)?;
+            let fin = finalize_gog_game(&dest_dir, &inst.display_name)?;
+            drop(_guard);
+            if opts.delete_after {
+                let _ = inst.remove_installer_files();
+            }
+            Ok(InstallSuccess {
+                display_name: fin.name,
+                identity: Some(fin.identity),
+                badge: fin.pe_kind.badge(),
+                note: None,
+            })
+        }
+        InstallerKind::XboxZip => {
+            extract_zip_archive(&inst.setup_exe, &dest_dir, &done_bytes, &total_bytes)?;
+            let res = if opts.generate_config {
+                match library::ensure_game_config_for_dir(&dest_dir) {
+                    Ok((name, id, is_xsx)) => InstallSuccess {
+                        display_name: name,
+                        identity: Some(id),
+                        badge: if is_xsx { "XSX" } else { "PC" },
+                        note: None,
+                    },
+                    Err(_) => {
+                        let fin = finalize_gog_game(&dest_dir, &inst.display_name)?;
+                        InstallSuccess {
+                            display_name: fin.name,
+                            identity: Some(fin.identity),
+                            badge: fin.pe_kind.badge(),
+                            note: None,
+                        }
+                    }
+                }
+            } else {
+                InstallSuccess {
+                    display_name: inst.display_name.clone(),
+                    identity: None,
+                    badge: "XSX",
+                    note: Some("Extracted without config"),
+                }
+            };
+            if opts.delete_after {
+                let _ = inst.remove_installer_files();
+            }
+            Ok(res)
+        }
+        InstallerKind::GenericZip => {
+            extract_zip_archive(&inst.setup_exe, &dest_dir, &done_bytes, &total_bytes)?;
+            let res = if opts.generate_config {
+                if let Ok((name, id, is_xsx)) = library::ensure_game_config_for_dir(&dest_dir) {
+                    InstallSuccess {
+                        display_name: name,
+                        identity: Some(id),
+                        badge: if is_xsx { "XSX" } else { "PC" },
+                        note: None,
+                    }
+                } else {
+                    match finalize_gog_game(&dest_dir, &inst.display_name) {
+                        Ok(fin) => {
+                            if matches!(fin.pe_kind, PeLaunchKind::XboxSeries) {
+                                let _ = library::ensure_game_config_for_dir(&dest_dir);
+                            }
+                            InstallSuccess {
+                                display_name: fin.name,
+                                identity: Some(fin.identity),
+                                badge: fin.pe_kind.badge(),
+                                note: None,
+                            }
+                        }
+                        Err(_) => InstallSuccess {
+                            display_name: inst.display_name.clone(),
+                            identity: None,
+                            badge: "ZIP",
+                            note: Some("No executable found — config skipped"),
+                        },
+                    }
+                }
+            } else {
+                InstallSuccess {
+                    display_name: inst.display_name.clone(),
+                    identity: None,
+                    badge: "ZIP",
+                    note: Some("Extracted without config"),
+                }
+            };
+            if opts.delete_after {
+                let _ = inst.remove_installer_files();
+            }
+            Ok(res)
+        }
+    }
+}
+
+fn collect_installers_in_dir(scan_dir: &Path, install_parent: &Path, out: &mut Vec<GogInstaller>) {
+    let Ok(rd) = fs::read_dir(scan_dir) else { return };
+    let mut exes = Vec::new();
+    let mut zips = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if fname.to_ascii_lowercase().starts_with("setup_") && contains_inno_signature(&p) {
                 exes.push(p);
+            }
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+            let fname_low = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !fname_low.starts_with("trinityxsx-logs") {
+                zips.push(p);
             }
         }
     }
@@ -772,11 +1436,38 @@ fn collect_installers_in_dir(scan_dir: &Path, install_parent: &Path, out: &mut V
         }
         let (display_name, slug) = prettify_installer_name(stem);
         out.push(GogInstaller {
+            kind: InstallerKind::GogExe,
             display_name,
             slug,
             setup_exe,
             slice_files,
             total_bytes,
+            uncompressed_bytes: total_bytes,
+            zip_entry_count: 0,
+            install_parent: install_parent.to_path_buf(),
+        });
+    }
+
+    zips.sort();
+    for zip_path in zips {
+        if out.iter().any(|existing| existing.setup_exe == zip_path) {
+            continue;
+        }
+        let Ok(info) = inspect_zip_archive(&zip_path) else {
+            continue;
+        };
+        let stem = zip_path.file_stem().and_then(|s| s.to_str()).unwrap_or("game_archive");
+        let total_bytes = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
+        let (display_name, slug) = prettify_installer_name(stem);
+        out.push(GogInstaller {
+            kind: info.kind,
+            display_name,
+            slug,
+            setup_exe: zip_path,
+            slice_files: Vec::new(),
+            total_bytes,
+            uncompressed_bytes: info.uncompressed_bytes,
+            zip_entry_count: info.file_count,
             install_parent: install_parent.to_path_buf(),
         });
     }
@@ -3080,11 +3771,14 @@ mod tests {
         fs::write(&setup, b"MZ").unwrap();
         fs::write(&slice, b"BIN").unwrap();
         let inst = GogInstaller {
+            kind: InstallerKind::GogExe,
             display_name: "Demo".into(),
             slug: "demo".into(),
             setup_exe: setup.clone(),
             slice_files: vec![slice.clone()],
             total_bytes: 5,
+            uncompressed_bytes: 5,
+            zip_entry_count: 0,
             install_parent: tmp.clone(),
         };
         assert!(!inst.is_installed());
@@ -3230,5 +3924,260 @@ mod tests {
             "Integrity test failed! (corrupt/incomplete installer .bin — verify or re-copy)"
         );
         assert_eq!(format_inno_extract_error(2, "Could not open output file"), "Could not open output file");
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8], u16)], use_zip64: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data, method) in entries {
+            let lh_off = out.len() as u64;
+            let payload = if method == 8 { miniz_oxide::deflate::compress_to_vec(data, 6) } else { data.to_vec() };
+            let name_b = name.as_bytes();
+            let comp_len = payload.len() as u64;
+            let uncomp_len = data.len() as u64;
+
+            // Local file header
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // time/date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc
+            out.extend_from_slice(&(comp_len as u32).to_le_bytes());
+            out.extend_from_slice(&(uncomp_len as u32).to_le_bytes());
+            out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_b);
+            out.extend_from_slice(&payload);
+
+            // Central directory entry (optionally with ZIP64 extra field)
+            let mut extra = Vec::new();
+            let (cd_comp32, cd_uncomp32, cd_lh32) = if use_zip64 {
+                extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                extra.extend_from_slice(&24u16.to_le_bytes());
+                extra.extend_from_slice(&uncomp_len.to_le_bytes());
+                extra.extend_from_slice(&comp_len.to_le_bytes());
+                extra.extend_from_slice(&lh_off.to_le_bytes());
+                (u32::MAX, u32::MAX, u32::MAX)
+            } else {
+                (comp_len as u32, uncomp_len as u32, lh_off as u32)
+            };
+
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&45u16.to_le_bytes());
+            cd.extend_from_slice(&45u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&cd_comp32.to_le_bytes());
+            cd.extend_from_slice(&cd_uncomp32.to_le_bytes());
+            cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&cd_lh32.to_le_bytes());
+            cd.extend_from_slice(name_b);
+            cd.extend_from_slice(&extra);
+        }
+
+        let cd_off = out.len() as u64;
+        let cd_sz = cd.len() as u64;
+        out.extend_from_slice(&cd);
+
+        if use_zip64 {
+            let z64_off = out.len() as u64;
+            out.extend_from_slice(b"PK\x06\x06");
+            out.extend_from_slice(&44u64.to_le_bytes());
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            out.extend_from_slice(&cd_sz.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+
+            // ZIP64 EOCD Locator
+            out.extend_from_slice(b"PK\x06\x07");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&z64_off.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+        }
+
+        // Standard EOCD
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(if use_zip64 { u16::MAX } else { entries.len() as u16 }).to_le_bytes());
+        out.extend_from_slice(&(if use_zip64 { u16::MAX } else { entries.len() as u16 }).to_le_bytes());
+        out.extend_from_slice(&(if use_zip64 { u32::MAX } else { cd_sz as u32 }).to_le_bytes());
+        out.extend_from_slice(&(if use_zip64 { u32::MAX } else { cd_off as u32 }).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn zip_scanner_classifies_gog_xbox_generic_and_skips_ps5_packages() {
+        let tmp = std::env::temp_dir().join(format!("trinityxsx-zip-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let installers = tmp.join("installers");
+        fs::create_dir_all(&installers).unwrap();
+
+        fs::write(
+            installers.join("my_gog_pack.zip"),
+            build_test_zip(&[("setup_cool_game.exe", b"MZ...", 0), ("setup_cool_game-1.bin", b"DATA", 8)], false),
+        )
+        .unwrap();
+        fs::write(
+            installers.join("cool_xbox_game.zip"),
+            build_test_zip(
+                &[("CoolXbox/MicrosoftGame.config", b"<Game/>", 8), ("CoolXbox/Game.exe", b"MZ\x90\x00", 0)],
+                true, // exercise ZIP64 EOCD + ZIP64 extra field!
+            ),
+        )
+        .unwrap();
+        fs::write(
+            installers.join("portable_pc.zip"),
+            build_test_zip(
+                &[("MyPortable/RunMe.exe", b"MZ\x90\x00", 8), ("MyPortable/readme.txt", b"hello", 0)],
+                false,
+            ),
+        )
+        .unwrap();
+        // PS5 homebrew package ZIP and TrinityXSX logs ZIP must be ignored.
+        fs::write(
+            installers.join("PPSA83601.zip"),
+            build_test_zip(&[("PPSA83601/sce_sys/param.json", b"{}", 0)], false),
+        )
+        .unwrap();
+        fs::write(installers.join("trinityxsx-logs-2026.zip"), build_test_zip(&[("session-0.log", b"log", 0)], false))
+            .unwrap();
+
+        let mut found = Vec::new();
+        collect_installers_in_dir(&installers, &tmp, &mut found);
+        assert_eq!(found.len(), 3);
+
+        let gog = found.iter().find(|i| i.slug == "my-gog-pack").unwrap();
+        assert_eq!(gog.kind, InstallerKind::GogZip);
+        assert_eq!(gog.zip_entry_count, 2);
+
+        let xsx = found.iter().find(|i| i.slug == "cool-xbox-game").unwrap();
+        assert_eq!(xsx.kind, InstallerKind::XboxZip);
+        assert_eq!(xsx.uncompressed_bytes, 7 + 4);
+
+        let gen = found.iter().find(|i| i.slug == "portable-pc").unwrap();
+        assert_eq!(gen.kind, InstallerKind::GenericZip);
+        assert_eq!(gen.uncompressed_bytes, 4 + 5);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zip_extractor_handles_store_deflate_zip64_progress_and_rejects_zip_slip() {
+        let tmp = std::env::temp_dir().join(format!("trinityxsx-zip-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Valid Store + Deflate ZIP64 with wrapper root folder
+        let payload_a = b"Hello stored file!";
+        let payload_b: Vec<u8> = (0..120_000).map(|i| (i % 251) as u8).collect();
+        let zip_path = tmp.join("bundle.zip");
+        fs::write(
+            &zip_path,
+            build_test_zip(&[("WrapperDir/a.txt", payload_a, 0), ("WrapperDir/sub/b.bin", &payload_b, 8)], true),
+        )
+        .unwrap();
+
+        let dest = tmp.join("out");
+        let done = Arc::new(AtomicU64::new(0));
+        let total = Arc::new(AtomicU64::new(1));
+        extract_zip_archive(&zip_path, &dest, &done, &total).unwrap();
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), payload_a);
+        assert_eq!(fs::read(dest.join("sub").join("b.bin")).unwrap(), payload_b);
+        assert_eq!(done.load(Ordering::Relaxed), (payload_a.len() + payload_b.len()) as u64);
+
+        // 2. Zip-Slip path traversal must be refused without writing outside dest
+        let evil_zip = tmp.join("evil.zip");
+        fs::write(&evil_zip, build_test_zip(&[("../escaped.txt", b"pwn", 0)], false)).unwrap();
+        let err = extract_zip_archive(&evil_zip, &tmp.join("safe"), &done, &total).unwrap_err();
+        assert!(err.contains("Unsafe ZIP path") || err.contains("no files"), "unexpected err: {err}");
+        assert!(!tmp.join("escaped.txt").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn install_package_generic_zip_respects_config_and_delete_options() {
+        let tmp = std::env::temp_dir().join(format!("trinityxsx-zip-pkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let installers = tmp.join("installers");
+        fs::create_dir_all(&installers).unwrap();
+
+        // Case A: Generic ZIP with PC executable, generate_config=true, delete_after=true
+        let zip_a = installers.join("my_portable_game.zip");
+        fs::write(&zip_a, build_test_zip(&[("MyPortable/Game.exe", b"MZ\x90\x00", 8)], false)).unwrap();
+        let inst_a = GogInstaller {
+            kind: InstallerKind::GenericZip,
+            display_name: "My Portable Game".into(),
+            slug: "my-portable-game".into(),
+            setup_exe: zip_a.clone(),
+            slice_files: Vec::new(),
+            total_bytes: fs::metadata(&zip_a).unwrap().len(),
+            uncompressed_bytes: 4,
+            zip_entry_count: 1,
+            install_parent: tmp.clone(),
+        };
+        let done = Arc::new(AtomicU64::new(0));
+        let total = Arc::new(AtomicU64::new(1));
+        let res_a = install_package(
+            &inst_a,
+            InstallOptions { delete_after: true, generate_config: true },
+            Arc::clone(&done),
+            Arc::clone(&total),
+        )
+        .unwrap();
+        assert!(res_a.identity.is_some());
+        assert!(tmp.join("my-portable-game").join("MicrosoftGame.config").is_file());
+        assert!(tmp.join("my-portable-game").join("Game.exe").is_file());
+        assert!(!zip_a.exists());
+
+        // Case B: Generic ZIP with generate_config=false, delete_after=false
+        let zip_b = installers.join("raw_mod_pack.zip");
+        fs::write(&zip_b, build_test_zip(&[("data/mod.pak", b"MODDATA", 0)], false)).unwrap();
+        let inst_b = GogInstaller {
+            kind: InstallerKind::GenericZip,
+            display_name: "Raw Mod Pack".into(),
+            slug: "raw-mod-pack".into(),
+            setup_exe: zip_b.clone(),
+            slice_files: Vec::new(),
+            total_bytes: fs::metadata(&zip_b).unwrap().len(),
+            uncompressed_bytes: 7,
+            zip_entry_count: 1,
+            install_parent: tmp.clone(),
+        };
+        let res_b = install_package(
+            &inst_b,
+            InstallOptions { delete_after: false, generate_config: false },
+            Arc::clone(&done),
+            Arc::clone(&total),
+        )
+        .unwrap();
+        assert!(res_b.identity.is_none());
+        assert_eq!(res_b.note, Some("Extracted without config"));
+        assert!(tmp.join("raw-mod-pack").join("data").join("mod.pak").is_file());
+        assert!(!tmp.join("raw-mod-pack").join("MicrosoftGame.config").exists());
+        assert!(zip_b.exists());
+
+        // Case C: Generic ZIP with no .exe and generate_config=true succeeds gracefully
+        let res_c =
+            install_package(&inst_b, InstallOptions { delete_after: false, generate_config: true }, done, total)
+                .unwrap();
+        assert!(res_c.identity.is_none());
+        assert_eq!(res_c.note, Some("No executable found — config skipped"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

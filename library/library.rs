@@ -1476,11 +1476,10 @@ fn unix_now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Pre-flight free-space check before extracting a GOG offline installer.
-/// Requires ~115% of the installer archive size for unpacked files + manifest.
+/// Pre-flight free-space check requiring at least `needed_bytes` free on `dest_parent`'s volume.
 /// Returns `Ok(())` when enough space is free (or when disk space cannot be queried),
 /// or `Err((needed_bytes, available_bytes))` when space is clearly insufficient.
-pub fn check_install_space(dest_parent: &Path, archive_bytes: u64) -> Result<(), (u64, u64)> {
+pub fn check_install_space_bytes(dest_parent: &Path, needed_bytes: u64) -> Result<(), (u64, u64)> {
     let probe = if dest_parent.is_dir() {
         dest_parent
     } else if let Some(p) = dest_parent.parent().filter(|p| p.is_dir()) {
@@ -1491,12 +1490,51 @@ pub fn check_install_space(dest_parent: &Path, archive_bytes: u64) -> Result<(),
     let Some((free, _total)) = query_disk_space(probe) else {
         return Ok(());
     };
-    let needed = archive_bytes.saturating_add(archive_bytes / 7);
-    if free < needed {
-        Err((needed, free))
+    if free < needed_bytes {
+        Err((needed_bytes, free))
     } else {
         Ok(())
     }
+}
+
+/// Pre-flight free-space check before extracting a GOG offline installer.
+/// Requires ~115% of the installer archive size for unpacked files + manifest.
+/// Returns `Ok(())` when enough space is free (or when disk space cannot be queried),
+/// or `Err((needed_bytes, available_bytes))` when space is clearly insufficient.
+pub fn check_install_space(dest_parent: &Path, archive_bytes: u64) -> Result<(), (u64, u64)> {
+    let needed = archive_bytes.saturating_add(archive_bytes / 7);
+    check_install_space_bytes(dest_parent, needed)
+}
+
+/// Parse an unpacked game folder that already contains `MicrosoftGame.config` (at root or `app/`)
+/// and, when it is an Xbox Series title, create its recommended initial `xcl.toml` if missing.
+/// Returns `Ok((display_name, identity, is_xbox_series))`.
+pub fn ensure_game_config_for_dir(game_dir: &Path) -> Result<(String, String, bool), String> {
+    let manifest_dir = if has_manifest(game_dir) {
+        game_dir.to_path_buf()
+    } else if has_manifest(&game_dir.join("app")) {
+        game_dir.join("app")
+    } else {
+        return Err("MicrosoftGame.config not found".into());
+    };
+    let game = from_folder(&manifest_dir, "").map_err(|e| format!("Invalid MicrosoftGame.config: {e}"))?;
+    let is_pc = matches!(
+        crate::library_gog::detect_pe_kind(&game.executable),
+        crate::library_gog::PeLaunchKind::PcNative { .. }
+    );
+    if !is_pc {
+        let settings = load_ui_settings(&ui_settings_file());
+        let profile = settings.current_profile();
+        let cfg_path = config_path_for_title(&game.identity);
+        if let Some(parent) = cfg_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut cfg = default_config_for_title(&game.title_id, &game.identity);
+        cfg.gamertag = profile.name.clone();
+        cfg.user_id = profile.user_id;
+        let _ = write_initial_config(&cfg_path, &cfg);
+    }
+    Ok((game.name, game.identity, !is_pc))
 }
 
 /// Write a sentinel file right before launching a game. If the process hard-crashes

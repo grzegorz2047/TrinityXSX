@@ -242,6 +242,48 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pl, "Not enough free space") => "Za mało wolnego miejsca na dysku",
         (Lang::Pl, "need") => "potrzeba",
         (Lang::Pl, "available") => "dostępne",
+        (Lang::Pl, "Install Games (GOG & ZIP)") => "Instalator gier (GOG i ZIP)",
+        (Lang::Pl, "Place GOG installers (setup_*.exe + .bin) or .zip archives in /mnt/ext1/xboxseries/installers/") => {
+            "Umieść instalatory GOG (setup_*.exe + .bin) lub archiwa .zip w /mnt/ext1/xboxseries/installers/"
+        }
+        (Lang::Pl, "No installers or ZIP archives found.") => "Nie znaleziono instalatorów ani archiwów ZIP.",
+        (Lang::Pl, "Copy GOG setup_*.exe (+ .bin) or .zip archives to /mnt/ext1/xboxseries/installers/ and press Triangle to rescan.") => {
+            "Skopiuj instalatory GOG (setup_*.exe + .bin) lub archiwa .zip do /mnt/ext1/xboxseries/installers/ i wciśnij Trójkąt."
+        }
+        (Lang::Pl, "Extract ZIP Archive") => "Rozpakuj archiwum ZIP",
+        (Lang::Pl, "Unpacked:") => "Po rozpakowaniu:",
+        (Lang::Pl, "Destination:") => "Folder docelowy:",
+        (Lang::Pl, "Delete .zip after extraction") => "Usuń plik .zip po rozpakowaniu",
+        (Lang::Pl, "Generate game configuration (MicrosoftGame.config & cover)") => {
+            "Wygeneruj konfigurację gry (MicrosoftGame.config i okładka)"
+        }
+        (Lang::Pl, "Start extraction") => "Rozpocznij rozpakowywanie",
+        (Lang::Pl, "Confirm") => "Potwierdź",
+        (Lang::Pl, "Extracted") => "Rozpakowano",
+        (Lang::Pl, "Extracted without config") => "rozpakowano bez generowania konfiguracji",
+        (Lang::Pl, "No executable found — config skipped") => "nie znaleziono pliku .exe — pominięto konfigurację",
+        (Lang::Pt, "Install Games (GOG & ZIP)") => "Instalar jogos (GOG e ZIP)",
+        (Lang::Pt, "Extract ZIP Archive") => "Extrair arquivo ZIP",
+        (Lang::Pt, "Unpacked:") => "Extraído:",
+        (Lang::Pt, "Destination:") => "Destino:",
+        (Lang::Pt, "Delete .zip after extraction") => "Excluir .zip após a extração",
+        (Lang::Pt, "Generate game configuration (MicrosoftGame.config & cover)") => {
+            "Gerar configuração do jogo (MicrosoftGame.config e capa)"
+        }
+        (Lang::Pt, "Start extraction") => "Iniciar extração",
+        (Lang::Pt, "Confirm") => "Confirmar",
+        (Lang::Pt, "Extracted") => "Extraído",
+        (Lang::Es, "Install Games (GOG & ZIP)") => "Instalar juegos (GOG y ZIP)",
+        (Lang::Es, "Extract ZIP Archive") => "Extraer archivo ZIP",
+        (Lang::Es, "Unpacked:") => "Descomprimido:",
+        (Lang::Es, "Destination:") => "Destino:",
+        (Lang::Es, "Delete .zip after extraction") => "Eliminar .zip tras la extracción",
+        (Lang::Es, "Generate game configuration (MicrosoftGame.config & cover)") => {
+            "Generar configuración del juego (MicrosoftGame.config y portada)"
+        }
+        (Lang::Es, "Start extraction") => "Iniciar extracción",
+        (Lang::Es, "Confirm") => "Confirmar",
+        (Lang::Es, "Extracted") => "Extraído",
         (Lang::Pt, "All") => "Todos",
         (Lang::Pt, "Favorites") => "Favoritos",
         (Lang::Pt, "Filter") => "Filtro",
