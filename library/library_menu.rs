@@ -46,6 +46,9 @@ const STICK_THRESHOLD: i16 = 18000;
 const REPEAT_DELAY_TICKS: u8 = 14; // ~350 ms at 25 ms timer
 const REPEAT_INTERVAL_TICKS: u8 = 4; // ~100 ms
 const AUTO_WATCH_TICKS: u16 = 200; // ~5 s at 25 ms timer
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+const LAUNCH_SPLASH_TICKS_PC: u8 = 8; // ~200 ms before seamless handoff to pw_runner's animated loading card
+const LAUNCH_SPLASH_TICKS_XBOX: u8 = 14; // ~350 ms so the Launching card is readable before in-process XCL startup
 const CARD_BG_RGB: (u8, u8, u8) = (24, 37, 44);
 
 type ReadPad = unsafe extern "system" fn(u32, *mut PadState) -> u32;
@@ -68,6 +71,23 @@ enum Screen {
     Paths,
     Browser,
     WebQr,
+    Launching,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingConfirm {
+    ExitApp,
+    DeleteInstaller(usize),
+    ClearShaderCache,
+    ResetGameConfig,
+}
+
+struct LaunchPreview {
+    name: String,
+    mode_badge: String,
+    controls_label: String,
+    logo: Option<PathBuf>,
+    is_pc: bool,
 }
 
 struct InstallJob {
@@ -155,7 +175,12 @@ struct Menu {
     previous: Option<u16>,
     hold_dir: u16,
     hold_ticks: u8,
-    chosen: Option<(String, PcInputMode, PathBuf)>,
+    confirm: Option<(PendingConfirm, Instant)>,
+    prev_confirm: Option<(PendingConfirm, Instant)>,
+    launch_info: Option<LaunchPreview>,
+    launch_ticks: u8,
+    crash_banner: Option<library::LaunchOutcome>,
+    chosen: Option<(String, String, PcInputMode, PathBuf)>,
     status: String,
     read_pad: Option<ReadPad>,
 }
@@ -301,7 +326,17 @@ impl Menu {
         self.screen = Screen::GameSettings;
     }
 
-    fn cycle_setting(&mut self, forward: bool) {
+    fn arm_or_confirm(&mut self, action: PendingConfirm, prompt: String) -> bool {
+        if self.prev_confirm.is_some_and(|(armed, _)| armed == action) {
+            self.prev_confirm = None;
+            return true;
+        }
+        self.confirm = Some((action, Instant::now()));
+        self.status = prompt;
+        false
+    }
+
+    fn cycle_setting(&mut self, forward: bool, from_cross: bool) {
         if self.is_pc_preview() {
             let lang = self.ui.language;
             match self.settings_row {
@@ -352,6 +387,20 @@ impl Menu {
                     }
                 }
                 4 => {
+                    if !from_cross {
+                        return;
+                    }
+                    let (cur_files, _) = self.preview_shader_cache.unwrap_or((0, 0));
+                    if cur_files == 0 {
+                        self.status = tr(lang, "Shader cache is already empty").into();
+                        return;
+                    }
+                    if !self.arm_or_confirm(
+                        PendingConfirm::ClearShaderCache,
+                        tr(lang, "Press X again to clear shader cache for ALL games").into(),
+                    ) {
+                        return;
+                    }
                     let (files, bytes) = library::clear_shader_cache();
                     self.preview_shader_cache = Some(library::shader_cache_summary());
                     let files_lbl = count_noun(lang, files, "file", "files", "plik", "pliki", "plików");
@@ -460,10 +509,24 @@ impl Menu {
                 self.settings_cfg.vkd3d_feature_level = OPTS[step(cur, OPTS.len())].into();
             }
             12 => {
-                // Action row: Clear shader cache (all titles share it; xcl.toml is not touched)
+                // Action row: Clear shader cache (Cross only + two-step confirm; xcl.toml is not touched)
+                if !from_cross {
+                    return;
+                }
+                let lang = self.ui.language;
+                let (cur_files, _) = self.preview_shader_cache.unwrap_or((0, 0));
+                if cur_files == 0 {
+                    self.status = tr(lang, "Shader cache is already empty").into();
+                    return;
+                }
+                if !self.arm_or_confirm(
+                    PendingConfirm::ClearShaderCache,
+                    tr(lang, "Press X again to clear shader cache for ALL games").into(),
+                ) {
+                    return;
+                }
                 let (files, bytes) = library::clear_shader_cache();
                 self.preview_shader_cache = Some(library::shader_cache_summary());
-                let lang = self.ui.language;
                 let files_lbl = count_noun(lang, files, "file", "files", "plik", "pliki", "plików");
                 self.status = format!(
                     "{}: {files_lbl} ({:.1} MiB)",
@@ -739,7 +802,11 @@ impl Menu {
     }
 
     fn input(&mut self, buttons: u16) -> bool {
-        match self.screen {
+        if self.screen == Screen::Launching {
+            return false;
+        }
+        self.prev_confirm = self.confirm.take().filter(|(_, at)| at.elapsed() < CONFIRM_TIMEOUT);
+        let done = match self.screen {
             Screen::Library => self.input_library(buttons),
             Screen::GameSettings => self.input_game_settings(buttons),
             Screen::AppSettings => self.input_app_settings(buttons),
@@ -747,7 +814,10 @@ impl Menu {
             Screen::Paths => self.input_paths(buttons),
             Screen::Browser => self.input_browser(buttons),
             Screen::WebQr => self.input_web_qr(buttons),
-        }
+            Screen::Launching => false,
+        };
+        self.prev_confirm = None;
+        done
     }
 
     fn start_selected_install(&mut self) {
@@ -857,6 +927,15 @@ impl Menu {
         }
         if buttons & R1 != 0 {
             if let Some(inst) = self.installers.get(self.installer_row).cloned() {
+                let gib = (inst.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                let prompt = format!(
+                    "{}: {} ({gib:.2} GiB)",
+                    tr(lang, "Press R1 again to permanently delete installer"),
+                    inst.display_name
+                );
+                if !self.arm_or_confirm(PendingConfirm::DeleteInstaller(self.installer_row), prompt) {
+                    return false;
+                }
                 let removed = inst.remove_installer_files();
                 self.installers = library_gog::scan_gog_installers(&self.paths);
                 if !self.installers.is_empty() && self.installer_row >= self.installers.len() {
@@ -1035,9 +1114,16 @@ impl Menu {
 
     fn input_library(&mut self, buttons: u16) -> bool {
         if buttons & CIRCLE != 0 {
-            return true;
+            if self.arm_or_confirm(
+                PendingConfirm::ExitApp,
+                tr(self.ui.language, "Press Circle again to exit TrinityXSX").into(),
+            ) {
+                return true;
+            }
+            return false;
         }
         if buttons & SQUARE != 0 {
+            self.crash_banner = None;
             self.status.clear();
             if !self.paths.is_empty() && self.path_row >= self.paths.len() {
                 self.path_row = self.paths.len() - 1;
@@ -1046,19 +1132,26 @@ impl Menu {
             return false;
         }
         if buttons & L1 != 0 {
+            self.crash_banner = None;
             self.screen = Screen::WebQr;
             return false;
         }
         if buttons & START != 0 {
+            self.crash_banner = None;
             self.status.clear();
             self.screen = Screen::AppSettings;
             return false;
         }
         if buttons & R1 != 0 && !self.catalog.games.is_empty() {
+            self.crash_banner = None;
             self.open_game_settings();
             return false;
         }
         if buttons & TRIANGLE != 0 {
+            if self.crash_banner.take().is_some() {
+                self.status.clear();
+                return false;
+            }
             self.scan();
             self.status = if self.catalog.skipped == 0 {
                 format!("Rescanned {} folder(s)", self.paths.len())
@@ -1096,15 +1189,46 @@ impl Menu {
                 let exe = library::resolve_game_executable(game, &self.ui);
                 let name = game.name.clone();
                 let id = game.identity.clone();
+                let logo = game.logo.clone();
                 let mut effective_game = game.clone();
                 effective_game.executable = exe.clone();
                 match library::prepare_with_profile(&effective_game, self.ui.current_profile()) {
                     Ok(()) => {
+                        let pe_kind = library_gog::detect_pe_kind(&exe);
+                        let is_pc = !matches!(pe_kind, PeLaunchKind::XboxSeries);
                         let input_mode = self.ui.pc_input_mode(&id);
+                        let lang = self.ui.language;
+                        let controls_label = if let PeLaunchKind::PcNative { has_gamepad_api, .. } = pe_kind {
+                            match input_mode.resolve(has_gamepad_api) {
+                                PcInputMode::Gamepad => tr(lang, "Gamepad (XInput)").to_owned(),
+                                PcInputMode::MouseKeyboard => tr(lang, "Mouse + WASD (RTS / RPG)").to_owned(),
+                                PcInputMode::ArrowsAction => tr(lang, "Arrows + Action (Classic)").to_owned(),
+                                PcInputMode::FpsWasd => tr(lang, "FPS (WASD + Right Stick)").to_owned(),
+                                PcInputMode::Auto => tr(lang, "Auto").to_owned(),
+                            }
+                        } else {
+                            self.ui.current_profile().name.clone()
+                        };
                         self.ui.record_recent(&id);
                         let _ = library::save_ui_settings(&self.ui_file, &self.ui);
-                        self.chosen = Some((name, input_mode, exe));
-                        return true;
+                        let _ = library::record_active_launch(
+                            &library::storage_root_dir(),
+                            &name,
+                            &id,
+                            if is_pc { "pc" } else { "xbox" },
+                        );
+                        self.crash_banner = None;
+                        self.launch_info = Some(LaunchPreview {
+                            name: name.clone(),
+                            mode_badge: pe_kind.badge().to_owned(),
+                            controls_label,
+                            logo,
+                            is_pc,
+                        });
+                        self.launch_ticks = if is_pc { LAUNCH_SPLASH_TICKS_PC } else { LAUNCH_SPLASH_TICKS_XBOX };
+                        self.chosen = Some((name, id, input_mode, exe));
+                        self.screen = Screen::Launching;
+                        return false;
                     }
                     Err(error) => self.status = format!("Cannot start game: {error}"),
                 }
@@ -1130,12 +1254,18 @@ impl Menu {
             self.settings_row = wrap_down(self.settings_row, count);
         }
         if buttons & (CROSS | RIGHT) != 0 {
-            self.cycle_setting(true);
+            self.cycle_setting(true, (buttons & CROSS) != 0);
         }
         if buttons & LEFT != 0 {
-            self.cycle_setting(false);
+            self.cycle_setting(false, false);
         }
         if buttons & TRIANGLE != 0 && !self.is_pc_preview() {
+            if !self.arm_or_confirm(
+                PendingConfirm::ResetGameConfig,
+                tr(self.ui.language, "Press Triangle again to reset xcl.toml to recommended preset").into(),
+            ) {
+                return false;
+            }
             if let Some(game) = self.catalog.games.get(self.selected) {
                 match library::reset_game_config(game) {
                     Ok(preset) => {
@@ -1827,29 +1957,63 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                 }
             }
 
-            if let Some(web) = &menu.web {
-                let web_right = if menu.storage_line.is_empty() { right } else { left + ((right - left) * 56) / 100 };
-                text(
-                    dc,
-                    &format!("{}:  {}   ·   PIN {}   (L1 -> QR)", t("Web & Logs"), web.url, web.pin),
-                    region(left, 852, web_right, 34),
-                    scale(21),
-                    400,
-                    muted,
-                );
+            if let Some(outcome) = menu.crash_banner.as_ref().filter(|_| menu.confirm.is_none()) {
+                let banner_bg = rgb(52, 38, 22);
+                fill(dc, region(left, 842, right, 94), banner_bg);
+                fill(dc, region(left, 842, left + scale(6), 94), amber);
+                let headline = match outcome.reason {
+                    library::LaunchExitReason::Crash => {
+                        format!("{}: {}", t("Previous launch ended unexpectedly"), outcome.game)
+                    }
+                    library::LaunchExitReason::NonZeroExit(code) => {
+                        format!("{} (exit {code}): {}", t("Previous launch failed"), outcome.game)
+                    }
+                    library::LaunchExitReason::QuickExit => {
+                        if let Some(secs) = outcome.duration_secs {
+                            format!("{} ({secs}s): {}", t("Previous launch exited quickly"), outcome.game)
+                        } else {
+                            format!("{}: {}", t("Previous launch exited quickly"), outcome.game)
+                        }
+                    }
+                };
+                let sub = if !outcome.detail.is_empty() {
+                    format!("{}   ·   {}", outcome.detail, t("Triangle: Dismiss"))
+                } else {
+                    format!(
+                        "{}   ·   {}",
+                        t("Check R1 (Game settings) or L1 (Web Companion -> Logs ZIP)"),
+                        t("Triangle: Dismiss")
+                    )
+                };
+                text(dc, &headline, region(left + scale(22), 850, right - scale(18), 38), scale(23), 700, amber);
+                text(dc, &sub, region(left + scale(22), 892, right - scale(18), 36), scale(20), 400, snow);
+            } else {
+                if let Some(web) = &menu.web {
+                    let web_right =
+                        if menu.storage_line.is_empty() { right } else { left + ((right - left) * 56) / 100 };
+                    text(
+                        dc,
+                        &format!("{}:  {}   ·   PIN {}   (L1 -> QR)", t("Web & Logs"), web.url, web.pin),
+                        region(left, 852, web_right, 34),
+                        scale(21),
+                        400,
+                        muted,
+                    );
+                }
+                if !menu.storage_line.is_empty() {
+                    text_aligned(
+                        dc,
+                        &menu.storage_line,
+                        region(left + ((right - left) * 56) / 100, 852, right, 34),
+                        scale(20),
+                        400,
+                        muted,
+                        DT_SINGLELINE | DT_RIGHT | DT_END_ELLIPSIS,
+                    );
+                }
+                let (st_color, st_weight) = if menu.confirm.is_some() { (amber, 700) } else { (mint, 400) };
+                text(dc, &menu.status, region(left, 896, right, 38), scale(23), st_weight, st_color);
             }
-            if !menu.storage_line.is_empty() {
-                text_aligned(
-                    dc,
-                    &menu.storage_line,
-                    region(left + ((right - left) * 56) / 100, 852, right, 34),
-                    scale(20),
-                    400,
-                    muted,
-                    DT_SINGLELINE | DT_RIGHT | DT_END_ELLIPSIS,
-                );
-            }
-            text(dc, &menu.status, region(left, 896, right, 38), scale(23), 400, mint);
             draw_button_hints(
                 dc,
                 left,
@@ -2132,7 +2296,8 @@ unsafe fn paint(window: HWND, menu: &Menu) {
             }
             let del_lbl = t(if menu.delete_installer_after { "On" } else { "Off" });
             let del_text = format!("{} {del_lbl}", t("Delete files after:"));
-            text(dc, &menu.status, region(left, 892, right, 38), scale(23), 400, mint);
+            let (st_color, st_weight) = if menu.confirm.is_some() { (amber, 700) } else { (mint, 400) };
+            text(dc, &menu.status, region(left, 892, right, 38), scale(23), st_weight, st_color);
             if menu.install_job.is_some() {
                 text(
                     dc,
@@ -2205,7 +2370,8 @@ unsafe fn paint(window: HWND, menu: &Menu) {
 
             let (_, _, about) = menu.setting_row_info(menu.settings_row);
             text(dc, about, region(left, 826, right, 44), scale(22), 400, snow);
-            text(dc, &menu.status, region(left, 892, right, 38), scale(23), 400, mint);
+            let (st_color, st_weight) = if menu.confirm.is_some() { (amber, 700) } else { (mint, 400) };
+            text(dc, &menu.status, region(left, 892, right, 38), scale(23), st_weight, st_color);
             if is_pc {
                 draw_button_hints(
                     dc,
@@ -2466,6 +2632,77 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                 &[(BtnIcon::Circle, t("Back")), (BtnIcon::Pill("L1"), t("Back to library"))],
             );
         }
+
+        Screen::Launching => {
+            let card_w = ((right - left) * 72) / 100;
+            let card_l = left + ((right - left) - card_w) / 2;
+            let card_r = card_l + card_w;
+            fill(dc, region(card_l, 236, card_r, 540), panel_bg);
+            fill(dc, region(card_l, 236, card_r, 6), mint);
+
+            if let Some(info) = &menu.launch_info {
+                let art_w = scale(260);
+                let art_h = scale(180);
+                let art_x = card_l + (card_w - art_w) / 2;
+                let art_y = scale(278);
+                let cover = info.logo.as_ref().and_then(|p| menu.cover_cache.get(p));
+                if let Some(img) = cover {
+                    draw_dib(dc, img, art_x, art_y, art_w, art_h);
+                } else {
+                    fill(dc, RECT { left: art_x, top: art_y, right: art_x + art_w, bottom: art_y + art_h }, card_bg);
+                    text_aligned(
+                        dc,
+                        if info.is_pc { "PC" } else { "XSX" },
+                        RECT { left: art_x, top: art_y, right: art_x + art_w, bottom: art_y + art_h },
+                        scale(52),
+                        700,
+                        mint,
+                        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                    );
+                }
+
+                let inner_l = card_l + scale(36);
+                let inner_r = card_r - scale(36);
+                text_aligned(
+                    dc,
+                    &format!("{}  {}", t("Launching"), info.name),
+                    region(inner_l, 488, inner_r, 56),
+                    scale(38),
+                    700,
+                    snow,
+                    DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS,
+                );
+                text_aligned(
+                    dc,
+                    &format!("[{}]   ·   {}", info.mode_badge, info.controls_label),
+                    region(inner_l, 558, inner_r, 38),
+                    scale(24),
+                    600,
+                    mint,
+                    DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS,
+                );
+                let note =
+                    t(if info.is_pc { "Switching to PC/GOG runtime..." } else { "Initializing graphics & shaders..." });
+                text_aligned(
+                    dc,
+                    note,
+                    region(inner_l, 616, inner_r, 36),
+                    scale(23),
+                    400,
+                    muted,
+                    DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS,
+                );
+                text_aligned(
+                    dc,
+                    t("Touchpad (right) / L3+R3: Quick Menu   ·   F9: PC Menu"),
+                    region(inner_l, 706, inner_r, 36),
+                    scale(21),
+                    400,
+                    snow,
+                    DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS,
+                );
+            }
+        }
     }
 
     if !mem_dc.is_null() && !mem_bmp.is_null() && dc == mem_dc {
@@ -2497,6 +2734,19 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             return 0;
         }
         WM_TIMER => {
+            if menu.screen == Screen::Launching {
+                if menu.launch_ticks == 0 {
+                    DestroyWindow(window);
+                    return 0;
+                }
+                menu.launch_ticks = menu.launch_ticks.saturating_sub(1);
+                return 0;
+            }
+            if menu.confirm.is_some_and(|(_, at)| at.elapsed() >= CONFIRM_TIMEOUT) {
+                menu.confirm = None;
+                menu.status.clear();
+                InvalidateRect(window, null(), 0);
+            }
             if menu.poll_install_job() {
                 InvalidateRect(window, null(), 0);
             }
@@ -2562,7 +2812,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
     0
 }
 
-fn choose(primary_root: Option<PathBuf>) -> Result<Option<(String, PcInputMode, PathBuf)>, String> {
+fn choose(primary_root: Option<PathBuf>) -> Result<Option<(String, String, PcInputMode, PathBuf)>, String> {
     let read_pad = unsafe {
         super::system_proc("xinput1_4.dll", "XInputGetState")
             .or_else(|| super::system_proc("xinput1_3.dll", "XInputGetState"))
@@ -2571,6 +2821,7 @@ fn choose(primary_root: Option<PathBuf>) -> Result<Option<(String, PcInputMode, 
     let paths_file = library::paths_file();
     let ui_file = library::ui_settings_file();
     let profile_file = library::runtime_profile_file();
+    let crash_banner = library::take_launch_outcome(&library::storage_root_dir());
     let ui = library::load_ui_settings(&ui_file);
     let framegen = library::read_framegen_setting(&profile_file);
     let show_fps = library::read_show_fps_setting(&profile_file);
@@ -2635,6 +2886,11 @@ fn choose(primary_root: Option<PathBuf>) -> Result<Option<(String, PcInputMode, 
         previous: None,
         hold_dir: 0,
         hold_ticks: 0,
+        confirm: None,
+        prev_confirm: None,
+        launch_info: None,
+        launch_ticks: 0,
+        crash_banner,
         chosen: None,
         status: String::new(),
         read_pad,
@@ -2770,13 +3026,20 @@ pub fn run(root: Option<PathBuf>, list: bool) -> i32 {
     if let Some(executable) = library::take_restart_game_target() {
         println!("TrinityXSX: restarting last game {}", executable.display());
         let _ = library::save_last_launched_game(&executable);
-        return xcl::launcher::run_with(&executable, &[], true);
+        let root_dir = library::storage_root_dir();
+        let label = executable.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Game".into());
+        let _ = library::record_active_launch(&root_dir, &label, "", "xbox");
+        let started = Instant::now();
+        let code = xcl::launcher::run_with(&executable, &[], true);
+        library::finish_active_launch(&root_dir, &label, "", "xbox", code, started.elapsed().as_secs(), None);
+        return code;
     }
     match std::thread::spawn(move || choose(root)).join() {
-        Ok(Ok(Some((name, input_mode, executable)))) => {
+        Ok(Ok(Some((name, id, input_mode, executable)))) => {
             let pe_kind = library_gog::detect_pe_kind(&executable);
             println!("TrinityXSX: starting {} [{}]", executable.display(), pe_kind.badge());
             let _ = library::save_last_launched_game(&executable);
+            let root_dir = library::storage_root_dir();
             if let PeLaunchKind::PcNative { is_64bit, prefer_opengl, has_gamepad_api } = pe_kind {
                 if library_gog::ps5_pc_handoff_available() {
                     let resolved_mode = input_mode.resolve(has_gamepad_api);
@@ -2794,7 +3057,17 @@ pub fn run(root: Option<PathBuf>, list: bool) -> i32 {
                     }
                 }
             }
-            xcl::launcher::run_with(&executable, &[], true)
+            let started = Instant::now();
+            let code = xcl::launcher::run_with(&executable, &[], true);
+            let elapsed = started.elapsed().as_secs();
+            let detail = if code != 0 || elapsed < library::QUICK_EXIT_SECS {
+                library::latest_title_log_error(&id)
+            } else {
+                String::new()
+            };
+            let detail_opt = (!detail.is_empty()).then_some(detail.as_str());
+            library::finish_active_launch(&root_dir, &name, &id, "xbox", code, elapsed, detail_opt);
+            code
         }
         Ok(Ok(None)) => 0,
         Ok(Err(error)) => {
