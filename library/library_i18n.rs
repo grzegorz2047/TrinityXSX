@@ -609,8 +609,19 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pl, "Auto uses Gamepad if the game supports controllers, or Stick-as-Mouse otherwise. You can also switch live via the Touchpad menu.") => {
             "Auto wybiera Pad, jeśli gra obsługuje kontroler, lub Mysz na gałce. W grze przełączysz tryb w menu Touchpada."
         }
+        (Lang::Pl, "Next Launch Diagnostics") => "Diagnostyka następnego uruchomienia",
+        (Lang::Pl, "Next launch: Crash trace (+seh)") => "Następny start: Ślad crasha (+seh)",
+        (Lang::Pl, "Next launch: File & Memory trace") => "Następny start: Pliki i pamięć",
+        (Lang::Pl, "Next launch: Full trace") => "Następny start: Pełna diagnostyka",
+        (Lang::Pl, "Arms extra Wine crash/file/memory tracing for the NEXT launch only (resets to Off automatically). Download logs via Web Companion (L1).") => {
+            "Włącza dodatkowe logi crashy/plików/pamięci Wine TYLKO na następny start (potem wyłącza się samo). Pobierz paczkę logów przez Panel WWW (L1)."
+        }
 
         // Portuguese
+        (Lang::Pt, "Next Launch Diagnostics") => "Diagnóstico do próximo início",
+        (Lang::Pt, "Next launch: Crash trace (+seh)") => "Próximo início: Rastro de crash (+seh)",
+        (Lang::Pt, "Next launch: File & Memory trace") => "Próximo início: Arquivos e memória",
+        (Lang::Pt, "Next launch: Full trace") => "Próximo início: Diagnóstico completo",
         (Lang::Pt, "PC Controls") => "Controles (PC)",
         (Lang::Pt, "Executable") => "Executável",
         (Lang::Pt, "Gamepad") => "Controle",
@@ -636,6 +647,10 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pt, "Library updated automatically") => "Lista de jogos atualizada automaticamente",
 
         // Spanish
+        (Lang::Es, "Next Launch Diagnostics") => "Diagnóstico del próximo inicio",
+        (Lang::Es, "Next launch: Crash trace (+seh)") => "Próximo inicio: Traza de fallo (+seh)",
+        (Lang::Es, "Next launch: File & Memory trace") => "Próximo inicio: Archivos y memoria",
+        (Lang::Es, "Next launch: Full trace") => "Próximo inicio: Diagnóstico completo",
         (Lang::Es, "PC Controls") => "Controles (PC)",
         (Lang::Es, "Executable") => "Ejecutable",
         (Lang::Es, "Gamepad") => "Mando",

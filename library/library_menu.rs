@@ -26,7 +26,7 @@ const SETTINGS_ROWS: usize = 8;
 /// Rows of the app settings screen; the last one restarts TrinityXSX.
 const APP_ROWS: usize = 8;
 const SETTINGS_COUNT: usize = 13;
-const PC_SETTINGS_COUNT: usize = 5;
+const PC_SETTINGS_COUNT: usize = 6;
 
 const UP: u16 = 0x0001;
 const DOWN: u16 = 0x0002;
@@ -518,6 +518,17 @@ impl Menu {
                     }
                 }
                 4 => {
+                    let cur = library_gog::read_pc_diag_once();
+                    let next = if forward { cur.next() } else { cur.prev() };
+                    match library_gog::write_pc_diag_once(next) {
+                        Ok(()) => {
+                            self.status =
+                                format!("{}: {}", tr(lang, "Next Launch Diagnostics"), tr(lang, next.label_key()));
+                        }
+                        Err(e) => self.status = format!("Cannot save diagnostic mode: {e}"),
+                    }
+                }
+                5 => {
                     if !from_cross {
                         return;
                     }
@@ -765,6 +776,14 @@ impl Menu {
                         t("PC Controls"),
                         value,
                         t("Choose Gamepad (XInput) or a DualSense keyboard/mouse preset (WASD, Arrows+Action, FPS). You can also toggle live via Touchpad."),
+                    )
+                }
+                4 => {
+                    let diag = library_gog::read_pc_diag_once();
+                    (
+                        t("Next Launch Diagnostics"),
+                        t(diag.label_key()).to_owned(),
+                        t("Arms extra Wine crash/file/memory tracing for the NEXT launch only (resets to Off automatically). Download logs via Web Companion (L1)."),
                     )
                 }
                 _ => {

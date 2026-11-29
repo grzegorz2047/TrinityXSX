@@ -139,6 +139,7 @@ jobs:
                "tests/test_pw_app_profile.c src/pw_app_profile.c" \
                "tests/test_pw_game_profile.c src/pw_game_profile.c src/pw_app_profile.c" \
                "-D_DEFAULT_SOURCE tests/test_pw_wine_library.c native/pw_wine_library.c src/pw_game_profile.c src/pw_app_profile.c src/pw_profile_catalog.c" \
+               "tests/test_pw_wine_launch.c src/pw_wine_launch.c" \
                "tests/test_pw_game_menu.c src/pw_game_menu.c" \
                "tests/test_pw_spinner.c src/pw_spinner.c" \
                "tests/test_pw_launcher_render.c src/pw_launcher_render.c" \

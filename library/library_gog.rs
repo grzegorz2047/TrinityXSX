@@ -126,6 +126,137 @@ impl PcInputMode {
     }
 }
 
+/// One-shot diagnostic trace mode applied to the *next* PC/GOG game handoff launch,
+/// then automatically reset to `Off` so normal gameplay never pays trace overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PcDiagnosticMode {
+    #[default]
+    Off,
+    /// Captures Windows structured exceptions / C++ crashes (`err+all,+seh`).
+    CrashTrace,
+    /// Captures missing files, path mismatches, and virtual memory warnings (`err+all,warn+file,warn+virtual`).
+    FileMemoryTrace,
+    /// Captures both exceptions and file/memory warnings (`err+all,+seh,warn+file,warn+virtual`).
+    FullTrace,
+}
+
+impl PcDiagnosticMode {
+    pub const ALL: [PcDiagnosticMode; 4] = [
+        PcDiagnosticMode::Off,
+        PcDiagnosticMode::CrashTrace,
+        PcDiagnosticMode::FileMemoryTrace,
+        PcDiagnosticMode::FullTrace,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            PcDiagnosticMode::Off => "off",
+            PcDiagnosticMode::CrashTrace => "crash",
+            PcDiagnosticMode::FileMemoryTrace => "file_mem",
+            PcDiagnosticMode::FullTrace => "full",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "crash" | "seh" | "crash_trace" => PcDiagnosticMode::CrashTrace,
+            "file_mem" | "file" | "memory" | "file_memory" => PcDiagnosticMode::FileMemoryTrace,
+            "full" | "all" | "full_trace" => PcDiagnosticMode::FullTrace,
+            _ => PcDiagnosticMode::Off,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            PcDiagnosticMode::Off => PcDiagnosticMode::CrashTrace,
+            PcDiagnosticMode::CrashTrace => PcDiagnosticMode::FileMemoryTrace,
+            PcDiagnosticMode::FileMemoryTrace => PcDiagnosticMode::FullTrace,
+            PcDiagnosticMode::FullTrace => PcDiagnosticMode::Off,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            PcDiagnosticMode::Off => PcDiagnosticMode::FullTrace,
+            PcDiagnosticMode::CrashTrace => PcDiagnosticMode::Off,
+            PcDiagnosticMode::FileMemoryTrace => PcDiagnosticMode::CrashTrace,
+            PcDiagnosticMode::FullTrace => PcDiagnosticMode::FileMemoryTrace,
+        }
+    }
+
+    /// `WINEDEBUG` value written into `[debug] winedebug = ...` (always fits `PW_GAME_WINEDEBUG_CAPACITY`).
+    pub fn winedebug_value(self) -> &'static str {
+        match self {
+            PcDiagnosticMode::Off => "err+all",
+            PcDiagnosticMode::CrashTrace => "err+all,+seh",
+            PcDiagnosticMode::FileMemoryTrace => "err+all,warn+file,warn+virtual",
+            PcDiagnosticMode::FullTrace => "err+all,+seh,warn+file,warn+virtual",
+        }
+    }
+
+    /// Translation key for displaying this diagnostic mode in menus and status bars.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            PcDiagnosticMode::Off => "Off (normal play)",
+            PcDiagnosticMode::CrashTrace => "Next launch: Crash trace (+seh)",
+            PcDiagnosticMode::FileMemoryTrace => "Next launch: File & Memory trace",
+            PcDiagnosticMode::FullTrace => "Next launch: Full trace",
+        }
+    }
+}
+
+const PC_DIAG_ONCE_FILE: &str = "pc_diag_once.txt";
+
+pub fn read_pc_diag_once_in(root: &Path) -> PcDiagnosticMode {
+    fs::read_to_string(root.join(PC_DIAG_ONCE_FILE))
+        .map(|s| PcDiagnosticMode::parse(&s))
+        .unwrap_or(PcDiagnosticMode::Off)
+}
+
+pub fn write_pc_diag_once_in(root: &Path, mode: PcDiagnosticMode) -> io::Result<()> {
+    let path = root.join(PC_DIAG_ONCE_FILE);
+    if mode == PcDiagnosticMode::Off {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(root)?;
+    fs::write(&path, format!("{}\n", mode.code()))
+}
+
+pub fn take_pc_diag_once_in(root: &Path) -> PcDiagnosticMode {
+    let mode = read_pc_diag_once_in(root);
+    if mode != PcDiagnosticMode::Off {
+        let _ = fs::remove_file(root.join(PC_DIAG_ONCE_FILE));
+    }
+    mode
+}
+
+pub fn read_pc_diag_once() -> PcDiagnosticMode {
+    read_pc_diag_once_in(&library::storage_root_dir())
+}
+
+pub fn write_pc_diag_once(mode: PcDiagnosticMode) -> io::Result<()> {
+    write_pc_diag_once_in(&library::storage_root_dir(), mode)
+}
+
+pub fn take_pc_diag_once() -> PcDiagnosticMode {
+    take_pc_diag_once_in(&library::storage_root_dir())
+}
+
+/// Comma-separated language preference list passed to `trinity_inno_extract_utf8_lang` so
+/// multi-language GOG installers resolve colliding localization files using the player's UI
+/// language (with automatic fallback to English).
+pub fn gog_inno_lang_preference(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Pl => "pl-PL,pl,polish,en-US,en-GB,en,english",
+        Lang::Pt => "pt-BR,pt-PT,pt,portuguese,brazilian,en-US,en-GB,en,english",
+        Lang::Es => "es-ES,es-MX,es,spanish,en-US,en-GB,en,english",
+        Lang::En => "en-US,en-GB,en,english",
+    }
+}
+
 /// Only APIs backed by prospero-win's DualSense XInput bridge count as gamepad-ready.
 /// Legacy DirectInput (`dinput.dll` / `dinput8.dll`) is widely imported solely for PC keyboard
 /// and mouse input and is not bridged to XInput on PS5, so DirectInput-only games default to
@@ -2619,6 +2750,15 @@ pub fn extract_gog_installer_in_process(
         *mut c_char,
         usize,
     ) -> c_int;
+    type ExtractLangFn = unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        Option<ProgressFn>,
+        *mut c_void,
+        *mut c_char,
+        usize,
+    ) -> c_int;
 
     struct ProgressCtx {
         done: Arc<AtomicU64>,
@@ -2650,30 +2790,45 @@ pub fn extract_gog_installer_in_process(
     let dll_w: Vec<u16> = dll_path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
     let setup_clean = strip_verbatim_prefix(&setup_exe.to_string_lossy());
     let out_clean = strip_verbatim_prefix(&output_dir.to_string_lossy());
+    let ui_lang = library::load_ui_settings(&library::ui_settings_file()).language;
+    let lang_pref = gog_inno_lang_preference(ui_lang);
     let setup_c = CString::new(setup_clean).map_err(|_| "Invalid installer path".to_owned())?;
     let out_c = CString::new(out_clean).map_err(|_| "Invalid output path".to_owned())?;
+    let lang_c = CString::new(lang_pref).map_err(|_| "Invalid language preference".to_owned())?;
 
     unsafe {
         let module = LoadLibraryW(dll_w.as_ptr());
         if module.is_null() {
             return Err(format!("Cannot load {}: {}", dll_path.display(), io::Error::last_os_error()));
         }
-        let sym = GetProcAddress(module, c"trinity_inno_extract_utf8".as_ptr().cast());
-        let Some(sym) = sym else {
+        let ctx = ProgressCtx { done: done_bytes, total: total_bytes };
+        let mut err_buf = [0u8; 512];
+        let rc = if let Some(sym_lang) = GetProcAddress(module, c"trinity_inno_extract_utf8_lang".as_ptr().cast()) {
+            println!("TrinityXSX: extracting GOG installer with language preference '{lang_pref}'");
+            let extract: ExtractLangFn = std::mem::transmute(sym_lang);
+            extract(
+                setup_c.as_ptr(),
+                out_c.as_ptr(),
+                lang_c.as_ptr(),
+                Some(on_progress),
+                &ctx as *const ProgressCtx as *mut c_void,
+                err_buf.as_mut_ptr() as *mut c_char,
+                err_buf.len(),
+            )
+        } else if let Some(sym) = GetProcAddress(module, c"trinity_inno_extract_utf8".as_ptr().cast()) {
+            let extract: ExtractFn = std::mem::transmute(sym);
+            extract(
+                setup_c.as_ptr(),
+                out_c.as_ptr(),
+                Some(on_progress),
+                &ctx as *const ProgressCtx as *mut c_void,
+                err_buf.as_mut_ptr() as *mut c_char,
+                err_buf.len(),
+            )
+        } else {
             FreeLibrary(module);
             return Err("trinity_innoextract.dll missing export trinity_inno_extract_utf8".into());
         };
-        let extract: ExtractFn = std::mem::transmute(sym);
-        let ctx = ProgressCtx { done: done_bytes, total: total_bytes };
-        let mut err_buf = [0u8; 512];
-        let rc = extract(
-            setup_c.as_ptr(),
-            out_c.as_ptr(),
-            Some(on_progress),
-            &ctx as *const ProgressCtx as *mut c_void,
-            err_buf.as_mut_ptr() as *mut c_char,
-            err_buf.len(),
-        );
         FreeLibrary(module);
         if rc != 0 {
             let msg = CStr::from_ptr(err_buf.as_ptr() as *const c_char).to_string_lossy().into_owned();
@@ -2727,12 +2882,12 @@ pub fn is_config_utility_exe(exe_path: &Path) -> bool {
 
 /// Ensure `prefix/dosdevices/.pw-symlinks` maps PS5 storage mounts (`d:` -> `/mnt/ext1`,
 /// `e:` -> `/mnt/usb0`, `f:` -> `/data`) so Wine's `find_dos_device()` assigns games on
-/// external/USB storage to their actual volume instead of falling back to `z:` (`/`), whose
-/// read-only PS5 rootfs reports `0` bytes free to `GetDiskFreeSpaceA(NULL)`.
-fn ensure_dosdevices_storage_drives(prefix_dir: &Path) {
+/// external/USB/internal storage to their canonical DOS drive letter instead of falling back
+/// to `z:` (`/`), whose read-only PS5 rootfs reports `0` bytes free to `GetDiskFreeSpaceA(NULL)`.
+fn ensure_dosdevices_storage_drives(prefix_dir: &Path) -> bool {
     let dosdevices = prefix_dir.join("dosdevices");
     if !dosdevices.is_dir() {
-        return;
+        return false;
     }
     let table_path = dosdevices.join(".pw-symlinks");
     let existing = fs::read_to_string(&table_path).unwrap_or_default();
@@ -2750,63 +2905,41 @@ fn ensure_dosdevices_storage_drives(prefix_dir: &Path) {
     if changed {
         let mut content = lines.join("\n");
         content.push('\n');
-        let _ = fs::write(&table_path, content);
+        if fs::write(&table_path, content).is_err() {
+            return false;
+        }
     }
+    true
 }
 
-/// Ensure `prefix/drive_c/.pw-symlinks` exposes PS5 storage roots (`ext1`, `usb0`, `data`)
-/// and rewrite `Z:\mnt\ext1\...` / `Z:\mnt\usb0\...` / `Z:\data\...` paths onto `C:\...`.
-/// Wine's `GetDiskFreeSpaceA(NULL)` queries the root of the current drive; under `Z:\` that
-/// resolves to PS5's read-only `/` rootfs (`0` bytes free), breaking games that check free
-/// disk space before starting or saving. Launching via `C:\ext1\...` makes `GetDiskFreeSpaceA`
-/// query `/data` (writable internal SSD with real free space) while remaining compatible with
+/// Rewrite PS5 storage paths (`Z:\mnt\ext1\...` / `C:\ext1\...` -> `D:\...`,
+/// `Z:\mnt\usb0\...` / `C:\usb0\...` -> `E:\...`, `Z:\data\...` / `C:\data\...` -> `F:\...`)
+/// onto the canonical DOS drives defined in `prefix/dosdevices/.pw-symlinks` and supported by
 /// `pw_wine_launch_host_dir`.
-fn ensure_drive_c_mount_links_and_map_path(prefix_dir: &Path, win_path: &str) -> String {
-    const MOUNTS: &[(&str, &str, &str)] = &[
-        ("z:\\mnt\\ext1\\", "ext1", "/mnt/ext1"),
-        ("z:\\mnt\\usb0\\", "usb0", "/mnt/usb0"),
-        ("z:\\data\\", "data", "/data"),
+///
+/// Keeping `executable`, `working_directory`, `GetModuleFileNameW`, and `GetFinalPathNameByHandleW`
+/// on the exact same canonical drive letter guarantees that both `GetDiskFreeSpaceA(NULL)` (real
+/// writable volume free space) and engine virtual file systems / `std::filesystem::canonical`
+/// prefix matching work seamlessly for every engine.
+fn map_ps5_storage_to_canonical_drive(prefix_dir: &Path, win_path: &str) -> String {
+    const MOUNTS: &[(&str, char)] = &[
+        ("z:\\mnt\\ext1\\", 'D'),
+        ("c:\\ext1\\", 'D'),
+        ("z:\\mnt\\usb0\\", 'E'),
+        ("c:\\usb0\\", 'E'),
+        ("z:\\data\\", 'F'),
+        ("c:\\data\\", 'F'),
     ];
-    let low = win_path.to_ascii_lowercase();
-    let Some((prefix_pat, link_name, unix_target)) = MOUNTS.iter().find(|(p, _, _)| low.starts_with(p)) else {
+    let normalized = win_path.replace('/', "\\");
+    let low = normalized.to_ascii_lowercase();
+    let Some(&(prefix_pat, drive_letter)) = MOUNTS.iter().find(|(p, _)| low.starts_with(p)) else {
         return win_path.to_owned();
     };
-    let drive_c = prefix_dir.join("drive_c");
-    if !drive_c.is_dir() {
+    if !ensure_dosdevices_storage_drives(prefix_dir) {
         return win_path.to_owned();
     }
-    let table_path = drive_c.join(".pw-symlinks");
-    let existing = fs::read_to_string(&table_path).unwrap_or_default();
-    let mut lines: Vec<String> = existing.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
-    // prospero-win's `.pw-symlinks` table is case-sensitive and invisible to `readdir()`
-    // case-folding, so legacy Windows engines that uppercase path components (`C:\EXT1\...`)
-    // fail with ENOENT unless uppercase/titlecase aliases are present alongside lowercase.
-    let upper = link_name.to_ascii_uppercase();
-    let mut title_chars = link_name.chars();
-    let title = match title_chars.next() {
-        Some(first) => format!("{}{}", first.to_ascii_uppercase(), title_chars.as_str()),
-        None => String::new(),
-    };
-    let mut changed = false;
-    for alias in [link_name, upper.as_str(), title.as_str()] {
-        if alias.is_empty() {
-            continue;
-        }
-        let entry_prefix = format!("{alias}\t");
-        if !lines.iter().any(|l| l.starts_with(&entry_prefix)) {
-            lines.push(format!("{alias}\t{unix_target}"));
-            changed = true;
-        }
-    }
-    if changed {
-        let mut content = lines.join("\n");
-        content.push('\n');
-        if fs::write(&table_path, content).is_err() {
-            return win_path.to_owned();
-        }
-    }
-    let rest = &win_path[prefix_pat.len()..];
-    format!("C:\\{link_name}\\{rest}")
+    let rest = &normalized[prefix_pat.len()..];
+    format!("{drive_letter}:\\{rest}")
 }
 
 /// Write a dynamic `prospero-win` `.profile` (`trinityxsx-pc-game.profile`) + `pc_launch.flag`
@@ -2825,7 +2958,7 @@ pub fn write_pc_handoff(
         return Err("PS5 profiles directory not available".into());
     }
     let prefix_dir = root.join("prefix");
-    ensure_dosdevices_storage_drives(&prefix_dir);
+    let _ = ensure_dosdevices_storage_drives(&prefix_dir);
     let gog_root = find_gog_root_dir(exe_path);
     let (gog_args, gog_work_dir) =
         gog_root.as_deref().map(|r| resolve_gog_handoff_launch(r, exe_path)).unwrap_or((None, None));
@@ -2835,8 +2968,8 @@ pub fn write_pc_handoff(
         .or_else(|| exe_path.parent())
         .map(|p| strip_verbatim_prefix(&p.to_string_lossy()))
         .unwrap_or_else(|| "C:\\XCL".into());
-    let clean_exe = ensure_drive_c_mount_links_and_map_path(&prefix_dir, &clean_exe_raw);
-    let work_dir = ensure_drive_c_mount_links_and_map_path(&prefix_dir, &work_dir_raw);
+    let clean_exe = map_ps5_storage_to_canonical_drive(&prefix_dir, &clean_exe_raw);
+    let work_dir = map_ps5_storage_to_canonical_drive(&prefix_dir, &work_dir_raw);
 
     // Sanitize display name for prospero-win profile parser (<= 90 ASCII/UTF-8 bytes, single line)
     let safe_name: String =
@@ -2933,6 +3066,11 @@ pub fn write_pc_handoff(
     } else {
         None
     };
+    let diag_mode = take_pc_diag_once();
+    let winedebug = diag_mode.winedebug_value();
+    if diag_mode != PcDiagnosticMode::Off {
+        println!("TrinityXSX: armed one-shot PC diagnostic trace ({}) -> winedebug={winedebug}", diag_mode.code());
+    }
     let profile_text = format_pc_handoff_profile(
         safe_name,
         &clean_exe,
@@ -2947,6 +3085,7 @@ pub fn write_pc_handoff(
         use_local_ddraw,
         dxvk_conf_path,
         desktop_res,
+        winedebug,
     );
 
     let profile_file = format!("{PC_PROFILE_ID}.profile");
@@ -3069,6 +3208,7 @@ fn format_pc_handoff_profile(
     use_local_ddraw: bool,
     dxvk_conf_path: Option<&str>,
     desktop_res: &str,
+    winedebug: &str,
 ) -> String {
     let input_block = pc_input_section(resolved_mode, is_config_tool);
     let view_mode = if is_config_tool { "desktop" } else { "window" };
@@ -3118,7 +3258,7 @@ fn format_pc_handoff_profile(
          {input_block}\
          \n\
          [debug]\n\
-         winedebug = err+all\n\
+         winedebug = {winedebug}\n\
          env = VKD3D_SHADER_CACHE_PATH=C:/XCL/cache/pc-game\n\
          {vkd3d_env_lines}\
          env = DXVK_LOG_PATH=C:/XCL\n\
@@ -3223,9 +3363,9 @@ mod tests {
     fn pc_handoff_profile_enables_xinput_fallback_sched_and_menu() {
         let profile = format_pc_handoff_profile(
             "Hollow Knight: Silksong",
-            "Z:\\mnt\\ext1\\xboxseries\\silksong\\Hollow Knight Silksong.exe",
+            "D:\\xboxseries\\silksong\\Hollow Knight Silksong.exe",
             None,
-            "Z:\\mnt\\ext1\\xboxseries\\silksong",
+            "D:\\xboxseries\\silksong",
             "pe64",
             "dxvk",
             "off",
@@ -3235,6 +3375,7 @@ mod tests {
             false,
             Some("C:/XCL/dxvk-pe64.conf"),
             "1920x1080",
+            "err+all",
         );
         assert!(profile.contains(
             "dll_overrides = d3d12,d3d12core,dxgi,d3d11,d3d10core,d3d9,d3d8=n,b;xinput1_1,xinput1_2,xinput1_3,xinput1_4,xinput9_1_0=b;windows.gaming.input,krnl386.exe16=d"
@@ -3255,9 +3396,9 @@ mod tests {
     fn pc_handoff_profile_emits_mouse_keyboard_bindings_when_requested() {
         let profile = format_pc_handoff_profile(
             "Classic Strategy",
-            "Z:\\mnt\\ext1\\xboxseries\\rts\\game.exe",
+            "D:\\xboxseries\\rts\\game.exe",
             None,
-            "Z:\\mnt\\ext1\\xboxseries\\rts",
+            "D:\\xboxseries\\rts",
             "pe32",
             "dxvk",
             "off",
@@ -3267,7 +3408,9 @@ mod tests {
             true,
             Some("C:/XCL/dxvk-pe32.conf"),
             "1920x1080",
+            "err+all,+seh",
         );
+        assert!(profile.contains("winedebug = err+all,+seh\n"));
         assert!(profile.contains("dll_overrides = d3d12,d3d12core,dxgi,d3d11,d3d10core,d3d9,d3d8,ddraw=n,b;"));
         assert!(!profile.contains("VKD3D_FEATURE_LEVEL"));
         assert!(profile.contains("env = DXVK_CONFIG_FILE=C:/XCL/dxvk-pe32.conf\n"));
@@ -3294,6 +3437,7 @@ mod tests {
             false,
             Some("C:/XCL/dxvk-pe32.conf"),
             "1920x1080",
+            "err+all",
         );
         assert!(arrows.contains("view = window\n"));
         assert!(arrows.contains("mouse = right_stick\n"));
@@ -3315,6 +3459,7 @@ mod tests {
             false,
             Some("C:/XCL/dxvk-pe32.conf"),
             "1920x1080",
+            "err+all",
         );
         assert!(fps.contains("mouse = right_stick\n"));
         assert!(fps.contains("up = w\ndown = s\nleft = a\nright = d\n"));
@@ -3341,6 +3486,7 @@ mod tests {
             false,
             None,
             "1920x1080",
+            "err+all",
         );
         assert!(profile.contains("view = desktop\n"));
         assert!(!profile.contains("DXVK_CONFIG_FILE"));
@@ -3364,9 +3510,9 @@ mod tests {
 
         let profile = format_pc_handoff_profile(
             "Classic 2D Strategy",
-            "C:\\ext1\\classic\\game.exe",
+            "D:\\classic\\game.exe",
             None,
-            "C:\\ext1\\classic",
+            "D:\\classic",
             "pe32",
             "dxvk",
             "off",
@@ -3376,6 +3522,7 @@ mod tests {
             false,
             Some("C:/XCL/dxvk-pe32.conf"),
             "1440x1080",
+            "err+all",
         );
         assert!(profile.contains("desktop = 1440x1080\n"));
     }
@@ -3409,9 +3556,9 @@ mod tests {
 
         let profile = format_pc_handoff_profile(
             "Classic DOS",
-            "C:\\ext1\\xboxseries\\classic\\dosbox_windows\\dosbox.exe",
+            "D:\\xboxseries\\classic\\dosbox_windows\\dosbox.exe",
             args.as_deref(),
-            "C:\\ext1\\xboxseries\\classic",
+            "D:\\xboxseries\\classic",
             "pe32",
             "dxvk",
             "off",
@@ -3421,9 +3568,10 @@ mod tests {
             false,
             Some("C:/XCL/dxvk-pe32.conf"),
             "1920x1080",
+            "err+all",
         );
         assert!(profile.contains("arguments = \"CLASSIC.EXE\" -conf \"dosbox_classic.conf\" -noconsole -exit\n"));
-        assert!(profile.contains("working_directory = C:\\ext1\\xboxseries\\classic\n"));
+        assert!(profile.contains("working_directory = D:\\xboxseries\\classic\n"));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -3689,37 +3837,80 @@ mod tests {
     }
 
     #[test]
-    fn maps_ps5_storage_paths_onto_drive_c_virtual_symlinks() {
-        let tmp = std::env::temp_dir().join(format!("trinityxsx-drivec-links-{}", std::process::id()));
+    fn maps_ps5_storage_paths_onto_canonical_dos_drives() {
+        let tmp = std::env::temp_dir().join(format!("trinityxsx-dos-drives-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(tmp.join("drive_c")).unwrap();
-
-        let mapped = ensure_drive_c_mount_links_and_map_path(&tmp, "Z:\\mnt\\ext1\\xboxseries\\demo\\Game.exe");
-        assert_eq!(mapped, "C:\\ext1\\xboxseries\\demo\\Game.exe");
-        let table = fs::read_to_string(tmp.join("drive_c").join(".pw-symlinks")).unwrap();
-        assert_eq!(table, "ext1\t/mnt/ext1\nEXT1\t/mnt/ext1\nExt1\t/mnt/ext1\n");
-
-        // Second call is idempotent and does not duplicate symlink lines
-        let mapped2 = ensure_drive_c_mount_links_and_map_path(&tmp, "Z:\\mnt\\ext1\\xboxseries\\demo");
-        assert_eq!(mapped2, "C:\\ext1\\xboxseries\\demo");
-        assert_eq!(
-            fs::read_to_string(tmp.join("drive_c").join(".pw-symlinks")).unwrap(),
-            "ext1\t/mnt/ext1\nEXT1\t/mnt/ext1\nExt1\t/mnt/ext1\n"
-        );
-
-        // Paths already on C:\ are left untouched
-        assert_eq!(ensure_drive_c_mount_links_and_map_path(&tmp, "C:\\XCL\\Game.exe"), "C:\\XCL\\Game.exe");
-
-        // dosdevices/.pw-symlinks gets d:/e:/f: storage drive mappings idempotently
         fs::create_dir_all(tmp.join("dosdevices")).unwrap();
         fs::write(tmp.join("dosdevices").join(".pw-symlinks"), "c:\t../drive_c\nz:\t/\n").unwrap();
-        ensure_dosdevices_storage_drives(&tmp);
+
+        assert_eq!(
+            map_ps5_storage_to_canonical_drive(&tmp, "Z:\\mnt\\ext1\\xboxseries\\demo\\bin\\Game.exe"),
+            "D:\\xboxseries\\demo\\bin\\Game.exe"
+        );
+        assert_eq!(
+            map_ps5_storage_to_canonical_drive(&tmp, "C:\\ext1\\xboxseries\\demo\\bin"),
+            "D:\\xboxseries\\demo\\bin"
+        );
+        assert_eq!(
+            map_ps5_storage_to_canonical_drive(&tmp, "Z:\\mnt\\usb0\\xboxseries\\demo\\Game.exe"),
+            "E:\\xboxseries\\demo\\Game.exe"
+        );
+        assert_eq!(
+            map_ps5_storage_to_canonical_drive(&tmp, "Z:\\data\\xboxseries\\demo\\Game.exe"),
+            "F:\\xboxseries\\demo\\Game.exe"
+        );
+        // Paths already on C:\XCL or an unmapped mount are left untouched
+        assert_eq!(map_ps5_storage_to_canonical_drive(&tmp, "C:\\XCL\\Game.exe"), "C:\\XCL\\Game.exe");
+        assert_eq!(
+            map_ps5_storage_to_canonical_drive(&tmp, "Z:\\mnt\\usb1\\demo\\Game.exe"),
+            "Z:\\mnt\\usb1\\demo\\Game.exe"
+        );
+
         let dos = fs::read_to_string(tmp.join("dosdevices").join(".pw-symlinks")).unwrap();
         assert!(dos.contains("d:\t/mnt/ext1\n"));
         assert!(dos.contains("e:\t/mnt/usb0\n"));
         assert!(dos.contains("f:\t/data\n"));
-        ensure_dosdevices_storage_drives(&tmp);
+        // Idempotent: second call does not duplicate entries
+        assert!(ensure_dosdevices_storage_drives(&tmp));
         assert_eq!(fs::read_to_string(tmp.join("dosdevices").join(".pw-symlinks")).unwrap(), dos);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pc_diagnostic_mode_roundtrip_one_shot_and_winedebug() {
+        let tmp = std::env::temp_dir().join(format!("trinityxsx-pcdiag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        assert_eq!(read_pc_diag_once_in(&tmp), PcDiagnosticMode::Off);
+        assert_eq!(PcDiagnosticMode::Off.next(), PcDiagnosticMode::CrashTrace);
+        assert_eq!(PcDiagnosticMode::CrashTrace.next(), PcDiagnosticMode::FileMemoryTrace);
+        assert_eq!(PcDiagnosticMode::FileMemoryTrace.next(), PcDiagnosticMode::FullTrace);
+        assert_eq!(PcDiagnosticMode::FullTrace.next(), PcDiagnosticMode::Off);
+        assert_eq!(PcDiagnosticMode::Off.prev(), PcDiagnosticMode::FullTrace);
+
+        for mode in PcDiagnosticMode::ALL {
+            assert_eq!(PcDiagnosticMode::parse(mode.code()), mode);
+            assert!(mode.winedebug_value().len() < 128);
+            assert!(mode.winedebug_value().starts_with("err+all"));
+        }
+
+        write_pc_diag_once_in(&tmp, PcDiagnosticMode::FullTrace).unwrap();
+        assert_eq!(read_pc_diag_once_in(&tmp), PcDiagnosticMode::FullTrace);
+        // One-shot take consumes the armed mode and resets automatically to Off
+        assert_eq!(take_pc_diag_once_in(&tmp), PcDiagnosticMode::FullTrace);
+        assert_eq!(read_pc_diag_once_in(&tmp), PcDiagnosticMode::Off);
+
+        write_pc_diag_once_in(&tmp, PcDiagnosticMode::CrashTrace).unwrap();
+        write_pc_diag_once_in(&tmp, PcDiagnosticMode::Off).unwrap();
+        assert!(!tmp.join(PC_DIAG_ONCE_FILE).exists());
+
+        assert!(gog_inno_lang_preference(Lang::Pl).starts_with("pl-PL,"));
+        assert!(gog_inno_lang_preference(Lang::Pl).contains("en-US"));
+        assert!(gog_inno_lang_preference(Lang::En).starts_with("en-US,"));
+        assert!(gog_inno_lang_preference(Lang::Pt).starts_with("pt-BR,"));
+        assert!(gog_inno_lang_preference(Lang::Es).starts_with("es-ES,"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
