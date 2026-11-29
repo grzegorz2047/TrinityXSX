@@ -1116,7 +1116,7 @@ index 4649aea..23e4ed6 100644
      crate::log::log_panics();
      crate::xlog_info!("XCL {} – host for '{}'", env!("CARGO_PKG_VERSION"), boot.title);
      crate::xlog_info!("game: {} (read-only folder: {})", boot.exe_path.display(), boot.game_root.display());
-@@ -92,12 +101,32 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -92,12 +101,33 @@ pub fn host_main(boot_path: &Path) -> i32 {
      if std::env::var_os("XCL_DIRECT_DXIL").is_none() && !boot.config.direct_dxil.is_empty() {
          std::env::set_var("XCL_DIRECT_DXIL", &boot.config.direct_dxil);
      }
@@ -1132,9 +1132,10 @@ index 4649aea..23e4ed6 100644
          std::env::set_var("XCL_ACTIVITY", "1");
      }
 +    let mut boot = boot;
-+    let has_console_imports = crate::inspect::console_imports(&boot.exe_path)
-+        .is_some_and(|imports| !imports.is_empty());
-+    if !has_console_imports {
++    let console_imports = crate::inspect::console_imports(&boot.exe_path);
++    let has_console_imports = console_imports.as_ref().is_some_and(|imports| !imports.is_empty());
++    let is_non_console_pe = console_imports.as_ref().is_some_and(|imports| imports.is_empty());
++    if is_non_console_pe {
 +        // Standalone Win64 / native Vulkan executables (e.g. Godot) do not import d3d12_xs.dll.
 +        // Skip D3D12.X / vkd3d-proton / 1024 MiB coherent UMA initialization and the PresentX
 +        // stall watchdog (which would falsely fire at 30s and SuspendThread active Vulkan threads).
@@ -1149,7 +1150,7 @@ index 4649aea..23e4ed6 100644
      crate::debug_tools::init(&boot.config);
      crate::hle::netoff::install_getnameinfo_guard();
      crate::state::set_boot(boot.clone());
-@@ -274,6 +303,111 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -274,6 +304,111 @@ pub fn host_main(boot_path: &Path) -> i32 {
              }
          });
      }
@@ -1261,7 +1262,7 @@ index 4649aea..23e4ed6 100644
      crate::stubs::init_db(&boot.config.stub_returns);
      crate::hle::init(&boot.config);
      crate::hle::kernelx::fine_timer();
-@@ -289,7 +423,12 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -289,7 +424,12 @@ pub fn host_main(boot_path: &Path) -> i32 {
  
      let mounts: Vec<(String, String)> = boot.config.mounts.iter().map(|(k, v)| (k.clone(), boot.expand(v))).collect();
      // (the shader cache is XCL's too: on a drive a console mount names it must stay where it is)
@@ -1275,7 +1276,7 @@ index 4649aea..23e4ed6 100644
      let _ = std::fs::create_dir_all(boot.data_dir.join("temp"));
  
      if let Err(e) = crate::vfs_hooks::install() {
-@@ -338,6 +477,161 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -338,6 +478,161 @@ pub fn host_main(boot_path: &Path) -> i32 {
      code as i32
  }
  
@@ -1437,7 +1438,7 @@ index 4649aea..23e4ed6 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -358,3 +652,40 @@ mod tests {
+@@ -358,3 +653,40 @@ mod tests {
          assert!(commit > 0 && commit <= limit, "{commit} of {limit}");
      }
  }
