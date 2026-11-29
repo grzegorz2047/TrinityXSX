@@ -1,4 +1,4 @@
-From 21ec5b27a9441a4bf30bb0f05f9886a7c2a05320 Mon Sep 17 00:00:00 2001
+From 6dea9ec7b7f252d8c549d99a2e576816867856be Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:33 +0100
 Subject: [PATCH] HLE: without DWM the title's window is kept off the
@@ -9,7 +9,7 @@ Subject: [PATCH] HLE: without DWM the title's window is kept off the
  2 files changed, 104 insertions(+), 12 deletions(-)
 
 diff --git a/crates/xcl/src/hle/user.rs b/crates/xcl/src/hle/user.rs
-index d00fd4d..fe7f357 100644
+index d00fd4da..fe7f357b 100644
 --- a/crates/xcl/src/hle/user.rs
 +++ b/crates/xcl/src/hle/user.rs
 @@ -16,6 +16,9 @@
@@ -172,7 +172,7 @@ index d00fd4d..fe7f357 100644
  
      #[test]
 diff --git a/tests/testtitle/src/main.rs b/tests/testtitle/src/main.rs
-index 5370a2e..d150cf3 100644
+index 5370a2e5..d150cf39 100644
 --- a/tests/testtitle/src/main.rs
 +++ b/tests/testtitle/src/main.rs
 @@ -90,6 +90,9 @@ extern "system" {

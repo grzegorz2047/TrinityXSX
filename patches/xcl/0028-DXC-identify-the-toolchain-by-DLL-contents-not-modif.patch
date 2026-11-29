@@ -1,4 +1,4 @@
-From b95f402f4dec26e4fe2e10a33700d1853032fb27 Mon Sep 17 00:00:00 2001
+From b41a4359dc89ad4f246ef49e38a03cf18898e5ae Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 15:20:36 +0100
 Subject: [PATCH] DXC: identify the toolchain by DLL contents, not modification
@@ -22,10 +22,10 @@ Existing caches miss once after this change.
  1 file changed, 65 insertions(+), 25 deletions(-)
 
 diff --git a/crates/xcl/src/gpu/recomp/dxc.rs b/crates/xcl/src/gpu/recomp/dxc.rs
-index 379bd85..d7e99d2 100644
+index a5c381e2..e42eaff9 100644
 --- a/crates/xcl/src/gpu/recomp/dxc.rs
 +++ b/crates/xcl/src/gpu/recomp/dxc.rs
-@@ -650,33 +650,43 @@ fn compile_whole(src: &str, entry: &str, profile: &str, extra: &[&str]) -> Resul
+@@ -1088,33 +1088,43 @@ fn compile_with(c: &IDxcCompiler3, src: &str, entry: &str, profile: &str, extra:
  
  pub(super) fn toolchain_identity() -> &'static str {
      static IDENTITY: OnceLock<String> = OnceLock::new();
@@ -94,7 +94,7 @@ index 379bd85..d7e99d2 100644
  }
  
  /// FNV-1a 64 of the inputs that determine the DXIL.
-@@ -1221,6 +1231,36 @@ mod cache_tests {
+@@ -1688,6 +1698,36 @@ mod cache_tests {
          assert_ne!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-a/signer-b"));
      }
  

@@ -1,43 +1,24 @@
-From e2311add232c7ca0f80951d1a34703ffca16519a Mon Sep 17 00:00:00 2001
+From b460d93766bbff8428b87ddd7ebf527aa8d5bf60 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
-Date: Thu, 26 Nov 2026 14:08:48 +0100
+Date: Sun, 29 Nov 2026 01:46:31 +0100
 Subject: [PATCH] TrinityXSX: tests for the Touchpad menu pause, Vulkan hooks,
  root argument replay and VKD3D feature level
 
-Unit tests for the XCL-side changes of patches 0020, 0022, 0023 and
-0026, each in a trinityxsx_tests module at the end of the file so they
-stay out of the way of upstream's own tests on rebase:
-
-- present.rs: title_menu_open() is false (and stays false) on stock
-  Windows, where ntdll rejects the PS5 runner's info class; the
-  PwTitleMenuSnapshot layout matches the runner's C struct
-  pw_title_menu (offsets, 836 bytes); wrap_vulkan_proc and the
-  vkGetInstanceProcAddr / vkGetDeviceProcAddr / vkQueuePresentKHR
-  hooks forward to fake loader entry points and fail safe before they
-  are resolved.
-- bind.rs: PC graphics root arguments are recorded per index and kind,
-  constants in call order, cleared on signature change / ClearState /
-  Reset, copied to split lists, and replayed after the root signature
-  on a PC-pipeline draw.
-- console_heap.rs: pc_gpu_handle for views, samplers, CPU-only heaps,
-  32-bit console addresses and the shared heap.
-- config.rs: vkd3d_feature_level defaults to empty, is read from
-  xcl.toml and is optional.
 ---
  crates/xcl/src/config.rs                  |  56 ++++
  crates/xcl/src/hle/d3d12x/bind.rs         | 315 ++++++++++++++++++++++
- crates/xcl/src/hle/d3d12x/console_heap.rs | 154 +++++++++++
+ crates/xcl/src/hle/d3d12x/console_heap.rs | 158 +++++++++++
  crates/xcl/src/hle/d3d12x/present.rs      | 235 ++++++++++++++++
  crates/xcl/src/host.rs                    |  15 ++
  crates/xcl/tests/trinityxsx_no_uma.rs     |  22 ++
- 6 files changed, 797 insertions(+)
+ 6 files changed, 801 insertions(+)
  create mode 100644 crates/xcl/tests/trinityxsx_no_uma.rs
 
 diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
-index 46f5f45..3a4b834 100644
+index f1723251..6f357b05 100644
 --- a/crates/xcl/src/config.rs
 +++ b/crates/xcl/src/config.rs
-@@ -464,3 +464,59 @@ mod tests {
+@@ -486,3 +486,59 @@ mod tests {
          assert_eq!(parse_raytracing_tier("11"), Some(11));
      }
  }
@@ -98,10 +79,10 @@ index 46f5f45..3a4b834 100644
 +    }
 +}
 diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
-index ecb45a3..610c6b3 100644
+index 27d9e1fd..98a3a45b 100644
 --- a/crates/xcl/src/hle/d3d12x/bind.rs
 +++ b/crates/xcl/src/hle/d3d12x/bind.rs
-@@ -1917,3 +1917,318 @@ void main(uint t : SV_GroupIndex) {
+@@ -10120,3 +10120,318 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
          }
      }
  }
@@ -231,7 +212,7 @@ index ecb45a3..610c6b3 100644
 +        unsafe fn replay(&self) {
 +            let p = self.ptr();
 +            let list = ID3D12GraphicsCommandList::from_raw_borrowed(&p).unwrap();
-+            bind_pc_graphics_args(p, list);
++            bind_title_root_signature(p, list);
 +        }
 +    }
 +
@@ -421,11 +402,11 @@ index ecb45a3..610c6b3 100644
 +    }
 +}
 diff --git a/crates/xcl/src/hle/d3d12x/console_heap.rs b/crates/xcl/src/hle/d3d12x/console_heap.rs
-index b0ee29b..0b4b9b1 100644
+index 16b4f150..ed81b645 100644
 --- a/crates/xcl/src/hle/d3d12x/console_heap.rs
 +++ b/crates/xcl/src/hle/d3d12x/console_heap.rs
-@@ -1203,3 +1203,157 @@ mod tests {
-         assert_eq!(sampler_own_index(&[], 42), 42);
+@@ -2875,3 +2875,161 @@ mod tests {
+         assert_eq!((device.refs.load(Ordering::Relaxed), global_heap.refs.load(Ordering::Relaxed), source_heap.refs.load(Ordering::Relaxed)), (0, 0, 1));
      }
  }
 +
@@ -443,6 +424,7 @@ index b0ee29b..0b4b9b1 100644
 +    impl FakeHeap {
 +        fn push(obj: usize, shadow: usize, n: u32, pc_gpu: u64, inc: u32, sampler: bool, pages: Vec<u32>) -> Self {
 +            HEAPS.lock().unwrap().push(Heap {
++                generation: 0,
 +                obj,
 +                shadow,
 +                n,
@@ -570,6 +552,9 @@ index b0ee29b..0b4b9b1 100644
 +                cap: 1024,
 +                next: 64,
 +                free: Vec::new(),
++                retired: VecDeque::new(),
++                nulls: None,
++                leases: PublishLeases::default(),
 +            });
 +        }
 +        {
@@ -583,10 +568,10 @@ index b0ee29b..0b4b9b1 100644
 +    }
 +}
 diff --git a/crates/xcl/src/hle/d3d12x/present.rs b/crates/xcl/src/hle/d3d12x/present.rs
-index 45902b5..879d0bb 100644
+index 27bf723b..efce86a6 100644
 --- a/crates/xcl/src/hle/d3d12x/present.rs
 +++ b/crates/xcl/src/hle/d3d12x/present.rs
-@@ -2013,3 +2013,238 @@ mod frame_dump_tests {
+@@ -2655,3 +2655,238 @@ mod frame_dump_tests {
          }
      }
  }
@@ -826,12 +811,12 @@ index 45902b5..879d0bb 100644
 +    }
 +}
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 55d7ccf..85f1d2b 100644
+index 0978c71d..55264b67 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -306,3 +306,18 @@ pub fn host_main(boot_path: &Path) -> i32 {
-     crate::log::flush();
-     code as i32
+@@ -491,3 +491,18 @@ mod tests {
+         assert!(commit > 0 && commit <= limit, "{commit} of {limit}");
+     }
  }
 +
 +#[cfg(test)]
@@ -850,7 +835,7 @@ index 55d7ccf..85f1d2b 100644
 +}
 diff --git a/crates/xcl/tests/trinityxsx_no_uma.rs b/crates/xcl/tests/trinityxsx_no_uma.rs
 new file mode 100644
-index 0000000..0c13c83
+index 00000000..0c13c838
 --- /dev/null
 +++ b/crates/xcl/tests/trinityxsx_no_uma.rs
 @@ -0,0 +1,22 @@

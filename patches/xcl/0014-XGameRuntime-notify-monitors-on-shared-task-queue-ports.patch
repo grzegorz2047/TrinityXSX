@@ -1,21 +1,22 @@
-From cc8e0937b624deb20ccfccff7daa1f3795b5ea0c Mon Sep 17 00:00:00 2001
+From 492f12366535699a580e1c8b07f50784ca264f27 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:36 +0100
 Subject: [PATCH] XGameRuntime: notify monitors on shared task queue ports
 
 ---
- README.md                                    |  3 +
+ README.md                                    |  4 +
  crates/xcl/src/hle/xgameruntime/taskqueue.rs | 91 ++++++++++++++++++--
- 2 files changed, 86 insertions(+), 8 deletions(-)
+ 2 files changed, 87 insertions(+), 8 deletions(-)
 
 diff --git a/README.md b/README.md
-index e82d525..8d1a755 100644
+index 328526c0..9ba745f3 100644
 --- a/README.md
 +++ b/README.md
-@@ -202,6 +202,9 @@ runtime and uses XCL's built-in XAsync/task queues, as on a host without
+@@ -236,6 +236,10 @@ runtime and uses XCL's built-in XAsync/task queues, as on a host without
+ `System32\xgameruntime.dll`. Unimplemented runtime families remain unavailable in this mode.
  `XCL_TRACE_ASYNC=1` logs up to 1024 built-in async lifecycle events for diagnosing callbacks
  or results that do not reach the title.
- 
++
 +Built-in task queue monitors are notified for submissions through every queue sharing
 +their port, including composite queues, so a manual dispatcher can wake for shared work.
 +
@@ -23,7 +24,7 @@ index e82d525..8d1a755 100644
    [DirectXShaderCompiler releases](https://github.com/microsoft/DirectXShaderCompiler/releases): unpack one
    and point `XCL_DXC_DIR` at its `bin\x64`. A Windows SDK may hold an older one (the same `10.0.26100.0`
 diff --git a/crates/xcl/src/hle/xgameruntime/taskqueue.rs b/crates/xcl/src/hle/xgameruntime/taskqueue.rs
-index 1267ae3..daad912 100644
+index 1267ae34..daad9129 100644
 --- a/crates/xcl/src/hle/xgameruntime/taskqueue.rs
 +++ b/crates/xcl/src/hle/xgameruntime/taskqueue.rs
 @@ -65,6 +65,7 @@ pub struct Port {

@@ -1,8 +1,7 @@
-From d1760e5d5e13328a1950afe24f6a554bae6fe757 Mon Sep 17 00:00:00 2001
+From 4ff9be4436126b1c321ac915b90127bb00e89416 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:33 +0100
-Subject: [PATCH 05/12] Tests: --present-seconds N keeps the
- test title
+Subject: [PATCH] Tests: --present-seconds N keeps the test title
 
 ---
  tests/testtitle/src/gpu.rs  | 83 +++++++++++++++++++++++++++----------
@@ -10,7 +9,7 @@ Subject: [PATCH 05/12] Tests: --present-seconds N keeps the
  2 files changed, 68 insertions(+), 23 deletions(-)
 
 diff --git a/tests/testtitle/src/gpu.rs b/tests/testtitle/src/gpu.rs
-index 238ed48..b96604e 100644
+index 238ed482..b96604e3 100644
 --- a/tests/testtitle/src/gpu.rs
 +++ b/tests/testtitle/src/gpu.rs
 @@ -310,6 +310,17 @@ pub fn pso_capture_and_fallback() -> Result<(), String> {
@@ -119,7 +118,7 @@ index 238ed48..b96604e 100644
          })();
          let stop = set_interval(d, std::ptr::null_mut(), 0, 0, 0);
 diff --git a/tests/testtitle/src/main.rs b/tests/testtitle/src/main.rs
-index d5ae267..5370a2e 100644
+index d5ae267a..5370a2e5 100644
 --- a/tests/testtitle/src/main.rs
 +++ b/tests/testtitle/src/main.rs
 @@ -698,6 +698,14 @@ fn main() {

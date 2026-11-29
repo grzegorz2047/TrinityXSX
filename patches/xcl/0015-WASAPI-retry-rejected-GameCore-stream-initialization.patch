@@ -1,4 +1,4 @@
-From 3c40bd39c6fef7484c4bf49d0838c281454f8064 Mon Sep 17 00:00:00 2001
+From b428739fda2c6a9ef59e5a0cdeb2c1e0273530f4 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:37 +0100
 Subject: [PATCH] WASAPI: retry rejected GameCore stream initialization
@@ -13,10 +13,10 @@ Subject: [PATCH] WASAPI: retry rejected GameCore stream initialization
  create mode 100644 crates/xcl/src/hle/wasapi.rs
 
 diff --git a/README.md b/README.md
-index 8d1a755..2a1c5f9 100644
+index 9ba745f3..47060327 100644
 --- a/README.md
 +++ b/README.md
-@@ -205,6 +205,10 @@ or results that do not reach the title.
+@@ -240,6 +240,10 @@ or results that do not reach the title.
  Built-in task queue monitors are notified for submissions through every queue sharing
  their port, including composite queues, so a manual dispatcher can wake for shared work.
  
@@ -28,10 +28,10 @@ index 8d1a755..2a1c5f9 100644
    [DirectXShaderCompiler releases](https://github.com/microsoft/DirectXShaderCompiler/releases): unpack one
    and point `XCL_DXC_DIR` at its `bin\x64`. A Windows SDK may hold an older one (the same `10.0.26100.0`
 diff --git a/crates/xcl/Cargo.toml b/crates/xcl/Cargo.toml
-index c3b23a1..ec535ae 100644
+index 83cc661b..da3b55a1 100644
 --- a/crates/xcl/Cargo.toml
 +++ b/crates/xcl/Cargo.toml
-@@ -35,6 +35,8 @@ features = [
+@@ -44,6 +44,8 @@ features = [
      "Win32_Media_MediaFoundation",
      "Win32_Security",
      "Win32_System_Com",
@@ -41,10 +41,10 @@ index c3b23a1..ec535ae 100644
      "Win32_System_Threading",
      "Win32_UI_WindowsAndMessaging",
 diff --git a/crates/xcl/src/hle/mod.rs b/crates/xcl/src/hle/mod.rs
-index abea3ae..a090bb8 100644
+index 1555d4d8..45ed51f8 100644
 --- a/crates/xcl/src/hle/mod.rs
 +++ b/crates/xcl/src/hle/mod.rs
-@@ -25,6 +25,7 @@ pub mod netoff;
+@@ -26,6 +26,7 @@ pub mod netoff;
  pub mod opus;
  pub mod playstation;
  pub mod user;
@@ -54,7 +54,7 @@ index abea3ae..a090bb8 100644
  pub mod xg;
 diff --git a/crates/xcl/src/hle/wasapi.rs b/crates/xcl/src/hle/wasapi.rs
 new file mode 100644
-index 0000000..a82c264
+index 00000000..a82c2640
 --- /dev/null
 +++ b/crates/xcl/src/hle/wasapi.rs
 @@ -0,0 +1,148 @@
@@ -207,10 +207,10 @@ index 0000000..a82c264
 +    }
 +}
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index bba4dc5..5ee50e3 100644
+index 0bc5916b..4649aea9 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -131,6 +131,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -277,6 +277,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
      crate::stubs::init_db(&boot.config.stub_returns);
      crate::hle::init(&boot.config);
      crate::hle::kernelx::fine_timer();

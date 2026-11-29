@@ -1,15 +1,14 @@
-From 84b489c124bd8baaf7db476abee852df22545a8d Mon Sep 17 00:00:00 2001
+From 15af3119700c8091556913f491561a4c7332b4a2 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:32 +0100
-Subject: [PATCH 03/12] PE loader: sections sharing a host page
- get the union
+Subject: [PATCH] PE loader: sections sharing a host page get the union
 
 ---
  crates/xcl/src/loader.rs | 136 +++++++++++++++++++++++++++++++++++++--
  1 file changed, 130 insertions(+), 6 deletions(-)
 
 diff --git a/crates/xcl/src/loader.rs b/crates/xcl/src/loader.rs
-index 52c49af..492cca3 100644
+index bb38bb8b..9dfe4141 100644
 --- a/crates/xcl/src/loader.rs
 +++ b/crates/xcl/src/loader.rs
 @@ -37,10 +37,75 @@ fn cache_dir() -> PathBuf {
@@ -111,7 +110,7 @@ index 52c49af..492cca3 100644
          }
          windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(
              windows_sys::Win32::System::Threading::GetCurrentProcess(),
-@@ -423,6 +491,62 @@ pub fn on_tls_event(reason: u32) {
+@@ -427,6 +495,62 @@ pub fn on_tls_event(reason: u32) {
  mod tests {
      use super::*;
  

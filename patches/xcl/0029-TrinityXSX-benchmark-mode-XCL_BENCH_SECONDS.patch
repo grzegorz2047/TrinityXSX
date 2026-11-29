@@ -1,4 +1,4 @@
-From eb8074f73f6748a93344cf286133907f5ca4e9cd Mon Sep 17 00:00:00 2001
+From e0852a56c38cfa94b64f50c467dee6b696221ef2 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 16:04:43 +0100
 Subject: [PATCH] TrinityXSX: benchmark mode (XCL_BENCH_SECONDS)
@@ -21,7 +21,7 @@ it. Recording costs one atomic load per present when it is off.
  2 files changed, 202 insertions(+), 1 deletion(-)
 
 diff --git a/crates/xcl/src/hle/d3d12x/present.rs b/crates/xcl/src/hle/d3d12x/present.rs
-index 879d0bb..cacd6ba 100644
+index efce86a6..5e497fd8 100644
 --- a/crates/xcl/src/hle/d3d12x/present.rs
 +++ b/crates/xcl/src/hle/d3d12x/present.rs
 @@ -41,6 +41,22 @@ static RTVS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
@@ -55,19 +55,19 @@ index 879d0bb..cacd6ba 100644
      // Update PS5 Touchpad Quick Menu HUD telemetry every ~1s for native Vulkan titles.
      if frames == 1 || frames.is_multiple_of(15) {
          let ps5_root = std::path::Path::new("Z:\\data\\homebrew\\PPSA83601");
-@@ -1421,6 +1438,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize,
-         }
+@@ -1864,6 +1881,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize,
+     if super::pso_manifest::present_milestone(n + 1) {
+         super::pso_manifest::note(super::pso_manifest::Event::Present { n: n + 1 });
      }
-     let n = PRESENTS.fetch_add(1, Ordering::Relaxed);
 +    bench_frame();
      if n == 0 {
          crate::xlog_info!("present: first game frame shown ({w}x{h})");
      }
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 85f1d2b..ef7a37d 100644
+index b37a94d0..ea0452d9 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -29,6 +29,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -73,6 +73,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
          crate::log::Level::parse(&boot.config.log_level),
          boot.config.log_to_stderr,
      );
@@ -75,7 +75,7 @@ index 85f1d2b..ef7a37d 100644
      crate::log::log_panics();
      crate::xlog_info!("XCL {} – host for '{}'", env!("CARGO_PKG_VERSION"), boot.title);
      crate::xlog_info!("game: {} (read-only folder: {})", boot.exe_path.display(), boot.game_root.display());
-@@ -276,7 +277,12 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -422,7 +423,12 @@ pub fn host_main(boot_path: &Path) -> i32 {
  
      let mounts: Vec<(String, String)> = boot.config.mounts.iter().map(|(k, v)| (k.clone(), boot.expand(v))).collect();
      // (the shader cache is XCL's too: on a drive a console mount names it must stay where it is)
@@ -89,7 +89,7 @@ index 85f1d2b..ef7a37d 100644
      let _ = std::fs::create_dir_all(boot.data_dir.join("temp"));
  
      if let Err(e) = crate::vfs_hooks::install() {
-@@ -307,10 +313,187 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -471,6 +477,161 @@ pub fn host_main(boot_path: &Path) -> i32 {
      code as i32
  }
  
@@ -249,6 +249,9 @@ index 85f1d2b..ef7a37d 100644
 +}
 +
  #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -496,6 +657,28 @@ mod tests {
  mod trinityxsx_tests {
      use super::*;
  

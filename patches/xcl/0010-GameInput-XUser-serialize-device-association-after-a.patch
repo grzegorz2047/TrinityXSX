@@ -1,4 +1,4 @@
-From 1f8e71e75756c9cc7857990922b61c8a484f7d5e Mon Sep 17 00:00:00 2001
+From f71ba69fa014cba0cd6dc025c4f7853f9431e2d8 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:35 +0100
 Subject: [PATCH] GameInput/XUser: serialize device association after
@@ -10,11 +10,11 @@ Subject: [PATCH] GameInput/XUser: serialize device association after
  3 files changed, 68 insertions(+), 12 deletions(-)
 
 diff --git a/crates/xcl/src/hle/gameinput.rs b/crates/xcl/src/hle/gameinput.rs
-index e7983a8..b4506dd 100644
+index fa5e78e6..efd4e674 100644
 --- a/crates/xcl/src/hle/gameinput.rs
 +++ b/crates/xcl/src/hle/gameinput.rs
-@@ -810,6 +810,16 @@ fn start_poller() {
-     });
+@@ -1008,6 +1008,16 @@ fn start_poller() -> bool {
+     })
  }
  
 +/// Number of async `RegisterDeviceCallback` enumerations currently in flight (spawned but not
@@ -30,7 +30,7 @@ index e7983a8..b4506dd 100644
  /// RegisterDeviceCallback(device, kind, status filter, enumeration kind, context, callback,
  /// &token): the gamepad, connected – at once for a blocking enumeration, from another
  /// thread for an asynchronous one, not at all without enumeration (it never comes or goes)
-@@ -826,17 +836,25 @@ unsafe extern "system" fn register_device_callback(_this: *mut Object, dev: *mut
+@@ -1024,17 +1034,25 @@ unsafe extern "system" fn register_device_callback(_this: *mut Object, dev: *mut
          let entry = Arc::new(CallbackEntry::new(t, CallbackKind::Device));
          CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&entry));
          let ctx = context as usize;
@@ -57,7 +57,7 @@ index e7983a8..b4506dd 100644
      }
      S_OK
 diff --git a/crates/xcl/src/hle/xgameruntime/api.rs b/crates/xcl/src/hle/xgameruntime/api.rs
-index 5e56995..b7a3881 100644
+index 5e56995b..b7a3881e 100644
 --- a/crates/xcl/src/hle/xgameruntime/api.rs
 +++ b/crates/xcl/src/hle/xgameruntime/api.rs
 @@ -964,11 +964,13 @@ unsafe extern "system" fn empty_result(b: *mut XAsyncBlock) -> HRESULT {
@@ -76,7 +76,7 @@ index 5e56995..b7a3881 100644
  }
  
 diff --git a/crates/xcl/src/hle/xgameruntime/mod.rs b/crates/xcl/src/hle/xgameruntime/mod.rs
-index a521773..04ffe80 100644
+index a5217739..04ffe803 100644
 --- a/crates/xcl/src/hle/xgameruntime/mod.rs
 +++ b/crates/xcl/src/hle/xgameruntime/mod.rs
 @@ -847,12 +847,42 @@ pub struct DeviceAssociationChange {

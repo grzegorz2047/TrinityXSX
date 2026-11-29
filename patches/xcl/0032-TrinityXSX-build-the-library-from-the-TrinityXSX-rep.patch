@@ -1,4 +1,4 @@
-From 5f673a67d23001879ef88b5ea0eb1373594c9a8d Mon Sep 17 00:00:00 2001
+From 67c219125d5d792434b5cb6afd927100559662b1 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 13:28:08 +0100
 Subject: [PATCH] TrinityXSX: build the library from the TrinityXSX repository
@@ -18,7 +18,7 @@ so xcl.exe is built from the same code as before.
  2 files changed, 24 insertions(+)
 
 diff --git a/crates/xcl/src/lib.rs b/crates/xcl/src/lib.rs
-index 51118ee..6ba8712 100644
+index 4dfe94a8..9bc70d06 100644
 --- a/crates/xcl/src/lib.rs
 +++ b/crates/xcl/src/lib.rs
 @@ -20,6 +20,16 @@ pub mod host;
@@ -39,7 +39,7 @@ index 51118ee..6ba8712 100644
  pub mod modules;
  pub mod pe;
 diff --git a/crates/xcl/src/main.rs b/crates/xcl/src/main.rs
-index b127420..0269fc7 100644
+index f24932aa..e8222e13 100644
 --- a/crates/xcl/src/main.rs
 +++ b/crates/xcl/src/main.rs
 @@ -4,6 +4,9 @@ use std::ffi::c_void;
@@ -62,7 +62,7 @@ index b127420..0269fc7 100644
    xcl inspect <file.exe|file.dll> [--json]
        Analysis without running: imports and what XCL has for them (HLE / Windows / stub).
    xcl disasm <file> [--offset N] [--length N] [--all] [--hex] [--fssm FILE]
-@@ -65,6 +71,14 @@ fn main() {
+@@ -72,6 +78,14 @@ fn main() {
  
      let args: Vec<String> = std::env::args().skip(1).collect();
      let code = match args.first().map(String::as_str) {

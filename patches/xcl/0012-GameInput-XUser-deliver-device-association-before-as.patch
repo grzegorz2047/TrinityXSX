@@ -1,21 +1,22 @@
-From 922c1503287542b91264ac26de694af99ee1f731 Mon Sep 17 00:00:00 2001
+From 6d4511a363e2b52e11fcdea9ef4a48b32fa1e846 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:35 +0100
 Subject: [PATCH] GameInput/XUser: deliver device association before
 
 ---
- crates/xcl/src/hle/gameinput.rs        | 33 ++++++-----
+ crates/xcl/src/hle/gameinput.rs        | 34 ++++++-----
  crates/xcl/src/hle/xgameruntime/mod.rs | 80 +++++++++++++++++++++-----
- 2 files changed, 82 insertions(+), 31 deletions(-)
+ 2 files changed, 82 insertions(+), 32 deletions(-)
 
 diff --git a/crates/xcl/src/hle/gameinput.rs b/crates/xcl/src/hle/gameinput.rs
-index 7524662..cade957 100644
+index 1bfb5a51..0e0cc6fe 100644
 --- a/crates/xcl/src/hle/gameinput.rs
 +++ b/crates/xcl/src/hle/gameinput.rs
-@@ -824,16 +824,6 @@ fn start_poller() {
-     });
+@@ -1021,17 +1021,6 @@ fn start_poller() -> bool {
+         true
+     })
  }
- 
+-
 -/// Number of async `RegisterDeviceCallback` enumerations currently in flight (spawned but not
 -/// yet finished calling the title's callback). `XUserRegisterForDeviceAssociationChanged` waits
 -/// until this drops to 0 so the title always sees GameInput device arrival before the device is
@@ -29,7 +30,7 @@ index 7524662..cade957 100644
  /// RegisterDeviceCallback(device, kind, status filter, enumeration kind, context, callback,
  /// &token): the gamepad, connected – at once for a blocking enumeration, from another
  /// thread for an asynchronous one, not at all without enumeration (it never comes or goes)
-@@ -850,9 +840,24 @@ unsafe extern "system" fn register_device_callback(_this: *mut Object, dev: *mut
+@@ -1048,9 +1037,24 @@ unsafe extern "system" fn register_device_callback(_this: *mut Object, dev: *mut
          let entry = Arc::new(CallbackEntry::new(t, CallbackKind::Device));
          CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&entry));
          let ctx = context as usize;
@@ -55,7 +56,7 @@ index 7524662..cade957 100644
              if let Some(_guard) = entry.try_enter() {
                  // SAFETY: `cb` and `ctx` were registered by the caller; `_guard` keeps
                  // `UnregisterCallback` blocked until `cb` returns so `ctx` stays valid.
-@@ -860,15 +865,9 @@ unsafe extern "system" fn register_device_callback(_this: *mut Object, dev: *mut
+@@ -1058,15 +1062,9 @@ unsafe extern "system" fn register_device_callback(_this: *mut Object, dev: *mut
                  crate::xlog_info!("GameInput: async device callback delivered");
              }
              CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.token != t);
@@ -72,7 +73,7 @@ index 7524662..cade957 100644
      }
      S_OK
 diff --git a/crates/xcl/src/hle/xgameruntime/mod.rs b/crates/xcl/src/hle/xgameruntime/mod.rs
-index 68e4ce7..56efe9a 100644
+index 68e4ce7a..56efe9a2 100644
 --- a/crates/xcl/src/hle/xgameruntime/mod.rs
 +++ b/crates/xcl/src/hle/xgameruntime/mod.rs
 @@ -854,11 +854,51 @@ type AssociationCallback = (u64, usize, usize, usize, bool);

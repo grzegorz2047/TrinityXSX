@@ -1,8 +1,7 @@
-From f3880996c02924641f304006f2da2cc17449d881 Mon Sep 17 00:00:00 2001
+From f622369513b8b42828415c7f530ef9e51a30d17a Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:36 +0100
-Subject: [PATCH] Debug: allow standalone HLE runtime comparisons on
- Windows
+Subject: [PATCH] Debug: allow standalone HLE runtime comparisons on Windows
 
 ---
  README.md                                 |  6 ++++
@@ -11,24 +10,24 @@ Subject: [PATCH] Debug: allow standalone HLE runtime comparisons on
  3 files changed, 44 insertions(+), 2 deletions(-)
 
 diff --git a/README.md b/README.md
-index 321cc03..e82d525 100644
+index d55abf43..328526c0 100644
 --- a/README.md
 +++ b/README.md
-@@ -196,6 +196,12 @@ KB5029331+), inbox `D3D12Core.dll` stops at SM 6.5; place the Microsoft D3D12 Ag
- next to `xcl.exe`, directly next to `xcl.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, or point `%XCL_D3D12_DIR%` at it
- (for `cargo test`, use `%LOCALAPPDATA%\XCL\D3D12\` or `%XCL_D3D12_DIR%`).
- 
+@@ -230,6 +230,12 @@ next to `xcl.exe`, directly next to `xcl.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, o
+   a shader the direct translator cannot handle yet goes through HLSL and DXC instead.
+   `XCL_DIRECT_DXIL=1` keeps vertex and pixel shaders on the HLSL path, `XCL_DIRECT_DXIL=0` every
+   shader (except very large compute programs, `XCL_DIRECT_HUGE`).
++
 +For runtime diagnostics, `XCL_FORCE_HLE_RUNTIME=1` disables the system Gaming Services
 +runtime and uses XCL's built-in XAsync/task queues, as on a host without
 +`System32\xgameruntime.dll`. Unimplemented runtime families remain unavailable in this mode.
 +`XCL_TRACE_ASYNC=1` logs up to 1024 built-in async lifecycle events for diagnosing callbacks
 +or results that do not reach the title.
-+
  - **DXC:** 1.8 or newer is recommended, from the
    [DirectXShaderCompiler releases](https://github.com/microsoft/DirectXShaderCompiler/releases): unpack one
    and point `XCL_DXC_DIR` at its `bin\x64`. A Windows SDK may hold an older one (the same `10.0.26100.0`
 diff --git a/crates/xcl/src/hle/xgameruntime/api.rs b/crates/xcl/src/hle/xgameruntime/api.rs
-index 436b1de..369c59a 100644
+index 436b1de7..369c59a2 100644
 --- a/crates/xcl/src/hle/xgameruntime/api.rs
 +++ b/crates/xcl/src/hle/xgameruntime/api.rs
 @@ -136,6 +136,10 @@ static PC: OnceLock<Option<Pc>> = OnceLock::new();
@@ -43,7 +42,7 @@ index 436b1de..369c59a 100644
          let h = LoadLibraryExW(crate::util::wide("xgameruntime.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
          if h.is_null() {
 diff --git a/crates/xcl/src/hle/xgameruntime/xasync.rs b/crates/xcl/src/hle/xgameruntime/xasync.rs
-index d358dc5..4ac78af 100644
+index d358dc59..4ac78afe 100644
 --- a/crates/xcl/src/hle/xgameruntime/xasync.rs
 +++ b/crates/xcl/src/hle/xgameruntime/xasync.rs
 @@ -34,6 +34,13 @@ const BLOCK_MAGIC: u32 = 0x5841_5359; // "XASY"

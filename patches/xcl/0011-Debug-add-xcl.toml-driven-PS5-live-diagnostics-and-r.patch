@@ -1,4 +1,4 @@
-From cfb110fb83e96bb06db68d3fb629930fef7b2a70 Mon Sep 17 00:00:00 2001
+From 569f2997daea2907b3b49343447d5a921cca49ad Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:35 +0100
 Subject: [PATCH] Debug: add xcl.toml-driven PS5 live diagnostics and
@@ -19,10 +19,10 @@ Subject: [PATCH] Debug: add xcl.toml-driven PS5 live diagnostics and
  create mode 100644 crates/xcl/src/debug_tools.rs
 
 diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
-index a4666bb..7bdaa21 100644
+index 29a023d7..a3bd31dd 100644
 --- a/crates/xcl/src/config.rs
 +++ b/crates/xcl/src/config.rs
-@@ -81,6 +81,18 @@ pub struct Config {
+@@ -84,6 +84,18 @@ pub struct Config {
      pub direct_dxil: String,
      /// Network access for the title (default true). False sets `XCL_NETWORK=0` when unset.
      pub network: bool,
@@ -41,7 +41,7 @@ index a4666bb..7bdaa21 100644
  }
  
  impl Config {
-@@ -199,6 +211,12 @@ impl Default for Config {
+@@ -203,6 +215,12 @@ impl Default for Config {
              mouse_sensitivity: 1.0,
              direct_dxil: String::new(),
              network: true,
@@ -56,7 +56,7 @@ index a4666bb..7bdaa21 100644
  }
 diff --git a/crates/xcl/src/debug_tools.rs b/crates/xcl/src/debug_tools.rs
 new file mode 100644
-index 0000000..29568f8
+index 00000000..29568f84
 --- /dev/null
 +++ b/crates/xcl/src/debug_tools.rs
 @@ -0,0 +1,179 @@
@@ -240,7 +240,7 @@ index 0000000..29568f8
 +    }
 +}
 diff --git a/crates/xcl/src/hle/gameinput.rs b/crates/xcl/src/hle/gameinput.rs
-index b4506dd..7524662 100644
+index efd4e674..1bfb5a51 100644
 --- a/crates/xcl/src/hle/gameinput.rs
 +++ b/crates/xcl/src/hle/gameinput.rs
 @@ -320,6 +320,20 @@ pub fn poll() -> GamepadState {
@@ -264,7 +264,7 @@ index b4506dd..7524662 100644
      }
      s
  }
-@@ -903,7 +917,15 @@ unsafe extern "system" fn find_device_from_id(_this: *mut Object, id: *const [u8
+@@ -1101,7 +1115,15 @@ unsafe extern "system" fn find_device_from_id(_this: *mut Object, id: *const [u8
      if out.is_null() {
          return E_POINTER;
      }
@@ -282,10 +282,10 @@ index b4506dd..7524662 100644
          return S_OK;
      }
 diff --git a/crates/xcl/src/hle/netoff.rs b/crates/xcl/src/hle/netoff.rs
-index 877ca7b..b3e0813 100644
+index 4a0dcae9..44bd8941 100644
 --- a/crates/xcl/src/hle/netoff.rs
 +++ b/crates/xcl/src/hle/netoff.rs
-@@ -86,6 +86,15 @@ pub fn ordinals() -> Vec<(u16, &'static str)> {
+@@ -88,6 +88,15 @@ pub fn ordinals() -> Vec<(u16, &'static str)> {
  }
  
  fn note(what: &str) {
@@ -302,7 +302,7 @@ index 877ca7b..b3e0813 100644
      if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
          crate::xlog_info!("XCL_NETWORK=0: {what} fails (no network)");
 diff --git a/crates/xcl/src/hle/xgameruntime/api.rs b/crates/xcl/src/hle/xgameruntime/api.rs
-index b7a3881..436b1de 100644
+index b7a3881e..436b1de7 100644
 --- a/crates/xcl/src/hle/xgameruntime/api.rs
 +++ b/crates/xcl/src/hle/xgameruntime/api.rs
 @@ -1296,7 +1296,7 @@ unsafe extern "system" fn find_user(id: u64, out: *mut *mut c_void) -> HRESULT {
@@ -330,7 +330,7 @@ index b7a3881..436b1de 100644
  }
  
 diff --git a/crates/xcl/src/hle/xgameruntime/mod.rs b/crates/xcl/src/hle/xgameruntime/mod.rs
-index 04ffe80..68e4ce7 100644
+index 04ffe803..68e4ce7a 100644
 --- a/crates/xcl/src/hle/xgameruntime/mod.rs
 +++ b/crates/xcl/src/hle/xgameruntime/mod.rs
 @@ -894,15 +894,36 @@ struct AssociationCall {
@@ -400,7 +400,7 @@ index 04ffe80..68e4ce7 100644
      *out = user_ptr();
      S_OK
 diff --git a/crates/xcl/src/hle/xgameruntime/taskqueue.rs b/crates/xcl/src/hle/xgameruntime/taskqueue.rs
-index e5565ad..1267ae3 100644
+index e5565ad6..1267ae34 100644
 --- a/crates/xcl/src/hle/xgameruntime/taskqueue.rs
 +++ b/crates/xcl/src/hle/xgameruntime/taskqueue.rs
 @@ -100,6 +100,22 @@ pub struct QueueHandle {
@@ -427,10 +427,10 @@ index e5565ad..1267ae3 100644
  // shared worker pool + timer
  // ---------------------------------------------------------------------------------------
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index a4b07fa..bba4dc5 100644
+index 13d1e7ad..0bc5916b 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -44,6 +44,10 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -95,6 +95,10 @@ pub fn host_main(boot_path: &Path) -> i32 {
      if std::env::var_os("XCL_NETWORK").is_none() && !boot.config.network {
          std::env::set_var("XCL_NETWORK", "0");
      }
@@ -440,8 +440,8 @@ index a4b07fa..bba4dc5 100644
 +    crate::debug_tools::init(&boot.config);
      crate::hle::netoff::install_getnameinfo_guard();
      crate::state::set_boot(boot.clone());
-     let _ = std::thread::Builder::new().name("xcl-split-counts".into()).spawn(|| loop {
-@@ -160,6 +164,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
+     if let Err(e) = crate::hle::d3d12x::present::preparation::before_guest(&boot) {
+@@ -322,6 +326,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
          }
      };
      unsafe { crate::hle::kernelx::adopt_title_hooks(&main) };
@@ -450,7 +450,7 @@ index a4b07fa..bba4dc5 100644
      let code = crate::loader::run_main(&main);
      crate::xlog_info!("game entry point returned code {code}");
 diff --git a/crates/xcl/src/lib.rs b/crates/xcl/src/lib.rs
-index b6bc0d2..51118ee 100644
+index df5aada1..4dfe94a8 100644
 --- a/crates/xcl/src/lib.rs
 +++ b/crates/xcl/src/lib.rs
 @@ -10,6 +10,7 @@ pub mod log;
@@ -462,7 +462,7 @@ index b6bc0d2..51118ee 100644
  pub mod eh;
  pub mod gpu;
 diff --git a/crates/xcl/src/log.rs b/crates/xcl/src/log.rs
-index 7f5d1f1..81f9eb5 100644
+index 7f5d1f18..81f9eb52 100644
 --- a/crates/xcl/src/log.rs
 +++ b/crates/xcl/src/log.rs
 @@ -79,7 +79,7 @@ pub fn write(level: Level, args: std::fmt::Arguments<'_>) {
@@ -475,7 +475,7 @@ index 7f5d1f1..81f9eb5 100644
              }
          }
 diff --git a/crates/xcl/src/vfs_hooks.rs b/crates/xcl/src/vfs_hooks.rs
-index 0767cf1..7e9b570 100644
+index 437951d4..14f76b8c 100644
 --- a/crates/xcl/src/vfs_hooks.rs
 +++ b/crates/xcl/src/vfs_hooks.rs
 @@ -68,6 +68,11 @@ static O_CREATE_FILE_2: AtomicUsize = AtomicUsize::new(0);

@@ -1,4 +1,4 @@
-From dc0a3e39d1fad064533a32fb26faf5774c70405d Mon Sep 17 00:00:00 2001
+From aae4e7acffa9785f59a3d61f69611b81f2417cae Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:40 +0100
 Subject: [PATCH] TrinityXSX: support Win64 Vulkan titles and Touchpad quick
@@ -12,7 +12,7 @@ in TrinityXSX's library/ folder; see the last TrinityXSX patch.
  3 files changed, 149 insertions(+), 1 deletion(-)
 
 diff --git a/crates/xcl/src/hle/d3d12x/present.rs b/crates/xcl/src/hle/d3d12x/present.rs
-index e56ddc9..45902b5 100644
+index fad20ca1..27bf723b 100644
 --- a/crates/xcl/src/hle/d3d12x/present.rs
 +++ b/crates/xcl/src/hle/d3d12x/present.rs
 @@ -115,6 +115,125 @@ fn wait_while_title_menu_open() {
@@ -142,12 +142,12 @@ index e56ddc9..45902b5 100644
  /// the frame; S_OK always (a console present does not fail for the title).
  pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, planes: *const u8, _params: *const u8) -> i32 {
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 825d4ae..a2e5e20 100644
+index e98e5d71..2d50e4de 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -8,6 +8,14 @@ use crate::config::Boot;
- 
- pub static HOST_MODE: AtomicBool = AtomicBool::new(false);
+@@ -52,6 +52,14 @@ fn warn_low_commit(commit: u64, limit: u64, private: u64, video: u64) {
+     );
+ }
  
 +/// The graphics mode for an executable without console imports (a standalone Win64 / native
 +/// Vulkan title): XCL's own D3D12.X paths (the default, `d3d12`, `real`) are turned off; any other
@@ -160,7 +160,7 @@ index 825d4ae..a2e5e20 100644
  pub fn host_main(boot_path: &Path) -> i32 {
      let boot: Boot = match std::fs::read_to_string(boot_path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
          Ok(b) => b,
-@@ -47,6 +55,18 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -98,6 +106,18 @@ pub fn host_main(boot_path: &Path) -> i32 {
      if std::env::var_os("XCL_ACTIVITY").is_none() && boot.config.activity {
          std::env::set_var("XCL_ACTIVITY", "1");
      }
@@ -179,7 +179,7 @@ index 825d4ae..a2e5e20 100644
      crate::debug_tools::init(&boot.config);
      crate::hle::netoff::install_getnameinfo_guard();
      crate::state::set_boot(boot.clone());
-@@ -119,7 +139,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -277,7 +297,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
      // Automatic 0-FPS loading / rendering stall watchdog (disable with XCL_NO_STALL_WATCH=1).
      // Captures GPU/DirectStorage/VRAM counters + thread dump once per stall so black-screen
      // bug reports always contain actionable diagnostics.
@@ -189,7 +189,7 @@ index 825d4ae..a2e5e20 100644
              const INITIAL_STALL_SECS: u64 = 30;
              const RUNTIME_STALL_SECS: u64 = 15;
 diff --git a/crates/xcl/src/resolver.rs b/crates/xcl/src/resolver.rs
-index 7882042..4819cd5 100644
+index 7882042e..4819cd55 100644
 --- a/crates/xcl/src/resolver.rs
 +++ b/crates/xcl/src/resolver.rs
 @@ -317,6 +317,8 @@ pub fn resolve_import(dll: &str, what: &ImportName, importer: &str, delay: bool)

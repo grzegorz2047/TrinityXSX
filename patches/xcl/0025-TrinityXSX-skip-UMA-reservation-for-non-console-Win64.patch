@@ -1,4 +1,4 @@
-From d678729f9f2fa8f0649b9b344751f8803ca731b0 Mon Sep 17 00:00:00 2001
+From 68c122e099d235366fdc3a08de343ec1c32d7ebd Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:40 +0100
 Subject: [PATCH] TrinityXSX: skip 1 GiB UMA reservation for non-console Win64
@@ -9,10 +9,10 @@ Subject: [PATCH] TrinityXSX: skip 1 GiB UMA reservation for non-console Win64
  2 files changed, 8 insertions(+), 1 deletion(-)
 
 diff --git a/crates/xcl/src/gpu/uma.rs b/crates/xcl/src/gpu/uma.rs
-index 7592d04..ddb8b92 100644
+index e4e34f01..412e22f4 100644
 --- a/crates/xcl/src/gpu/uma.rs
 +++ b/crates/xcl/src/gpu/uma.rs
-@@ -850,6 +850,10 @@ impl Uma {
+@@ -1200,6 +1200,10 @@ fn driver_watch_segments(k: usize) -> Option<Vec<(usize, usize)>> {
  pub fn get() -> Option<&'static Uma> {
      GLOBAL
          .get_or_init(|| {
@@ -24,10 +24,10 @@ index 7592d04..ddb8b92 100644
              let req = configured_runtime_windows();
              let coherent = coherent_hint_for(req);
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index a2e5e20..a3ecb90 100644
+index 2d50e4de..eeef28bb 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -65,7 +65,10 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -116,7 +116,10 @@ pub fn host_main(boot_path: &Path) -> i32 {
          if let Some(graphics) = non_console_graphics(&boot.config.graphics) {
              boot.config.graphics = graphics.into();
          }

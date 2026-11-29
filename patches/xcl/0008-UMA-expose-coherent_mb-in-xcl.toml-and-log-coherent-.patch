@@ -1,8 +1,7 @@
-From 451ab1dd54f61ad6a806d9ca2acc1229c0a68fea Mon Sep 17 00:00:00 2001
+From cdac524f2982b26760b47d87f3ab84f0c392b046 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:34 +0100
-Subject: [PATCH 08/12] UMA: expose coherent_mb in xcl.toml and
- log coherent
+Subject: [PATCH] UMA: expose coherent_mb in xcl.toml and log coherent
 
 ---
  crates/xcl/src/config.rs          |  5 +++++
@@ -11,7 +10,7 @@ Subject: [PATCH 08/12] UMA: expose coherent_mb in xcl.toml and
  3 files changed, 18 insertions(+)
 
 diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
-index 5a65805..a4666bb 100644
+index 8a25cc3a..29a023d7 100644
 --- a/crates/xcl/src/config.rs
 +++ b/crates/xcl/src/config.rs
 @@ -28,6 +28,10 @@ pub struct Config {
@@ -25,7 +24,7 @@ index 5a65805..a4666bb 100644
      pub log_level: String,
      pub log_to_stderr: bool,
      /// Executable inside the game folder (auto-detected when empty).
-@@ -173,6 +177,7 @@ impl Default for Config {
+@@ -176,6 +180,7 @@ impl Default for Config {
              title_memory: "auto".into(),
              pls_mb: 0,
              uma_mb: 0,
@@ -34,10 +33,10 @@ index 5a65805..a4666bb 100644
              log_to_stderr: true,
              exe: String::new(),
 diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
-index 40ad5bb..e250d17 100644
+index 46efac50..b5734f39 100644
 --- a/crates/xcl/src/hle/d3d12x/real.rs
 +++ b/crates/xcl/src/hle/d3d12x/real.rs
-@@ -1300,6 +1300,16 @@ unsafe fn place_console_texture(this: *mut c_void, desc: usize, state: usize, cl
+@@ -1987,6 +1987,16 @@ unsafe fn place_console_texture(this: *mut c_void, desc: usize, state: usize, cl
      let align = (align as usize).max(0x1_0000);
      let bytes = (size as usize).div_ceil(align) * align;
      if u.size().saturating_sub(u.used()) < bytes + COHERENT_KEPT {
@@ -55,10 +54,10 @@ index 40ad5bb..e250d17 100644
      }
      let p = u.alloc(bytes, align)? as usize;
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 523eccc..a4b07fa 100644
+index 90b9e056..13d1e7ad 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -35,6 +35,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -86,6 +86,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
      if std::env::var_os("XCL_UMA_MB").is_none() && boot.config.uma_mb != 0 {
          std::env::set_var("XCL_UMA_MB", boot.config.uma_mb.to_string());
      }

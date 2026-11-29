@@ -1,4 +1,4 @@
-From 20e4f6ed290ea0451efa5f5e1d0ea483bf4cb1be Mon Sep 17 00:00:00 2001
+From abe8cbb908486296aec4242e679058aab27c9065 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:39 +0100
 Subject: [PATCH] TrinityXSX: add save backup/restore ZIP, compatibility
@@ -10,10 +10,10 @@ in TrinityXSX's library/ folder; see the last TrinityXSX patch.
  1 file changed, 73 insertions(+), 29 deletions(-)
 
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 80920ae..825d4ae 100644
+index cc23a334..e230c090 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -123,16 +123,83 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -281,16 +281,83 @@ pub fn host_main(boot_path: &Path) -> i32 {
          let _ = std::thread::Builder::new().name("xcl-stall-watch".into()).spawn(|| {
              const INITIAL_STALL_SECS: u64 = 30;
              const RUNTIME_STALL_SECS: u64 = 15;
@@ -33,7 +33,7 @@ index 80920ae..825d4ae 100644
 +                let (draws, dispatches) = crate::hle::d3d12x::bind::activity();
 +                let f = crate::hle::d3d12x::frame::activity();
 +                let (ds_req, ds_bytes, ds_fail) = crate::hle::dstorage::counters();
-+                let (local, non_local) = crate::hle::d3d12x::real::video_memory().unwrap_or((0, 0));
++                let (local, non_local, _) = crate::hle::d3d12x::real::video_memory().unwrap_or((0, 0, 0));
 +                let (arenas, arenas_made) = crate::hle::d3d12x::vram::arena_bytes();
 +                let (pools, pools_mapped) = crate::hle::d3d12x::sparse::pool_bytes();
 +                format!(
@@ -76,7 +76,7 @@ index 80920ae..825d4ae 100644
 +                        let df = presents.saturating_sub(last_fps_presents) as f64;
 +                        let fps = df / dt;
 +                        let ms = if fps > 0.05 { 1000.0 / fps } else { 0.0 };
-+                        let (local, non_local) = crate::hle::d3d12x::real::video_memory().unwrap_or((0, 0));
++                        let (local, non_local, _) = crate::hle::d3d12x::real::video_memory().unwrap_or((0, 0, 0));
 +                        let line = if presents == 0 {
 +                            format!("LOADING  |  VRAM {}+{} MB  |  FRAME 0\n", local >> 20, non_local >> 20)
 +                        } else if fps < 0.05 {
@@ -100,14 +100,14 @@ index 80920ae..825d4ae 100644
                  if presents != last_presents {
                      if reported_stall {
                          crate::xlog_info!("STALL: rendering resumed (presents={presents})");
-@@ -145,32 +212,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -303,32 +370,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
                  let threshold = if presents == 0 { INITIAL_STALL_SECS } else { RUNTIME_STALL_SECS };
                  if !reported_stall && last_progress.elapsed().as_secs() >= threshold {
                      reported_stall = true;
 -                    let (draws, dispatches) = crate::hle::d3d12x::bind::activity();
 -                    let f = crate::hle::d3d12x::frame::activity();
 -                    let (ds_req, ds_bytes, ds_fail) = crate::hle::dstorage::counters();
--                    let (local, non_local) = crate::hle::d3d12x::real::video_memory().unwrap_or((0, 0));
+-                    let (local, non_local, _) = crate::hle::d3d12x::real::video_memory().unwrap_or((0, 0, 0));
 -                    let (arenas, arenas_made) = crate::hle::d3d12x::vram::arena_bytes();
 -                    let (pools, pools_mapped) = crate::hle::d3d12x::sparse::pool_bytes();
 -                    crate::xlog_warn!(

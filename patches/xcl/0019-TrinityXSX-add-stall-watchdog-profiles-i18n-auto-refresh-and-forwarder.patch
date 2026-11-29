@@ -1,8 +1,7 @@
-From 628b887c692058e1c33e9240883dec05780e0286 Mon Sep 17 00:00:00 2001
+From c93f142b1622627ee6b4b395fe0c15453892e874 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:38 +0100
 Subject: [PATCH] TrinityXSX: add 0-FPS stall watchdog, offline profiles, i18n,
-
 
 The library part of this change (crates/xcl/src/library*.rs) now lives
 in TrinityXSX's library/ folder; see the last TrinityXSX patch.
@@ -11,10 +10,10 @@ in TrinityXSX's library/ folder; see the last TrinityXSX patch.
  1 file changed, 57 insertions(+)
 
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 5ee50e3..40ed711 100644
+index 4649aea9..199ed2c7 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -116,6 +116,63 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -274,6 +274,63 @@ pub fn host_main(boot_path: &Path) -> i32 {
              }
          });
      }
@@ -46,7 +45,7 @@ index 5ee50e3..40ed711 100644
 +                    let (draws, dispatches) = crate::hle::d3d12x::bind::activity();
 +                    let f = crate::hle::d3d12x::frame::activity();
 +                    let (ds_req, ds_bytes, ds_fail) = crate::hle::dstorage::counters();
-+                    let (local, non_local) = crate::hle::d3d12x::real::video_memory().unwrap_or((0, 0));
++                    let (local, non_local, _) = crate::hle::d3d12x::real::video_memory().unwrap_or((0, 0, 0));
 +                    let (arenas, arenas_made) = crate::hle::d3d12x::vram::arena_bytes();
 +                    let (pools, pools_mapped) = crate::hle::d3d12x::sparse::pool_bytes();
 +                    crate::xlog_warn!(
@@ -75,9 +74,9 @@ index 5ee50e3..40ed711 100644
 +            }
 +        });
 +    }
-     // `XCL_RUN_SECONDS=n`: the title ends itself after n seconds – the GPU drained, the log and
-     // report written (a process killed from outside with GPU work in flight can hang in the driver)
-     if let Some(secs) = std::env::var("XCL_RUN_SECONDS").ok().and_then(|v| v.parse::<u64>().ok()) {
+     crate::stubs::init_db(&boot.config.stub_returns);
+     crate::hle::init(&boot.config);
+     crate::hle::kernelx::fine_timer();
 -- 
 2.48.1.windows.1
 

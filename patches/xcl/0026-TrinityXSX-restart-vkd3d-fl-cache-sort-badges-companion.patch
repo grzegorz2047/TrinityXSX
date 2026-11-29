@@ -1,4 +1,4 @@
-From 29e86dbf7d6039ff092526d2956169507a4e16a6 Mon Sep 17 00:00:00 2001
+From 6a6b8abbd7c0bbeacd55241f71e5fbb63ded14a4 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:41 +0100
 Subject: [PATCH] TrinityXSX: add 1-button restart, VKD3D feature level, shader
@@ -11,10 +11,10 @@ in TrinityXSX's library/ folder; see the last TrinityXSX patch.
  2 files changed, 9 insertions(+)
 
 diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
-index 7bdaa21..46f5f45 100644
+index a3bd31dd..f1723251 100644
 --- a/crates/xcl/src/config.rs
 +++ b/crates/xcl/src/config.rs
-@@ -79,6 +79,9 @@ pub struct Config {
+@@ -82,6 +82,9 @@ pub struct Config {
      /// Optional direct DXIL mode ("", "1", or "all") – sets `XCL_DIRECT_DXIL` when unset.
      /// Useful under runtimes that restrict custom environment variables (e.g. prospero-win).
      pub direct_dxil: String,
@@ -24,8 +24,8 @@ index 7bdaa21..46f5f45 100644
      /// Network access for the title (default true). False sets `XCL_NETWORK=0` when unset.
      pub network: bool,
      /// Periodic 2 s activity & memory log (`XCL_ACTIVITY=1`).
-@@ -210,6 +213,7 @@ impl Default for Config {
-             keyboard_mouse: true,
+@@ -214,6 +217,7 @@ impl Default for Config {
+             input_profile: Default::default(),
              mouse_sensitivity: 1.0,
              direct_dxil: String::new(),
 +            vkd3d_feature_level: String::new(),
@@ -33,10 +33,10 @@ index 7bdaa21..46f5f45 100644
              activity: false,
              trace_input: false,
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index a3ecb90..55d7ccf 100644
+index eeef28bb..c3cac039 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -49,6 +49,11 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -100,6 +100,11 @@ pub fn host_main(boot_path: &Path) -> i32 {
      if std::env::var_os("XCL_DIRECT_DXIL").is_none() && !boot.config.direct_dxil.is_empty() {
          std::env::set_var("XCL_DIRECT_DXIL", &boot.config.direct_dxil);
      }

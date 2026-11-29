@@ -1,8 +1,7 @@
-From 96be5bf8e4b47708f84d9138dad477a98acc9147 Mon Sep 17 00:00:00 2001
+From 0b921a1de8d7e2e37f738d4e7ce3b5c7def63ea2 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:34 +0100
-Subject: [PATCH 07/12] HLE: guard ws2_32!getnameinfo writes and
- expose
+Subject: [PATCH] HLE: guard ws2_32!getnameinfo writes and expose
 
 ---
  crates/xcl/src/config.rs     |  7 +++++
@@ -11,10 +10,10 @@ Subject: [PATCH 07/12] HLE: guard ws2_32!getnameinfo writes and
  3 files changed, 64 insertions(+)
 
 diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
-index 22a7b89..5a65805 100644
+index acd0e76f..8a25cc3a 100644
 --- a/crates/xcl/src/config.rs
 +++ b/crates/xcl/src/config.rs
-@@ -72,6 +72,11 @@ pub struct Config {
+@@ -75,6 +75,11 @@ pub struct Config {
      /// How far the right stick goes for a mouse speed: 1.0 = full deflection at 4000 mouse
      /// counts a second.
      pub mouse_sensitivity: f32,
@@ -26,9 +25,9 @@ index 22a7b89..5a65805 100644
  }
  
  impl Config {
-@@ -187,6 +192,8 @@ impl Default for Config {
-             xbox_live_tokens: false,
+@@ -191,6 +196,8 @@ impl Default for Config {
              keyboard_mouse: true,
+             input_profile: Default::default(),
              mouse_sensitivity: 1.0,
 +            direct_dxil: String::new(),
 +            network: true,
@@ -36,10 +35,10 @@ index 22a7b89..5a65805 100644
      }
  }
 diff --git a/crates/xcl/src/hle/netoff.rs b/crates/xcl/src/hle/netoff.rs
-index ca05e37..877ca7b 100644
+index 3f173426..4a0dcae9 100644
 --- a/crates/xcl/src/hle/netoff.rs
 +++ b/crates/xcl/src/hle/netoff.rs
-@@ -122,6 +122,56 @@ static O_GETADDRINFO_W: AtomicUsize = AtomicUsize::new(0);
+@@ -125,6 +125,56 @@ static O_GETADDRINFO_W: AtomicUsize = AtomicUsize::new(0);
  static O_GETADDRINFO_EX: AtomicUsize = AtomicUsize::new(0);
  /// trampolines of hooks whose original is never called
  static O_UNUSED: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
@@ -97,10 +96,10 @@ index ca05e37..877ca7b 100644
  unsafe fn orig_connect(s: usize, name: *const u8, len: i32) -> i32 {
      match O_CONNECT.load(Ordering::Acquire) {
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 444333d..523eccc 100644
+index f76e9a7a..90b9e056 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -35,6 +35,13 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -86,6 +86,13 @@ pub fn host_main(boot_path: &Path) -> i32 {
      if std::env::var_os("XCL_UMA_MB").is_none() && boot.config.uma_mb != 0 {
          std::env::set_var("XCL_UMA_MB", boot.config.uma_mb.to_string());
      }
@@ -112,8 +111,8 @@ index 444333d..523eccc 100644
 +    }
 +    crate::hle::netoff::install_getnameinfo_guard();
      crate::state::set_boot(boot.clone());
-     let _ = std::thread::Builder::new().name("xcl-split-counts".into()).spawn(|| loop {
-         std::thread::sleep(std::time::Duration::from_secs(10));
+     if let Err(e) = crate::hle::d3d12x::present::preparation::before_guest(&boot) {
+         crate::xlog_error!("Shader preparation: {e}");
 -- 
 2.48.1.windows.1
 
