@@ -1,0 +1,722 @@
+From 5da5cb678ba064fa690d03aaae599ecf3439a228 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:37:21 +0100
+Subject: [PATCH] D3D12.X: expand Tier-1 lazy sampled textures and demote
+ duplicate sparse tiles
+
+Two generic VRAM reductions targeting unified-memory Tier-1 devices (Wine/RADV):
+
+1. Expand Tier-1 shared-zero-tile lazy residency (`vram.rs`, `title_textures.rs`):
+   - Lower `WINE_TIER1_LAZY_SAMPLED_MIN_BYTES` from 512 KiB to 128 KiB and
+     admit single-mip 2D textures and 2D arrays/cubemaps (`DepthOrArraySize >= 1`)
+     so streamed textures >= 128 KiB no longer fall back to committed VRAM.
+   - Add `Levels::whole(total, mips)` whole-resource lazy group for 2D arrays
+     and update `map_levels_from_memory` to scan full array spans without
+     relying on per-slice mip-tail packing layout.
+   - Include mapped lazy-level tiles in `vram::page_owners()` and emit
+     committed sampled texture bucket stats under `XCL_ACTIVITY=1`.
+
+2. Demote duplicate sparse VRAM tiles under placed `vram` textures (`sparse.rs`, `vram.rs`):
+   - When a texture is placed on `vram::Pages` or `vram::ARENAS` over a sparse
+     window, demote strictly-contained, unpinned, never-CPU-written sparse
+     tiles back to `LAZY` (default on under Wine; `XCL_SPARSE_DEMOTE_TEXTURES=0`
+     disables, `=1` enables on native Windows).
+   - On Tier 1 devices where `NULL` tiles do not read zeros, bind demoted and
+     unmapped sparse tiles via `REUSE_SINGLE_TILE` to a single shared 64 KiB
+     pre-zeroed `DEFAULT` heap (`State::zero_heap`).
+   - Return never-flushed `pending` tiles straight to `free`, quarantine
+     already-mapped tiles behind active queues, retire all-free 4 MiB pools,
+     and keep `will_write` / `upload_dirty` / `upload_zeros` materializing
+     `LAZY` tiles on demand if the range is later written.
+---
+ crates/xcl/src/hle/d3d12x/sparse.rs         | 303 +++++++++++++++++++-
+ crates/xcl/src/hle/d3d12x/title_textures.rs |  40 ++-
+ crates/xcl/src/hle/d3d12x/vram.rs           |  94 ++++--
+ 3 files changed, 400 insertions(+), 37 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index 65a1fbdc..6456d995 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -162,6 +162,42 @@ fn lazy_asked() -> bool {
+ /// commits map at once, as without it
+ static LAZY_REFUSED: AtomicBool = AtomicBool::new(false);
+ 
++/// Set to `true` once any sparse window tile has been demoted to `LAZY` under a placed `vram`
++/// texture (`demote_texture_tiles`), so `will_write` begins recording GPU memory operations for
++/// on-demand materialization without requiring `XCL_SPARSE_LAZY=1`.
++static HAS_DEMOTED_LAZY: AtomicBool = AtomicBool::new(false);
++
++/// Whether sparse tiles strictly covered by placed `vram` textures should be demoted back to
++/// `LAZY` (default ON under Wine where unified RAM/VRAM is tight; opt-out `XCL_SPARSE_DEMOTE_TEXTURES=0`,
++/// opt-in `=1` on native Windows).
++fn demote_textures_enabled_for(env: Option<&str>, under_wine: bool) -> bool {
++    match env.map(str::trim) {
++        Some("0") => false,
++        Some("1") => true,
++        _ => under_wine,
++    }
++}
++
++fn demote_textures_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        demote_textures_enabled_for(
++            std::env::var("XCL_SPARSE_DEMOTE_TEXTURES").ok().as_deref(),
++            crate::util::under_wine(),
++        )
++    })
++}
++
++/// Tile-aligned range `[first, end)` strictly contained inside `[va, va + bytes)`.
++/// Partial leading or trailing tiles are excluded so adjacent buffers sharing a 64 KiB tile
++/// with a texture keep their sparse backing.
++fn strict_tile_range(va: usize, bytes: usize) -> Option<(usize, usize)> {
++    let va_end = va.checked_add(bytes)?;
++    let first = va.checked_add(TILE - 1)? & !(TILE - 1);
++    let end = va_end & !(TILE - 1);
++    (first < end).then_some((first, end))
++}
++
+ /// Whether a tile of a reserved buffer with no video memory reads zeros and takes writes that go
+ /// nowhere on `dev` (tiled resources tier 2). On tier 1 a touch of one is undefined.
+ unsafe fn null_tiles_read_zero(dev: &ID3D12Device) -> bool {
+@@ -2523,6 +2559,11 @@ struct State {
+     uploads_ordered: bool,
+     /// dedicated 1 MiB pre-zeroed buffer for tile/hole clears (zero staging bandwidth)
+     zero_buf: Option<ID3D12Resource>,
++    /// Tier-1 shared 64 KiB pre-zeroed `DEFAULT` buffer heap used via `REUSE_SINGLE_TILE` when
++    /// unmapping or demoting tiles on devices where `NULL` tile mappings do not read zeros.
++    zero_heap: Option<ID3D12Heap>,
++    /// Number of currently live `LAZY` entries created by `demote_texture_tiles_for`.
++    demoted_lazy: usize,
+     /// ring of async upload command allocators + lists
+     slots: Vec<UploadSlot>,
+     next_slot: usize,
+@@ -3356,6 +3397,8 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
+         inflight: VecDeque::new(),
+         uploads_ordered: true,
+         zero_buf: None,
++        zero_heap: None,
++        demoted_lazy: 0,
+         slots,
+         next_slot: 0,
+         readback: None,
+@@ -3949,8 +3992,9 @@ impl State {
+         let mut regions: Vec<D3D12_TILE_REGION_SIZE> = Vec::with_capacity(xs.len());
+         let mut flags: Vec<D3D12_TILE_RANGE_FLAGS> = Vec::with_capacity(xs.len());
+         let mut counts: Vec<u32> = Vec::with_capacity(xs.len());
+-        // (`XCL_VIEW_POISON`: onto the poison tile, every tile of a run on its one tile)
+-        let poison = self.poison.as_ref().map(|p| &p.heap);
++        // (`XCL_VIEW_POISON`: onto the poison tile; otherwise on Tier-1 devices onto the shared
++        // zero tile so unmapped/demoted tiles safely read zeros via REUSE_SINGLE_TILE)
++        let fallback = self.poison.as_ref().map(|p| &p.heap).or(self.zero_heap.as_ref());
+         let mut i = 0;
+         while i < xs.len() {
+             let x0 = xs[i];
+@@ -3960,21 +4004,21 @@ impl State {
+             }
+             coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: x0, ..Default::default() });
+             regions.push(D3D12_TILE_REGION_SIZE { NumTiles: run, UseBox: false.into(), ..Default::default() });
+-            flags.push(if poison.is_some() { D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE } else { D3D12_TILE_RANGE_FLAG_NULL });
++            flags.push(if fallback.is_some() { D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE } else { D3D12_TILE_RANGE_FLAG_NULL });
+             counts.push(run);
+             i += run as usize;
+         }
+-        let offsets = vec![0u32; if poison.is_some() { counts.len() } else { 0 }];
++        let offsets = vec![0u32; if fallback.is_some() { counts.len() } else { 0 }];
+         count_tile_calls(res_base, true, 1, tiles.len());
+         self.queue.UpdateTileMappings(
+             res,
+             coords.len() as u32,
+             Some(coords.as_ptr()),
+             Some(regions.as_ptr()),
+-            poison,
++            fallback,
+             flags.len() as u32,
+             Some(flags.as_ptr()),
+-            poison.map(|_| offsets.as_ptr()),
++            fallback.map(|_| offsets.as_ptr()),
+             Some(counts.as_ptr()),
+             D3D12_TILE_MAPPING_FLAG_NONE,
+         );
+@@ -4101,6 +4145,7 @@ impl State {
+                         if let Some(e) = self.mapped.get_mut(&t) {
+                             e.pool = tile;
+                         }
++                        self.demoted_lazy = self.demoted_lazy.saturating_sub(1);
+                         if used {
+                             reused.push((t, TILE));
+                         }
+@@ -4418,6 +4463,67 @@ impl State {
+         true
+     }
+ 
++    /// Ensures unmapped/demoted tiles in sparse windows have a safe zero-reading backing.
++    /// On Tiled Resources Tier 2+ (`null_tiles_read_zero`), `NULL` mappings natively read zero.
++    /// On Tier 1 (e.g. PS5 RADV), allocate a single shared 64 KiB zeroed `DEFAULT` buffer heap
++    /// once so `unmap_tiles` can bind demoted tiles to it via `REUSE_SINGLE_TILE`.
++    unsafe fn ensure_zero_heap(&mut self) -> bool {
++        if null_tiles_read_zero(&self.dev) || self.poison.is_some() || self.zero_heap.is_some() {
++            return true;
++        }
++        if !self.ensure_zero_buf() {
++            return false;
++        }
++        let zero_buf = self.zero_buf.as_ref().unwrap().clone();
++        let made = (|| -> windows::core::Result<ID3D12Heap> {
++            let desc = D3D12_HEAP_DESC {
++                SizeInBytes: TILE as u64,
++                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                Alignment: 0,
++                Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
++            };
++            let mut heap: Option<ID3D12Heap> = None;
++            super::title_textures::own_work(|| self.dev.CreateHeap(&desc, &mut heap))?;
++            let heap = heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
++            let _ = heap.SetName(windows::core::w!("xcl sparse zero tile"));
++            let mut d = buffer_desc(TILE as u64);
++            d.Flags = D3D12_RESOURCE_FLAG_NONE;
++            let mut dst: Option<ID3D12Resource> = None;
++            super::title_textures::own_work(|| {
++                self.dev.CreatePlacedResource(&heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut dst)
++            })?;
++            let dst = dst.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
++            let alloc: ID3D12CommandAllocator = self.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
++            let list: ID3D12GraphicsCommandList =
++                self.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
++            list.CopyBufferRegion(&dst, 0, &zero_buf, 0, TILE as u64);
++            list.Close()?;
++            let cmd: ID3D12CommandList = list.cast()?;
++            super::title_textures::own_work(|| {
++                super::real::native_queue_execute(&self.queue, &cmd);
++            });
++            self.signal();
++            if !self.wait_for(self.value) {
++                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
++            }
++            Ok(heap)
++        })();
++        match made {
++            Ok(heap) => {
++                self.zero_heap = Some(heap);
++                crate::xlog_info!("sparse windows: allocated shared 64 KiB zero tile for Tier-1 texture demotion");
++                true
++            }
++            Err(e) => {
++                static WARNED: AtomicBool = AtomicBool::new(false);
++                if !WARNED.swap(true, Ordering::Relaxed) {
++                    crate::xlog_warn!("sparse windows: failed to allocate shared 64 KiB zero tile ({e})");
++                }
++                false
++            }
++        }
++    }
++
+     unsafe fn readback_buf(&mut self) -> Option<(ID3D12Resource, *mut u8)> {
+         if self.readback.is_none() {
+             let mut r: Option<ID3D12Resource> = None;
+@@ -4792,7 +4898,7 @@ impl State {
+     unsafe fn upload_zeros(&mut self, runs: &[(usize, usize)]) -> UploadStep {
+         // (a tile with no video memory reads zeros already; a run goes on into its neighbours)
+         let kept: Vec<(usize, usize)>;
+-        let runs = if lazy_commits() {
++        let runs = if lazy_commits() || self.demoted_lazy > 0 {
+             kept = runs_where(runs, |t| self.mapped.get(&t).is_none_or(|e| e.pool != LAZY));
+             &kept[..]
+         } else {
+@@ -4857,7 +4963,7 @@ impl State {
+         // and not at the next submit (`to_zero`), which would clear these bytes with it
+         let kept: Vec<(usize, usize)>;
+         let mut runs = runs;
+-        if lazy_commits() {
++        if lazy_commits() || self.demoted_lazy > 0 {
+             let mut reused = Vec::new();
+             let (mut got, mut left) = (0, 0);
+             for &(a, n) in runs {
+@@ -6166,6 +6272,8 @@ impl State {
+             early_remove(&mut self.runs, t, t + TILE);
+             if let Ok(i) = pools.binary_search_by_key(&t, |p| p.0) {
+                 self.parked.insert(t, pools[i].1);
++            } else {
++                self.demoted_lazy = self.demoted_lazy.saturating_sub(1);
+             }
+         }
+         MAPPED_GEN.fetch_add(1, Ordering::Release);
+@@ -6350,6 +6458,146 @@ impl State {
+         self.quarantine_tiles_for(tiles, queues, retiring, blocked);
+         true
+     }
++
++    /// Demote strictly-contained, unpinned, never-CPU-written sparse window tiles covered by a
++    /// placed `vram` texture back to `LAZY`, unmapping them onto `NULL` (Tier 2+) or `zero_heap`
++    /// (Tier 1) and returning their pool tiles so full 4 MiB sparse pools can retire back to VRAM.
++    unsafe fn demote_texture_tiles_for(
++        &mut self,
++        va: usize,
++        bytes: usize,
++        queues: &[ID3D12CommandQueue],
++        retiring: &[(ID3D12Fence, u64)],
++        blocked: bool,
++    ) -> usize {
++        let Some((first, end)) = strict_tile_range(va, bytes) else {
++            return 0;
++        };
++        let mut any = false;
++        let mut t = first;
++        while t < end {
++            if self.mapped.get(&t).is_some_and(|e| {
++                e.src == 0
++                    && e.pool != LAZY
++                    && e.pool.0 != SHADOW_POOL
++                    && !self.pinned.contains_key(&e.pool)
++                    && e.sent.iter().all(|p| p.is_none())
++            }) {
++                any = true;
++                break;
++            }
++            match t.checked_add(TILE) {
++                Some(next) => t = next,
++                None => break,
++            }
++        }
++        if !any || !self.ensure_zero_heap() {
++            return 0;
++        }
++        let pending_set: FxHashSet<usize> = if self.pending.is_empty() {
++            FxHashSet::default()
++        } else {
++            self.pending.iter().copied().filter(|&a| a >= first && a < end).collect()
++        };
++        let mut by_window: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
++        let mut quarantine_tiles: Vec<(u32, u32)> = Vec::new();
++        let mut demoted = 0usize;
++        let mut freed_immediate = 0usize;
++        let mut t = first;
++        while t < end {
++            if let Some(wi) = self.window_index(t) {
++                let eligible = self.mapped.get(&t).is_some_and(|e| {
++                    e.src == 0
++                        && e.pool != LAZY
++                        && e.pool.0 != SHADOW_POOL
++                        && !self.pinned.contains_key(&e.pool)
++                        && e.sent.iter().all(|p| p.is_none())
++                });
++                if eligible {
++                    let old_tile = {
++                        let e = self.mapped.get_mut(&t).unwrap();
++                        std::mem::replace(&mut e.pool, LAZY)
++                    };
++                    self.demoted_lazy += 1;
++                    demoted += 1;
++                    let stale: Vec<(usize, usize)> = self
++                        .to_zero
++                        .range((t, 0)..(t.saturating_add(TILE), 0))
++                        .copied()
++                        .collect();
++                    for item in stale {
++                        self.to_zero.remove(&item);
++                    }
++                    by_window.entry(wi).or_default().push(t);
++                    if pending_set.contains(&t) {
++                        self.free.push(old_tile);
++                        freed_immediate += 1;
++                    } else {
++                        quarantine_tiles.push(old_tile);
++                    }
++                }
++            }
++            match t.checked_add(TILE) {
++                Some(next) => t = next,
++                None => break,
++            }
++        }
++        if demoted == 0 {
++            return 0;
++        }
++        HAS_DEMOTED_LAZY.store(true, Ordering::Release);
++        if freed_immediate > 0 {
++            self.pending.retain(|a| !pending_set.contains(a) || self.mapped.get(a).is_none_or(|e| e.pool != LAZY));
++        }
++        for (wi, ts) in by_window {
++            let (b, r) = (self.windows[wi].0, self.windows[wi].1.clone());
++            TILE_WORK[2].fetch_add(ts.len() as u64, Ordering::Relaxed);
++            self.unmap_tiles(&r, b, &ts);
++        }
++        self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
++        self.signal();
++        if !quarantine_tiles.is_empty() {
++            self.quarantine_tiles_for(quarantine_tiles, queues, retiring, blocked);
++            self.drain_quarantined();
++        }
++        self.retire_free_pools();
++        demoted
++    }
++}
++
++/// Demote strictly-contained, unpinned, never-CPU-written sparse window tiles covered by a
++/// placed `vram` texture at `[va, va + bytes)` back to `LAZY`, freeing duplicate VRAM pools.
++pub(super) unsafe fn demote_texture_tiles(va: usize, bytes: usize) -> usize {
++    if !demote_textures_enabled() || bytes < TILE {
++        return 0;
++    }
++    if !crate::gpu::uma::get().is_some_and(|u| u.is_sparse(va)) {
++        return 0;
++    }
++    let completion = super::present::queue_completion_snapshot();
++    let mut g = lock_in_turn(&STATE, &SUBMITS_WAITING);
++    let _held = holding(Holder::Other);
++    forget_released(&mut g);
++    let Some(s) = g.as_mut() else {
++        return 0;
++    };
++    let n = s.demote_texture_tiles_for(va, bytes, &completion.active, &completion.retiring, completion.blocked);
++    if n > 0 {
++        static TOTAL_TILES: AtomicU64 = AtomicU64::new(0);
++        static CALLS: AtomicU64 = AtomicU64::new(0);
++        let total = TOTAL_TILES.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
++        let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
++        if calls.is_power_of_two() && total >= 64 {
++            crate::xlog_info!(
++                "sparse windows: demoted {} tiles ({} MB) under {} placed textures ({} LAZY active)",
++                total,
++                (total * TILE as u64) >> 20,
++                calls,
++                s.demoted_lazy,
++            );
++        }
++    }
++    n
+ }
+ 
+ /// Whether `[p, p + n)` lies in a sparse window and every page is recorded as committed and
+@@ -7841,7 +8089,7 @@ static WRITE_ASKING: AtomicBool = AtomicBool::new(false);
+ /// at the next submit, which comes before the list's (`State::give_memory`). Never waits for the
+ /// state.
+ pub(super) fn will_write(va: usize, len: usize) {
+-    if len == 0 || !lazy_commits() {
++    if len == 0 || (!lazy_commits() && !HAS_DEMOTED_LAZY.load(Ordering::Relaxed)) {
+         return;
+     }
+     WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()).push((va, len));
+@@ -9056,6 +9304,8 @@ mod tests {
+                 inflight: VecDeque::new(),
+                 uploads_ordered: true,
+                 zero_buf: None,
++                zero_heap: None,
++                demoted_lazy: 0,
+                 slots: Vec::new(),
+                 next_slot: 0,
+                 readback: None,
+@@ -10556,6 +10806,8 @@ mod tests {
+                 inflight: VecDeque::new(),
+                 uploads_ordered: true,
+                 zero_buf: None,
++                zero_heap: None,
++                demoted_lazy: 0,
+                 slots: Vec::new(),
+                 next_slot: 0,
+                 readback: None,
+@@ -10974,6 +11226,8 @@ mod tests {
+                 inflight: VecDeque::new(),
+                 uploads_ordered: true,
+                 zero_buf: None,
++                zero_heap: None,
++                demoted_lazy: 0,
+                 slots: Vec::new(),
+                 next_slot: 0,
+                 readback: None,
+@@ -11107,6 +11361,8 @@ mod tests {
+                 inflight: VecDeque::new(),
+                 uploads_ordered: true,
+                 zero_buf: None,
++                zero_heap: None,
++                demoted_lazy: 0,
+                 slots: Vec::new(),
+                 next_slot: 0,
+                 readback: None,
+@@ -14006,4 +14262,33 @@ mod tests {
+             std::mem::forget(dev);
+         }
+     }
++
++    #[test]
++    fn demote_textures_enabled_defaults_on_under_wine_and_honors_env() {
++        assert!(demote_textures_enabled_for(None, true));
++        assert!(!demote_textures_enabled_for(None, false));
++        assert!(!demote_textures_enabled_for(Some("0"), true));
++        assert!(!demote_textures_enabled_for(Some(" 0 "), true));
++        assert!(demote_textures_enabled_for(Some("1"), false));
++        assert!(demote_textures_enabled_for(Some(" 1 "), false));
++        assert!(demote_textures_enabled_for(Some(""), true));
++        assert!(!demote_textures_enabled_for(Some(""), false));
++    }
++
++    #[test]
++    fn strict_tile_range_excludes_partial_boundary_tiles_and_overflow() {
++        assert_eq!(strict_tile_range(0x10_0000, TILE), Some((0x10_0000, 0x10_0000 + TILE)));
++        assert_eq!(strict_tile_range(0x10_0000, 4 * TILE), Some((0x10_0000, 0x10_0000 + 4 * TILE)));
++        assert_eq!(strict_tile_range(0x10_0000, TILE - 1), None);
++        assert_eq!(strict_tile_range(0x10_0000, 0), None);
++        // Leading partial tile excluded; second full tile kept.
++        assert_eq!(strict_tile_range(0x10_0100, 2 * TILE - 0x100), Some((0x10_0000 + TILE, 0x10_0000 + 2 * TILE)));
++        // Both leading and trailing partial tiles excluded leaving 0 full tiles.
++        assert_eq!(strict_tile_range(0x10_0100, 2 * TILE - 0x200), None);
++        // Leading partial + 1 full interior + trailing partial -> keeps only the 1 full interior tile.
++        assert_eq!(strict_tile_range(0x10_0100, 3 * TILE - 0x200), Some((0x10_0000 + TILE, 0x10_0000 + 2 * TILE)));
++        // Overflow safety.
++        assert_eq!(strict_tile_range(usize::MAX - 0x100, 0x1000), None);
++        assert_eq!(strict_tile_range(usize::MAX - 0x10, 0x10), None);
++    }
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index 22c7580f..06b40f3f 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -507,8 +507,31 @@ unsafe fn committed_allocation_bytes(device: *mut c_void, resource: *mut c_void,
+     if placed || !super::memory_report::enabled() { return 0 }
+     let Some(dev) = ID3D12Device::from_raw_borrowed(&device) else { return 0 };
+     let Some(res) = ID3D12Resource::from_raw_borrowed(&resource) else { return 0 };
+-    let bytes = dev.GetResourceAllocationInfo(0, &[res.GetDesc()]).SizeInBytes;
+-    if bytes == u64::MAX { 0 } else { bytes }
++    let desc = res.GetDesc();
++    let bytes = dev.GetResourceAllocationInfo(0, &[desc]).SizeInBytes;
++    if bytes == u64::MAX { return 0 }
++    // Diagnostic bucket counters (active only under XCL_ACTIVITY=1): expose which sampled
++    // textures still fall back to committed resources instead of `small_tex` or lazy `Pages`.
++    static BUCKETS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
++    let b = match desc.Dimension {
++        D3D12_RESOURCE_DIMENSION_TEXTURE3D => 3,
++        D3D12_RESOURCE_DIMENSION_TEXTURE2D if desc.DepthOrArraySize > 1 => 2,
++        D3D12_RESOURCE_DIMENSION_TEXTURE2D if bytes < 128 * 1024 => 0,
++        D3D12_RESOURCE_DIMENSION_TEXTURE2D => 1,
++        _ => 4,
++    };
++    let _ = BUCKETS[b * 2].fetch_add(1, Ordering::Relaxed);
++    BUCKETS[b * 2 + 1].fetch_add(bytes, Ordering::Relaxed);
++    let total_n: u64 = (0..5).map(|i| BUCKETS[i * 2].load(Ordering::Relaxed)).sum();
++    if total_n >= 64 && total_n.is_power_of_two() {
++        let g = |i: usize| (BUCKETS[i * 2].load(Ordering::Relaxed), BUCKETS[i * 2 + 1].load(Ordering::Relaxed) >> 20);
++        let (s2, a2, ar, t3, ot) = (g(0), g(1), g(2), g(3), g(4));
++        crate::xlog_info!(
++            "D3D12.X: committed sampled textures ({total_n} created): 2D<128K {} ({} MB), 2D>=128K {} ({} MB), 2D-array {} ({} MB), 3D {} ({} MB), other {} ({} MB)",
++            s2.0, s2.1, a2.0, a2.1, ar.0, ar.1, t3.0, t3.1, ot.0, ot.1
++        );
++    }
++    bytes
+ }
+ 
+ fn update_lengths(t: &Table) {
+@@ -3064,7 +3087,9 @@ pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, re
+ 
+ /// Fast zero-allocation variant of `map_levels_with_texels`: scans each mip level's raw tiled
+ /// byte range (`Chain::level_bytes`) directly in title memory (skipping unmapped `PageMap` pages
+-/// in O(1)) instead of detiling every level into heap buffers.
++/// in O(1)) instead of detiling every level into heap buffers. For 2D arrays / cubemaps
++/// (`array > 1`, backed by a single whole-resource `Levels::whole` group), checks the full array
++/// span and maps/unmaps all tiles together.
+ unsafe fn map_levels_from_memory(
+     r: &ID3D12Resource,
+     src: usize,
+@@ -3077,6 +3102,15 @@ unsafe fn map_levels_from_memory(
+     let Some(surface) = tex.texels() else { return Vec::new() };
+     let c = &surface.chain;
+     let mips = c.levels.len();
++    if surface.array > 1 {
++        let total_len = c.slice_bytes.saturating_mul(surface.array as usize);
++        if texture_upload::range_all_zero(pages, src, total_len) {
++            let all: Vec<u32> = (0..mips as u32).collect();
++            super::vram::unmap_levels(r, &all);
++            return Vec::new();
++        }
++        return super::vram::map_levels(r, Some(&[0]));
++    }
+     let mut present = Vec::with_capacity(mips);
+     let mut zero = Vec::with_capacity(mips);
+     let mut tail_zero: Option<bool> = None;
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 423e5983..33f0dd2b 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -1041,11 +1041,12 @@ const WINE_POOL_PAGES: u32 = 256;
+ /// aliasing an already-resident page (`u64::MAX` = only aliasing sampled textures use reserved
+ /// pages unless Tier-1 shared-zero-tile lazy mip-level residency is active)
+ const WINE_TIER1_SAMPLED_PAGES_MIN_BYTES: u64 = u64::MAX;
+-/// Minimum size of multi-mip sampled 2D textures routed to Tier-1 shared-zero-tile lazy mip-level
+-/// pages under Wine when `XCL_VRAM_SAMPLED_PAGES_MIN_KB` is unset: captures large streamed
+-/// textures (1024x1024+ BCn/RGBA) where unpopulated high mips waste GiBs of committed VRAM while
+-/// leaving thousands of small/single-mip textures on `small_tex` and the driver buddy allocator.
+-const WINE_TIER1_LAZY_SAMPLED_MIN_BYTES: u64 = 512 * 1024;
++/// Minimum size of sampled 2D textures (single-mip, multi-mip, and 2D arrays) routed to Tier-1
++/// shared-zero-tile lazy residency under Wine when `XCL_VRAM_SAMPLED_PAGES_MIN_KB` is unset:
++/// captures streamed textures >= 128 KiB (512x512+ BCn/RGBA, arrays/cubemaps) where unpopulated
++/// levels or whole unstreamed textures waste GiBs of committed VRAM, while `small_tex` packs
++/// <= 64 KiB textures into 4 MiB heaps to conserve kernel VM map entries.
++const WINE_TIER1_LAZY_SAMPLED_MIN_BYTES: u64 = 128 * 1024;
+ /// a page no target uses any more is kept this long for the next target at its address (with
+ /// what it holds – a title may make a target again over memory it rendered to)
+ const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+@@ -1093,15 +1094,14 @@ fn sampled_pages_min_bytes_for(env: Option<&str>, tiled_tier: i32, under_wine: b
+ }
+ 
+ /// Effective minimum sampled-texture byte threshold for reserved pages: when Tier-1 Wine defaults
+-/// to aliasing-only (`u64::MAX`) and shared-zero-tile lazy mip levels are active for a multi-mip
+-/// sampled 2D texture, admit textures >= `WINE_TIER1_LAZY_SAMPLED_MIN_BYTES`.
++/// to aliasing-only (`u64::MAX`) and shared-zero-tile lazy residency is active for a sampled 2D
++/// texture (single-mip, multi-mip, or 2D array), admit textures >= `WINE_TIER1_LAZY_SAMPLED_MIN_BYTES`.
+ fn sampled_pages_min_bytes_effective(
+     configured_min: u64,
+     effective_lazy: bool,
+-    mip_levels: u16,
+     has_zero_heap: bool,
+ ) -> u64 {
+-    if configured_min == u64::MAX && effective_lazy && has_zero_heap && mip_levels > 1 {
++    if configured_min == u64::MAX && effective_lazy && has_zero_heap {
+         WINE_TIER1_LAZY_SAMPLED_MIN_BYTES
+     } else {
+         configured_min
+@@ -1283,6 +1283,16 @@ impl Levels {
+         (next == total && !groups.is_empty()).then_some(Levels { groups, group_tiles, mips })
+     }
+ 
++    /// Whole-resource lazy residency as a single group covering all `total` tiles and `0..mips`:
++    /// used for sampled 2D arrays / cubemaps where packed mip-tail layouts vary across array slices.
++    fn whole(total: u32, mips: u32) -> Option<Levels> {
++        (total > 0 && mips > 0).then(|| Levels {
++            groups: vec![(0, 0, total, false)],
++            group_tiles: vec![(Vec::new(), Vec::new())],
++            mips,
++        })
++    }
++
+     /// The levels of group `k`.
+     fn levels_of(&self, k: usize) -> std::ops::Range<u32> {
+         self.groups[k].0..self.groups.get(k + 1).map_or(self.mips, |g| g.0)
+@@ -2141,7 +2151,7 @@ impl Pages {
+         if tiled_tier < D3D12_TILED_RESOURCES_TIER_2.0 {
+             let sampled_policy = if sampled_min_bytes == u64::MAX && zero_heap.is_some() {
+                 format!(
+-                    "aliasing + >={} KiB multi-mip lazy (shared 64 KiB zero tile)",
++                    "aliasing + >={} KiB 2D/array lazy (shared 64 KiB zero tile)",
+                     WINE_TIER1_LAZY_SAMPLED_MIN_BYTES >> 10
+                 )
+             } else if sampled_min_bytes == u64::MAX {
+@@ -2685,7 +2695,7 @@ unsafe fn place_on_pages(
+         let has_zero = pages.zero_heap.is_some();
+         let (eligible, allow_lazy, why) = pages_eligible_with_zero(desc, pages.tiled_tier, has_zero);
+         effective_lazy = lazy && allow_lazy;
+-        let min_bytes = sampled_pages_min_bytes_effective(pages.sampled_min_bytes, effective_lazy, desc.MipLevels, has_zero);
++        let min_bytes = sampled_pages_min_bytes_effective(pages.sampled_min_bytes, effective_lazy, has_zero);
+         if !eligible {
+             reject_reason = Some(why);
+             false
+@@ -2746,9 +2756,20 @@ unsafe fn place_on_pages(
+     let res = ID3D12Resource::from_raw_borrowed(&raw)?;
+     let mut total = 0u32;
+     let levels = if effective_lazy {
+-        let (levels, n) = level_tiling(dev, res, desc.MipLevels as u32);
+-        total = n;
+-        levels.filter(|_| total > 0 && owned_pages(va, console_bytes, total as usize).is_some())
++        let mips = if desc.MipLevels > 0 { desc.MipLevels as u32 } else { res.GetDesc().MipLevels.max(1) as u32 };
++        if desc.DepthOrArraySize > 1 {
++            if let Some(n) = cached_total {
++                total = n;
++            } else {
++                dev.GetResourceTiling(res, Some(&mut total), None, None, None, 0, std::ptr::null_mut());
++            }
++            Levels::whole(total, mips)
++                .filter(|_| owned_pages(va, console_bytes, total as usize).is_some())
++        } else {
++            let (levels, n) = level_tiling(dev, res, mips);
++            total = n;
++            levels.filter(|_| total > 0 && owned_pages(va, console_bytes, total as usize).is_some())
++        }
+     } else if let Some(n) = cached_total {
+         total = n;
+         None
+@@ -3542,7 +3563,7 @@ pub fn page_owners() -> String {
+         for t in p.targets.values() {
+             let k = if t.levels.is_none() { 0 } else { 1 };
+             kinds[k].0 += 1;
+-            kinds[k].1 += t.used.len() + t.used_extra.len();
++            kinds[k].1 += t.used.len() + t.used_extra.len() + t.levels.as_ref().map_or(0, |l| l.mapped_tiles() as usize);
+         }
+     }
+     let mb = |n: usize| n * PAGE >> 20;
+@@ -3586,15 +3607,22 @@ pub unsafe fn place_pages(
+     if console_has_packed_3d_mips(desc) {
+         return None;
+     }
+-    // (one slice: the tiles of an array's packed levels are not asked about here)
+-    let lazy = level_pages() && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1 && desc.Flags == D3D12_RESOURCE_FLAG_NONE;
++    // Single-slice 2D textures get per-mip-level lazy groups (`level_tiling`); 2D arrays/cubemaps
++    // get a whole-resource lazy zero-tile group (`Levels::whole`) so unstreamed arrays take 0 VRAM.
++    let lazy = level_pages() && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize >= 1 && desc.SampleDesc.Count == 1 && desc.Flags == D3D12_RESOURCE_FLAG_NONE;
+     // (as `place`: without a size every PC tile went on the title's pages from `va` on)
+     let console_bytes = console_bytes.or_else(|| {
+         let least = least_texture_bytes(desc);
+         note_unknown_size(desc, least);
+         least
+     });
+-    place_on_pages(dev, this, va, desc, state, clear, console_bytes, false, lazy, riid, ppv)
++    let res = place_on_pages(dev, this, va, desc, state, clear, console_bytes, false, lazy, riid, ppv);
++    if let (Some(hr), Some(bytes)) = (res, console_bytes) {
++        if hr >= 0 {
++            super::sparse::demote_texture_tiles(canonical_va(va), bytes as usize);
++        }
++    }
++    res
+ }
+ 
+ /// The levels `levels` of `res` (None: all of them) get their pages if they have none yet: a
+@@ -3844,6 +3872,11 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
+     });
+     if std::env::var_os("XCL_VRAM_ARENAS").is_none() {
+         if let Some(hr) = place_on_pages(dev, this, va, desc, state, clear, console_bytes, true, false, riid, ppv) {
++            if hr >= 0 {
++                if let Some(bytes) = console_bytes {
++                    super::sparse::demote_texture_tiles(va, bytes as usize);
++                }
++            }
+             return Some(hr);
+         }
+     }
+@@ -3885,6 +3918,9 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
+     ARENA_OF.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(*ppv as usize, id);
+     // (an arena has no tiles to unmap: nothing is superseded)
+     drop(super::placements::placed(*ppv as usize, va, (va, va + info.SizeInBytes as usize), super::placements::Backing::Arena(id), super::placements::Kind::Target, desc));
++    if hr >= 0 {
++        super::sparse::demote_texture_tiles(va, console_bytes.unwrap_or(info.SizeInBytes) as usize);
++    }
+     Some(hr)
+ }
+ 
+@@ -6343,13 +6379,21 @@ mod tests {
+         assert_eq!(pages_eligible_with_zero(&base_2d, D3D12_TILED_RESOURCES_TIER_1.0, true).1, false);
+         assert_eq!(pages_eligible_with_zero(&depth_2d, D3D12_TILED_RESOURCES_TIER_1.0, true).0, false);
+ 
+-        // Tier 1 Wine lazy threshold admits >=512 KiB multi-mip sampled textures while keeping
+-        // single-mip and non-lazy textures on aliasing-only (`u64::MAX`).
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, 10, true), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, 1, true), u64::MAX);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, false, 10, true), u64::MAX);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, 10, false), u64::MAX);
+-        assert_eq!(sampled_pages_min_bytes_effective(128 * 1024, true, 10, true), 128 * 1024);
++        // Tier 1 Wine lazy threshold admits >=128 KiB sampled 2D textures (single-mip, multi-mip,
++        // and 2D arrays) when zero-tile lazy residency is active, while non-lazy stays aliasing-only.
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, false, true), u64::MAX);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, false), u64::MAX);
++        assert_eq!(sampled_pages_min_bytes_effective(256 * 1024, true, true), 256 * 1024);
++
++        // Whole-resource lazy group for 2D arrays covers all tiles and 0..mips in one group.
++        let whole = Levels::whole(64, 10).unwrap();
++        assert_eq!(whole.groups, vec![(0, 0, 64, false)]);
++        assert_eq!(whole.levels_of(0), 0..10);
++        assert_eq!(whole.group_of(0), 0);
++        assert_eq!(whole.group_of(9), 0);
++        assert!(Levels::whole(0, 10).is_none());
++        assert!(Levels::whole(64, 0).is_none());
+ 
+         // level_pages default: on under Wine, off on native Windows; explicit env overrides both.
+         assert!(level_pages_for(None, true));
