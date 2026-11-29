@@ -1,0 +1,114 @@
+From 26b8113c71fbfeca2954aa8e16334d706f85b79e Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 07:28:06 +0100
+Subject: [PATCH] D3D12.X: suppress GDI title repaints over active swap chains
+ under Wine
+
+Under Wine (without DWM composition separating GDI surfaces from DXGI/Vulkan swap chains), periodic SetWindowTextW calls from show_compiling and GDI WM_PAINT/WM_ERASEBKGND/WM_NCPAINT messages flush the window's stale GDI backing bitmap (e.g. the shader preparation screen) into the display queue over live frames. Once a swap chain is attached or frames have been presented under Wine, suppress GDI title/client/non-client repaints on XCLGameWindow while keeping native Windows and pre-launch preparation behavior unchanged.
+---
+ crates/xcl/src/hle/d3d12x/present.rs | 50 ++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/crates/xcl/src/hle/d3d12x/present.rs b/crates/xcl/src/hle/d3d12x/present.rs
+index d0941c4e..facd74c7 100644
+--- a/crates/xcl/src/hle/d3d12x/present.rs
++++ b/crates/xcl/src/hle/d3d12x/present.rs
+@@ -728,6 +728,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+     if crate::hle::kbm::on_message(hwnd.0, msg, wp.0, lp.0) {
+         return LRESULT(0);
+     }
++    if gdi_updates_suppressed() {
++        match msg {
++            WM_ERASEBKGND => return LRESULT(1),
++            WM_PAINT => {
++                let _ = windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd.0, std::ptr::null());
++                return LRESULT(0);
++            }
++            WM_NCPAINT => return LRESULT(0),
++            _ => {}
++        }
++    }
+     match msg {
+         WM_CLOSE => {
+             crate::xlog_info!("XCL window closed – ending the game process");
+@@ -761,6 +772,24 @@ fn window_name() -> String {
+ /// the XCL window's timer for `show_compiling`
+ const COMPILE_TIMER: usize = 0x5C0;
+ 
++/// Set once a DXGI swap chain is attached to the XCL window. Under Wine (which has no DWM
++/// composition separating GDI window surfaces from Vulkan swap chains), subsequent
++/// `SetWindowTextW` or GDI repaint calls flush the window's stale GDI backing bitmap — such as
++/// the pre-launch shader preparation screen — into the display queue over live frames.
++static SWAPCHAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
++
++fn suppress_gdi_updates(swapchain_active: bool, presented: u64, under_wine: bool) -> bool {
++    under_wine && (swapchain_active || presented > 0)
++}
++
++fn gdi_updates_suppressed() -> bool {
++    suppress_gdi_updates(
++        SWAPCHAIN_ACTIVE.load(Ordering::Acquire),
++        PRESENTS.load(Ordering::Relaxed),
++        crate::util::under_wine(),
++    )
++}
++
+ struct FrameRate {
+     sampled_at: Instant,
+     presented: u64,
+@@ -803,6 +832,9 @@ fn compiling_text(title: &str, (running, done): (usize, usize), (building, waiti
+ }
+ 
+ unsafe fn show_compiling(hwnd: HWND) {
++    if gdi_updates_suppressed() {
++        return;
++    }
+     static SHOWN: Mutex<Option<String>> = Mutex::new(None);
+     static LAST_ACTIVE: Mutex<Option<Instant>> = Mutex::new(None);
+     static FRAME_RATE: Mutex<Option<FrameRate>> = Mutex::new(None);
+@@ -1371,10 +1403,14 @@ unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: D
+         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+         ..Default::default()
+     };
++    SWAPCHAIN_ACTIVE.store(true, Ordering::Release);
+     match factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None) {
+         Ok(sc1) => {
+             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+             p.sc = sc1.cast::<IDXGISwapChain3>().ok();
++            if p.sc.is_none() {
++                SWAPCHAIN_ACTIVE.store(false, Ordering::Release);
++            }
+             p.w = w;
+             p.h = h;
+             p.fmt = fmt;
+@@ -1383,6 +1419,7 @@ unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: D
+             p.sc.is_some()
+         }
+         Err(e) => {
++            SWAPCHAIN_ACTIVE.store(false, Ordering::Release);
+             crate::xlog_error!("present: CreateSwapChainForHwnd: {e}");
+             false
+         }
+@@ -2234,6 +2271,19 @@ mod tests {
+         assert_eq!(source_uv_rect(got[1].1, 3840, 2160), [0.0, 0.0, 1.0, 1.0]);
+         assert_eq!(source_uv_rect(Some([0, 0, 4000, 900]), 1920, 1080), [0.0, 0.0, 1.0, 1.0]);
+     }
++
++    #[test]
++    fn wine_gdi_updates_suppressed_only_after_swapchain_or_present() {
++        assert!(!suppress_gdi_updates(false, 0, false));
++        assert!(!suppress_gdi_updates(true, 0, false));
++        assert!(!suppress_gdi_updates(false, 5, false));
++        assert!(!suppress_gdi_updates(true, 5, false));
++
++        assert!(!suppress_gdi_updates(false, 0, true));
++        assert!(suppress_gdi_updates(true, 0, true));
++        assert!(suppress_gdi_updates(false, 1, true));
++        assert!(suppress_gdi_updates(true, 10, true));
++    }
+ }
+ 
+ #[cfg(test)]
+-- 
+2.48.1.windows.1
+
