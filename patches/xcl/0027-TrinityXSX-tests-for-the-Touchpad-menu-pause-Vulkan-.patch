@@ -571,7 +571,7 @@ diff --git a/crates/xcl/src/hle/d3d12x/present.rs b/crates/xcl/src/hle/d3d12x/pr
 index 27bf723b..efce86a6 100644
 --- a/crates/xcl/src/hle/d3d12x/present.rs
 +++ b/crates/xcl/src/hle/d3d12x/present.rs
-@@ -2655,3 +2655,238 @@ mod frame_dump_tests {
+@@ -2655,3 +2655,241 @@ mod frame_dump_tests {
          }
      }
  }
@@ -806,6 +806,9 @@ index 27bf723b..efce86a6 100644
 +            assert_eq!(as_present(present_hook)(FAKE_QUEUE + 8, std::ptr::null()), VK_ERROR_OUT_OF_DATE_KHR);
 +            assert_eq!(PRESENT_LAST_QUEUE.load(Ordering::SeqCst), FAKE_QUEUE + 8);
 +            assert_eq!(PRESENT_LAST_INFO.load(Ordering::SeqCst), 0);
++            // Restore the process-wide PRESENTS counter so subsequent pso_async eviction tests
++            // running in the same process do not observe a non-zero initial last_use_frame.
++            PRESENTS.store(before, Ordering::Relaxed);
 +        }
 +        reset_real_vk();
 +    }
