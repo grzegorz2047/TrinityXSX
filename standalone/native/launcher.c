@@ -122,10 +122,19 @@ int main(int argc, char **argv)
         boot_log("storage-start", (int)getuid());
         if (!library_ready(STORAGE_ROOT PROFILE_INDEX) || !library_ready(STORAGE_ROOT LIBRARY_EXE)) {
             const char *failed_step = "storage-seed";
-            if (trinityxsx_prepare_storage(SEED_ROOT, STORAGE_PARENT, STORAGE_ROOT, &failed_step) != 0)
-                return fail_to_home(failed_step, errno);
-            if (!library_ready(STORAGE_ROOT PROFILE_INDEX) || !library_ready(STORAGE_ROOT LIBRARY_EXE))
-                return fail_to_home("library-incomplete", errno);
+            if (trinityxsx_prepare_storage(SEED_ROOT, STORAGE_PARENT, STORAGE_ROOT, &failed_step) != 0) {
+                int error = errno;
+                /* As the sandbox user the copy may be refused where the system owns the folder
+                 * or its files (a ProsperoStore install, an FTP upload, an older version).
+                 * pw_runner.bin finishes the setup once Lapy has elevated it; nothing else
+                 * (a full disk, a broken package) is fixed by that. */
+                if (!storage_root_exists() || (error != EPERM && error != EACCES))
+                    return fail_to_home(failed_step, error);
+                boot_log("storage-seed-deferred", error);
+            } else if (!library_ready(STORAGE_ROOT PROFILE_INDEX) || !library_ready(STORAGE_ROOT LIBRARY_EXE)) {
+                /* a half-copied setup from an earlier start: the runner fills in what is missing */
+                boot_log("storage-seed-deferred", errno);
+            }
         } else {
             const char *failed_step = "runtime-sync";
             int synced = trinityxsx_sync_runtime(SEED_ROOT, STORAGE_ROOT, &failed_step);
