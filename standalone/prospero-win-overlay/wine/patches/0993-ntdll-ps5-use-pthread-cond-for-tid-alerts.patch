@@ -1,0 +1,212 @@
+From 277b964be218c584aa36b5f9b3882a979cd479e7 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:53:48 +0100
+Subject: [PATCH] ntdll: Use striped pthread_cond buckets for tid alerts on
+ PS5.
+
+Wine's fallback tid_alert_entry on kqueue platforms allocates one permanent
+kqueue() descriptor per unique thread ID ever created in the process and
+never closes it on thread exit. On PS5, the kernel caps distinct open
+descriptors/kqueues per process well below the thread counts of modern
+titles, causing threads calling NtWaitForAlertByThreadId (SRWLOCK,
+RtlWaitOnAddress, Rust Mutex/Condvar) to spin in EMFILE (errno 24).
+
+Under __PROSPERO__, replace the per-TID kqueue with a per-TID atomic flag
+(same 4-byte layout as USE_FUTEX) backed by a fixed 64-bucket table of
+pthread_mutex_t/pthread_cond_t pairs, consuming zero file descriptors.
+---
+ dlls/ntdll/unix/sync.c | 136 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 133 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index e74fe93..a3a9c0e 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -57,6 +57,9 @@
+ #ifdef __APPLE__
+ # include <mach/mach_time.h>
+ #endif
++#ifdef __PROSPERO__
++# include <pthread.h>
++#endif
+ #ifdef HAVE_KQUEUE
+ # include <sys/event.h>
+ #endif
+@@ -3472,7 +3475,7 @@ NTSTATUS WINAPI NtQueryInformationAtom( RTL_ATOM atom, ATOM_INFORMATION_CLASS cl
+ 
+ union tid_alert_entry
+ {
+-#ifdef USE_FUTEX
++#if defined(USE_FUTEX) || defined(__PROSPERO__)
+     LONG futex;
+ #elif defined(HAVE_KQUEUE)
+     int kq;
+@@ -3481,6 +3484,42 @@ union tid_alert_entry
+ #endif
+ };
+ 
++#ifdef __PROSPERO__
++/* PS5 caps distinct kernel file descriptions / kqueues per process well below
++ * the thread count of modern titles, and Wine never closes a tid_alert_entry's
++ * kqueue when a thread exits. Use a fixed striped table of pthread mutex/cond
++ * buckets paired with a per-TID atomic flag so NtWaitForAlertByThreadId and
++ * NtAlertThreadByThreadId consume zero file descriptors regardless of how many
++ * threads are created over a process's lifetime. */
++#define PS5_TID_ALERT_BUCKETS 64u
++struct ps5_tid_alert_bucket
++{
++    pthread_mutex_t mutex;
++    pthread_cond_t  cond;
++    unsigned int    waiters;
++};
++static struct ps5_tid_alert_bucket ps5_tid_alert_buckets[PS5_TID_ALERT_BUCKETS];
++static pthread_once_t ps5_tid_alert_once = PTHREAD_ONCE_INIT;
++
++static void ps5_tid_alert_init(void)
++{
++    unsigned int i;
++    for (i = 0; i < PS5_TID_ALERT_BUCKETS; ++i)
++    {
++        pthread_mutex_init( &ps5_tid_alert_buckets[i].mutex, NULL );
++        pthread_cond_init( &ps5_tid_alert_buckets[i].cond, NULL );
++        ps5_tid_alert_buckets[i].waiters = 0;
++    }
++}
++
++static struct ps5_tid_alert_bucket *ps5_tid_alert_bucket_for( HANDLE tid )
++{
++    unsigned int idx = (wine_server_obj_handle( tid ) >> 2) - 1;
++    pthread_once( &ps5_tid_alert_once, ps5_tid_alert_init );
++    return &ps5_tid_alert_buckets[idx & (PS5_TID_ALERT_BUCKETS - 1)];
++}
++#endif
++
+ #define TID_ALERT_BLOCK_SIZE (65536 / sizeof(union tid_alert_entry))
+ static union tid_alert_entry *tid_alert_blocks[4096];
+ 
+@@ -3521,7 +3560,7 @@ static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
+ 
+     entry = &tid_alert_blocks[block_idx][idx % TID_ALERT_BLOCK_SIZE];
+ 
+-#ifdef USE_FUTEX
++#if defined(USE_FUTEX) || defined(__PROSPERO__)
+     return entry;
+ #elif defined(HAVE_KQUEUE)
+     if (!entry->kq)
+@@ -3619,6 +3658,22 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
+             futex_wake_one( futex );
+         return STATUS_SUCCESS;
+     }
++#elif defined(__PROSPERO__)
++    {
++        LONG *flag = &entry->futex;
++        if (!InterlockedExchange( flag, 1 ))
++        {
++            struct ps5_tid_alert_bucket *bucket = ps5_tid_alert_bucket_for( tid );
++            if (__atomic_load_n( &bucket->waiters, __ATOMIC_SEQ_CST ))
++            {
++                pthread_mutex_lock( &bucket->mutex );
++                if (bucket->waiters)
++                    pthread_cond_broadcast( &bucket->cond );
++                pthread_mutex_unlock( &bucket->mutex );
++            }
++        }
++        return STATUS_SUCCESS;
++    }
+ #elif defined(HAVE_KQUEUE)
+     {
+         static const struct kevent signal_event =
+@@ -3641,7 +3696,7 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
+ }
+ 
+ 
+-#if defined(USE_FUTEX) || defined(HAVE_KQUEUE)
++#if defined(USE_FUTEX) || defined(__PROSPERO__) || defined(HAVE_KQUEUE)
+ static LONGLONG get_absolute_timeout( const LARGE_INTEGER *timeout )
+ {
+     LARGE_INTEGER now;
+@@ -3707,6 +3762,81 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
+         }
+         return STATUS_ALERTED;
+     }
++#elif defined(__PROSPERO__)
++    {
++        HANDLE self_tid = ULongToHandle(get_thread_data()->tid);
++        LONG *flag = &entry->futex;
++        struct ps5_tid_alert_bucket *bucket;
++        ULONGLONG end = 0;
++
++        if (InterlockedExchange( flag, 0 ))
++            return STATUS_ALERTED;
++
++        if (timeout)
++        {
++            if (timeout->QuadPart == TIMEOUT_INFINITE)
++                timeout = NULL;
++            else
++            {
++                end = get_absolute_timeout( timeout );
++                if (!update_timeout( end ))
++                    return STATUS_TIMEOUT;
++            }
++        }
++
++        bucket = ps5_tid_alert_bucket_for( self_tid );
++        pthread_mutex_lock( &bucket->mutex );
++        __atomic_add_fetch( &bucket->waiters, 1, __ATOMIC_SEQ_CST );
++        while (!InterlockedExchange( flag, 0 ))
++        {
++            if (timeout)
++            {
++                LONGLONG timeleft = update_timeout( end );
++                struct timespec until;
++                LONGLONG sec, nsec;
++                int clamped = 0, ret;
++
++                if (!timeleft)
++                {
++                    __atomic_sub_fetch( &bucket->waiters, 1, __ATOMIC_SEQ_CST );
++                    pthread_mutex_unlock( &bucket->mutex );
++                    return STATUS_TIMEOUT;
++                }
++                sec = timeleft / (LONGLONG)TICKSPERSEC;
++                nsec = (timeleft % (LONGLONG)TICKSPERSEC) * 100;
++                if (sec > 3600)
++                {
++                    sec = 3600;
++                    nsec = 0;
++                    clamped = 1;
++                }
++                clock_gettime( CLOCK_REALTIME, &until );
++                until.tv_sec += (time_t)sec;
++                until.tv_nsec += (long)nsec;
++                if (until.tv_nsec >= 1000000000L)
++                {
++                    until.tv_sec++;
++                    until.tv_nsec -= 1000000000L;
++                }
++                ret = pthread_cond_timedwait( &bucket->cond, &bucket->mutex, &until );
++                if (ret == ETIMEDOUT && !clamped)
++                {
++                    if (InterlockedExchange( flag, 0 ))
++                        break;
++                    __atomic_sub_fetch( &bucket->waiters, 1, __ATOMIC_SEQ_CST );
++                    pthread_mutex_unlock( &bucket->mutex );
++                    return STATUS_TIMEOUT;
++                }
++            }
++            else
++            {
++                pthread_cond_wait( &bucket->cond, &bucket->mutex );
++            }
++        }
++        __atomic_sub_fetch( &bucket->waiters, 1, __ATOMIC_SEQ_CST );
++        pthread_mutex_unlock( &bucket->mutex );
++        return STATUS_ALERTED;
++    }
+ #elif defined(HAVE_KQUEUE)
+     {
+         ULONGLONG end;
+-- 
+2.48.1.windows.1
+
