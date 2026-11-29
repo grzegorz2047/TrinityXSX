@@ -2932,6 +2932,9 @@ fn choose(primary_root: Option<PathBuf>) -> Result<Option<(String, String, PcInp
         ShowWindow(window, SW_SHOW);
         SetTimer(window, 1, 25, None);
         println!("TrinityXSX: library window opened (XInput={})", read_pad.is_some());
+        if library::clear_startup_problem(&library::storage_root_dir()) {
+            println!("TrinityXSX: removed the earlier {}", library::STARTUP_PROBLEM_FILE);
+        }
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             TranslateMessage(&message);
