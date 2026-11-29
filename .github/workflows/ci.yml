@@ -195,7 +195,7 @@ jobs:
       - name: Test (release build, GPU tests skip)
         if: steps.out.outputs.cache-hit != 'true'
         working-directory: xcl
-        run: cargo test --workspace --release -- --test-threads=4 --skip test_title_runs_
+        run: cargo test --workspace --release -- --test-threads=1 --skip test_title_runs_
 
       # library/ is TrinityXSX's own code: no clippy findings there. XCL's own tree has many (and
       # a few deny-by-default ones), so lints are capped to warnings and only library/ is gated.
