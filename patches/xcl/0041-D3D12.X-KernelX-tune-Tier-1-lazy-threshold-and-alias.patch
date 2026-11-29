@@ -1,0 +1,740 @@
+From 4b943aebc8eacc9d4165432f7851cbf4364d7d98 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:08:44 +0100
+Subject: [PATCH] D3D12.X/KernelX: tune Tier-1 lazy threshold and alias pinned
+ sparse tiles by physical page
+
+Tune the Tier-1 Wine lazy sampled-texture policy to >=256 KiB below 7/8 of a 1792-texture hard cap (1568) and >=1 MiB up to 1792 so medium/large BCn textures stay lazy without exhausting kernel VM map entries.
+
+Also alias sparse window tiles onto existing pinned pool tiles when MapTitlePhysicalPages moves a physical page away from a placed buffer (directly via move_away, from its home, or back to its home), tracking per-VA alias holders and per-(VA, tile) pins so secondary aliases unmap cleanly without duplicating kept pool tiles or corrupting live holders.
+---
+ crates/xcl/src/hle/d3d12x/sparse.rs | 363 +++++++++++++++++++++++++++-
+ crates/xcl/src/hle/d3d12x/vram.rs   |  43 ++--
+ crates/xcl/src/hle/kernelx.rs       |  40 ++-
+ 3 files changed, 408 insertions(+), 38 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index c83f284e..922e0bed 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -2517,6 +2517,17 @@ struct State {
+     mapped: FxHashMap<usize, TileEntry>,
+     /// pool tiles also used by placed buffers (not freed while they are)
+     pinned: FxHashMap<(u32, u32), u32>,
++    /// per-(va, pool tile) placed-buffer pin counts so aliased tiles only stay kept at VAs
++    /// directly referenced by a placed buffer
++    pinned_at: FxHashMap<(usize, (u32, u32)), u32>,
++    /// pool tiles shared across multiple sparse VAs via physical-page aliasing -> live VA holders
++    /// in `mapped`, `parked`, or `kept`
++    aliased_tiles: FxHashMap<(u32, u32), FxHashSet<usize>>,
++    /// physical page home address -> `(pool tile, origin_va)` for pinned tiles so pages moving
++    /// through their home still reuse their pinned pool tile
++    phys_home_tile: FxHashMap<usize, ((u32, u32), usize)>,
++    /// reverse index `pool tile -> physical page home` for O(1) cleanup when a tile is unpinned
++    tile_phys_home: FxHashMap<(u32, u32), usize>,
+     /// tile address → pool tile of tiles decommitted since the last title submit, still mapped
+     /// in their window: unmapped together (`flush_parked`) before the next submit, when the free
+     /// list runs out, or past `PARKED_MAX`; a commit there before that takes its tile back with
+@@ -3383,6 +3394,10 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
+         retire_tried: std::time::Instant::now(),
+         mapped: FxHashMap::default(),
+         pinned: FxHashMap::default(),
++        pinned_at: FxHashMap::default(),
++        aliased_tiles: FxHashMap::default(),
++        phys_home_tile: FxHashMap::default(),
++        tile_phys_home: FxHashMap::default(),
+         parked: FxHashMap::default(),
+         kept: FxHashMap::default(),
+         pending: Vec::new(),
+@@ -4192,8 +4207,18 @@ impl State {
+         let mut t = first;
+         while t < end {
+             if !self.mapped.contains_key(&t) && !self.mirror_src.contains_key(&t) && self.window_index(t).is_some() {
+-                // still mapped there: no new mapping, what it held is cleared
+-                if let Some(tile) = self.parked.remove(&t).or_else(|| self.kept.remove(&t)) {
++                // still mapped there: no new mapping, what it held is cleared — unless another
++                // live VA currently aliases this pool tile, in which case detaching `t` to a fresh
++                // tile avoids zeroing or clobbering the other holder's data.
++                let reuse_existing = self
++                    .parked
++                    .get(&t)
++                    .or_else(|| self.kept.get(&t))
++                    .copied()
++                    .filter(|&tile| !alias_has_other_holder(&self.aliased_tiles, t, tile));
++                if let Some(tile) = reuse_existing {
++                    self.parked.remove(&t);
++                    self.kept.remove(&t);
+                     let (holes, not_rw) = initial_state(t);
+                     let mut entry = TileEntry::with_holes(tile, holes);
+                     entry.not_rw = not_rw;
+@@ -4203,6 +4228,9 @@ impl State {
+                     unparked = true;
+                 } else {
+                     let Some((tile, reused)) = self.take_tile() else { break };
++                    if let Some(old_tile) = self.parked.remove(&t).or_else(|| self.kept.remove(&t)) {
++                        alias_remove_holder(&mut self.aliased_tiles, t, old_tile);
++                    }
+                     let (holes, not_rw) = initial_state(t);
+                     let mut entry = TileEntry::with_holes(tile, holes);
+                     entry.not_rw = not_rw;
+@@ -6067,10 +6095,94 @@ pub unsafe fn committed_with_protection(a: usize, n: usize, writable: bool) {
+     s.commit_range_with_protection(a, n, writable);
+ }
+ 
++/// Whether `tile` currently has at least one aliased VA holder other than `va`.
++fn alias_has_other_holder(aliased: &FxHashMap<(u32, u32), FxHashSet<usize>>, va: usize, tile: (u32, u32)) -> bool {
++    aliased.get(&tile).is_some_and(|holders| holders.iter().any(|&v| v != va))
++}
++
++/// Remove `va` as an alias holder of `tile`. Returns `true` when `tile` has no remaining alias
++/// holders (or was never aliased) and may be quarantined/freed if unpinned.
++fn alias_remove_holder(aliased: &mut FxHashMap<(u32, u32), FxHashSet<usize>>, va: usize, tile: (u32, u32)) -> bool {
++    let Some(holders) = aliased.get_mut(&tile) else {
++        return true;
++    };
++    holders.remove(&va);
++    if holders.is_empty() {
++        aliased.remove(&tile);
++        true
++    } else {
++        false
++    }
++}
++
++/// Fast-path hint set once any pinned sparse tile has been indexed by its physical-page home so
++/// callers can skip locking `STATE` when no physical-home tile aliases exist.
++static HAS_PHYS_HOME_TILES: AtomicBool = AtomicBool::new(false);
++
++/// Try to map sparse window tile `at` onto an existing pinned pool tile belonging to the same
++/// physical page (via its previous VA `old` or its physical home `home`), avoiding allocating a
++/// duplicate 64 KiB pool tile when `MapTitlePhysicalPages` moves a page away from a placed buffer.
++/// Returns `true` if `at` was mapped onto the existing tile, or `false` if the caller should run
++/// normal `committed(at, TILE)`.
++pub unsafe fn alias_physical_tile(old: Option<usize>, home: usize, at: usize) -> bool {
++    if !at.is_multiple_of(TILE) {
++        return false;
++    }
++    if old.is_none() && (home == 0 || !HAS_PHYS_HOME_TILES.load(Ordering::Acquire)) {
++        return false;
++    }
++    if !crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
++        return false;
++    }
++    super::title_textures::mark_hot(at, TILE);
++    ensure_windows_in_range(at, TILE);
++    let aliased = {
++        let mut g = lock_in_turn(&STATE, &SUBMITS_WAITING);
++        let _held = holding(Holder::Commits);
++        forget_released(&mut g);
++        let Some(s) = g.as_mut() else {
++            return false;
++        };
++        s.alias_physical_tile(old, home, at)
++    };
++    if aliased {
++        static REUSED: AtomicU64 = AtomicU64::new(0);
++        let n = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
++        if n.is_power_of_two() && n >= 16 {
++            crate::xlog_info!(
++                "sparse windows: physical-page aliasing reused {n} tiles ({} MB) instead of duplicating pinned tiles",
++                (n as usize * TILE) >> 20,
++            );
++        }
++    }
++    aliased
++}
++
++/// Remove any physical-page home index entries in `[home, home + bytes)` when `FreeTitlePhysicalPages`
++/// releases a physical page block, preventing stale matches if the home address is reused later.
++pub unsafe fn forget_physical_homes(home: usize, bytes: usize) {
++    if bytes == 0 || !HAS_PHYS_HOME_TILES.load(Ordering::Acquire) {
++        return;
++    }
++    let mut g = lock_in_turn(&STATE, &SUBMITS_WAITING);
++    let _held = holding(Holder::Other);
++    forget_released(&mut g);
++    if let Some(s) = g.as_mut() {
++        s.forget_physical_homes(home, bytes);
++    }
++}
++
+ /// The title decommitted `[a, a + n)`: tiles whose pages are all uncommitted (whether in one
+ /// full-tile decommit or incrementally via sub-tile decommits) give their video memory back
+ /// (unless a placed buffer still pins the pool tile).
+ pub unsafe fn decommitted(a: usize, n: usize) {
++    decommitted_with_home(a, n, None);
++}
++
++/// `decommitted`, optionally indexing `a`'s pinned pool tile under physical page home `home`
++/// under the same `STATE` lock before decommitting so a later remap of that physical page from
++/// `home` still aliases the pinned tile.
++pub unsafe fn decommitted_with_home(a: usize, n: usize, home: Option<usize>) {
+     if n == 0 {
+         return;
+     }
+@@ -6082,6 +6194,9 @@ pub unsafe fn decommitted(a: usize, n: usize) {
+         early_remove(&mut EARLY.lock().unwrap(), start, end);
+         return;
+     };
++    if let Some(h) = home.filter(|&h| h != 0 && n == TILE && a.is_multiple_of(TILE)) {
++        s.note_physical_home(a, h);
++    }
+     s.decommit_range(a, n);
+ }
+ 
+@@ -6283,6 +6398,138 @@ impl State {
+         }
+     }
+ 
++    /// Look up the non-lazy, non-shadow, non-mirror pool tile currently attached to sparse VA `va`
++    /// in `mapped`, `kept`, or `parked`.
++    fn resident_pool_tile_at(&self, va: usize) -> Option<(u32, u32)> {
++        self.mapped
++            .get(&va)
++            .filter(|e| e.src == 0 && e.pool != LAZY && e.pool.0 != SHADOW_POOL)
++            .map(|e| e.pool)
++            .or_else(|| self.kept.get(&va).copied())
++            .or_else(|| self.parked.get(&va).copied())
++    }
++
++    fn set_tile_phys_home(&mut self, home: usize, tile: (u32, u32), origin_va: usize) {
++        if home == 0 {
++            return;
++        }
++        if let Some(prev_home) = self.tile_phys_home.insert(tile, home) {
++            if prev_home != home {
++                if self.phys_home_tile.get(&prev_home).is_some_and(|&(t, _)| t == tile) {
++                    self.phys_home_tile.remove(&prev_home);
++                }
++            }
++        }
++        if let Some((prev_tile, _)) = self.phys_home_tile.insert(home, (tile, origin_va)) {
++            if prev_tile != tile && self.tile_phys_home.get(&prev_tile) == Some(&home) {
++                self.tile_phys_home.remove(&prev_tile);
++            }
++        }
++        HAS_PHYS_HOME_TILES.store(true, Ordering::Release);
++    }
++
++    fn forget_tile_phys_home(&mut self, tile: (u32, u32)) {
++        if let Some(home) = self.tile_phys_home.remove(&tile) {
++            if self.phys_home_tile.get(&home).is_some_and(|&(t, _)| t == tile) {
++                self.phys_home_tile.remove(&home);
++            }
++        }
++    }
++
++    fn note_physical_home(&mut self, va: usize, home: usize) {
++        if home == 0 {
++            return;
++        }
++        let Some(tile) = self.resident_pool_tile_at(va) else { return };
++        if self.pinned.contains_key(&tile) {
++            self.set_tile_phys_home(home, tile, va);
++        }
++    }
++
++    fn forget_physical_homes(&mut self, home: usize, bytes: usize) {
++        if self.phys_home_tile.is_empty() {
++            return;
++        }
++        let end = home.saturating_add(bytes);
++        let mut h = home & !(TILE - 1);
++        while h < end {
++            if let Some((tile, _)) = self.phys_home_tile.remove(&h) {
++                if self.tile_phys_home.get(&tile) == Some(&h) {
++                    self.tile_phys_home.remove(&tile);
++                }
++            }
++            match h.checked_add(TILE) {
++                Some(next) => h = next,
++                None => break,
++            }
++        }
++    }
++
++    /// Map sparse window tile `at` onto an existing pinned pool tile belonging to the same
++    /// physical page (`old` or `home`). Returns `true` on reuse.
++    unsafe fn alias_physical_tile(&mut self, old: Option<usize>, home: usize, at: usize) -> bool {
++        if self.window_index(at).is_none() || self.mapped.contains_key(&at) || self.mirror_src.contains_key(&at) {
++            return false;
++        }
++        let from_old = old.and_then(|o| {
++            self.resident_pool_tile_at(o)
++                .filter(|tile| self.pinned.contains_key(tile))
++                .map(|tile| (tile, o))
++        });
++        let found = from_old.or_else(|| {
++            if home == 0 {
++                return None;
++            }
++            self.phys_home_tile
++                .get(&home)
++                .copied()
++                .filter(|(tile, _)| self.pinned.contains_key(tile))
++        });
++        let Some((tile, origin_va)) = found else {
++            return false;
++        };
++        // If `at` already holds a *different* parked/kept tile, fall back to normal `committed`
++        // so we do not orphan or clobber that VA's existing mapping.
++        let already_mapped_same = self.parked.get(&at) == Some(&tile) || self.kept.get(&at) == Some(&tile);
++        if !already_mapped_same && (self.parked.contains_key(&at) || self.kept.contains_key(&at)) {
++            return false;
++        }
++        if already_mapped_same {
++            self.parked.remove(&at);
++            self.kept.remove(&at);
++        }
++        let cloned_sent = old
++            .and_then(|o| self.mapped.get(&o))
++            .filter(|e| e.pool == tile && e.src == 0)
++            .map(|e| e.sent.clone());
++        let origin_still_holds = self.resident_pool_tile_at(origin_va) == Some(tile);
++        let holders = self.aliased_tiles.entry(tile).or_default();
++        if origin_still_holds {
++            holders.insert(origin_va);
++        }
++        holders.insert(at);
++        if home != 0 {
++            self.set_tile_phys_home(home, tile, if origin_still_holds { origin_va } else { at });
++        }
++        let mut entry = TileEntry::with_holes(tile, 0);
++        if let Some(sent) = cloned_sent {
++            entry.sent = sent;
++        }
++        self.mapped.insert(at, entry);
++        early_add(&mut self.runs, at, at + TILE);
++        self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
++        MAPPED_GEN.fetch_add(1, Ordering::Release);
++        if !already_mapped_same {
++            self.pending.push(at);
++            if self.pending.len() >= PENDING_MAX {
++                self.flush_pending();
++            } else {
++                pending_soon();
++            }
++        }
++        true
++    }
++
+     /// A pool tile a buffer used at `t` is freed (`cooling`), unless its window maps it, it
+     /// is parked there, it waits in `quarantined`, or another buffer uses it. Kept mapped for
+     /// the buffer: parked from here on.
+@@ -6290,6 +6537,26 @@ impl State {
+         if self.pinned.contains_key(&tile) {
+             return;
+         }
++        if let Some(holders) = self.aliased_tiles.get(&tile).cloned() {
++            for &va in &holders {
++                if self.kept.get(&va) == Some(&tile) {
++                    self.kept.remove(&va);
++                    self.parked.insert(va, tile);
++                }
++            }
++            let still_live = holders.iter().any(|&va| {
++                self.mapped.get(&va).is_some_and(|e| e.pool == tile) || self.parked.get(&va) == Some(&tile)
++            });
++            if still_live {
++                return;
++            }
++            self.aliased_tiles.remove(&tile);
++            self.forget_tile_phys_home(tile);
++            if !self.quarantined.iter().any(|b| b.tiles.contains(&tile)) {
++                self.cooling.push_back((tile, std::time::Instant::now()));
++            }
++            return;
++        }
+         if self.kept.get(&t) == Some(&tile) {
+             self.kept.remove(&t);
+             self.parked.insert(t, tile);
+@@ -6433,15 +6700,23 @@ impl State {
+         let mut by_window: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+         let mut tiles: Vec<(u32, u32)> = Vec::new();
+         for (t, tile) in std::mem::take(&mut self.parked) {
+-            // (a placed buffer uses it)
+-            if self.pinned.contains_key(&tile) {
++            // (a placed buffer uses it; for aliased tiles only keep VAs directly pinned by a buffer)
++            let keep = if self.aliased_tiles.contains_key(&tile) {
++                self.pinned_at.contains_key(&(t, tile))
++            } else {
++                self.pinned.contains_key(&tile)
++            };
++            if keep {
+                 self.kept.insert(t, tile);
+                 continue;
+             }
+             if let Some(wi) = self.window_index(t) {
+                 by_window.entry(wi).or_default().push(t);
+             }
+-            tiles.push(tile);
++            if alias_remove_holder(&mut self.aliased_tiles, t, tile) && !self.pinned.contains_key(&tile) {
++                self.forget_tile_phys_home(tile);
++                tiles.push(tile);
++            }
+         }
+         if by_window.is_empty() {
+             // (nothing to unmap)
+@@ -6481,6 +6756,7 @@ impl State {
+                     && e.pool != LAZY
+                     && e.pool.0 != SHADOW_POOL
+                     && !self.pinned.contains_key(&e.pool)
++                    && !self.aliased_tiles.contains_key(&e.pool)
+                     && e.sent.iter().all(|p| p.is_none())
+             }) {
+                 any = true;
+@@ -6511,6 +6787,7 @@ impl State {
+                         && e.pool != LAZY
+                         && e.pool.0 != SHADOW_POOL
+                         && !self.pinned.contains_key(&e.pool)
++                        && !self.aliased_tiles.contains_key(&e.pool)
+                         && e.sent.iter().all(|p| p.is_none())
+                 });
+                 if eligible {
+@@ -7144,7 +7421,15 @@ impl State {
+     /// later would not be the buffer's. False: past `mirror_cap` (logged at powers of two) or no
+     /// video memory (now or a moment ago, `no_memory`): `w` is in `refused` then (counted once).
+     unsafe fn new_mirror(&mut self, w: usize, src: usize, holes: u16, force: bool) -> bool {
+-        if let Some(tile) = self.parked.remove(&w).or_else(|| self.kept.remove(&w)) {
++        let reuse_existing = self
++            .parked
++            .get(&w)
++            .or_else(|| self.kept.get(&w))
++            .copied()
++            .filter(|&tile| !alias_has_other_holder(&self.aliased_tiles, w, tile));
++        if let Some(tile) = reuse_existing {
++            self.parked.remove(&w);
++            self.kept.remove(&w);
+             self.mapped.insert(w, TileEntry { src, gen: next_gen(), ..TileEntry::with_holes(tile, holes) });
+             self.to_zero.insert((w, TILE));
+         } else {
+@@ -7174,6 +7459,9 @@ impl State {
+                 }
+                 return false;
+             };
++            if let Some(old_tile) = self.parked.remove(&w).or_else(|| self.kept.remove(&w)) {
++                alias_remove_holder(&mut self.aliased_tiles, w, old_tile);
++            }
+             self.mapped.insert(w, TileEntry { src, gen: next_gen(), ..TileEntry::with_holes(tile, holes) });
+             if reused {
+                 self.to_zero.insert((w, TILE));
+@@ -8498,7 +8786,7 @@ impl State {
+                 crate::xlog_info!("sparse windows: {n} submits, {} MB of CPU writes uploaded, {} ms spent, {} tiles mapped", b >> 20, us / 1000, s.mapped.len() - listed);
+                 let (own, unsent) = never_sent(&s.mapped);
+                 crate::xlog_info!(
+-                    "sparse windows: {unsent} of the windows' own {own} mapped tiles ({} of {} MB) never got a byte from the CPU (zeros, or what the GPU wrote); {listed} listed with no video memory (XCL_SPARSE_LAZY); kept {} ({} MB), parked {}, mirrored {} ({} MB), pinned {}",
++                    "sparse windows: {unsent} of the windows' own {own} mapped tiles ({} of {} MB) never got a byte from the CPU (zeros, or what the GPU wrote); {listed} listed with no video memory (XCL_SPARSE_LAZY); kept {} ({} MB), parked {}, mirrored {} ({} MB), pinned {}, aliased {} ({} MB)",
+                     unsent * TILE >> 20,
+                     own * TILE >> 20,
+                     s.kept.len(),
+@@ -8507,6 +8795,8 @@ impl State {
+                     s.mirrored,
+                     s.mirrored * TILE >> 20,
+                     s.pinned.len(),
++                    s.aliased_tiles.len(),
++                    s.aliased_tiles.len() * TILE >> 20,
+                 );
+                 let ms = |x: &AtomicU64| x.load(Ordering::Relaxed) / 1000;
+                 let c = &s.counts;
+@@ -8862,8 +9152,9 @@ unsafe fn place_buffer_in(
+     if s.buffers.contains_key(&(raw as usize)) {
+         forget_in(s, raw as usize);
+     }
+-    for &(_, tile) in &tiles {
++    for &(t, tile) in &tiles {
+         *s.pinned.entry(tile).or_default() += 1;
++        *s.pinned_at.entry((t, tile)).or_default() += 1;
+     }
+     s.buffers.insert(raw as usize, tiles);
+     s.signal();
+@@ -9001,10 +9292,23 @@ fn forget_buffer_in(state: &Mutex<Option<State>>, forgotten: &Mutex<Vec<usize>>,
+ fn forget_in(s: &mut State, res: usize) {
+     let Some(tiles) = s.buffers.remove(&res) else { return };
+     for (t, tile) in tiles {
++        let mut va_unpinned = false;
++        if let Some(c) = s.pinned_at.get_mut(&(t, tile)) {
++            *c -= 1;
++            if *c == 0 {
++                s.pinned_at.remove(&(t, tile));
++                va_unpinned = true;
++            }
++        }
++        if va_unpinned && s.aliased_tiles.contains_key(&tile) && s.kept.get(&t) == Some(&tile) {
++            s.kept.remove(&t);
++            s.parked.insert(t, tile);
++        }
+         if let Some(c) = s.pinned.get_mut(&tile) {
+             *c -= 1;
+             if *c == 0 {
+                 s.pinned.remove(&tile);
++                s.forget_tile_phys_home(tile);
+                 s.release_if_unused(t, tile);
+             }
+         }
+@@ -9300,6 +9604,10 @@ mod tests {
+                 retire_tried: std::time::Instant::now(),
+                 mapped: FxHashMap::default(),
+                 pinned: FxHashMap::default(),
++                pinned_at: FxHashMap::default(),
++                aliased_tiles: FxHashMap::default(),
++                phys_home_tile: FxHashMap::default(),
++                tile_phys_home: FxHashMap::default(),
+                 parked: FxHashMap::default(),
+                 kept: FxHashMap::default(),
+                 pending: Vec::new(),
+@@ -10805,6 +11113,10 @@ mod tests {
+                 pending: Vec::new(),
+                 mapped: FxHashMap::default(),
+                 pinned: FxHashMap::default(),
++                pinned_at: FxHashMap::default(),
++                aliased_tiles: FxHashMap::default(),
++                phys_home_tile: FxHashMap::default(),
++                tile_phys_home: FxHashMap::default(),
+                 quarantined: VecDeque::new(),
+                 queue_fences: FxHashMap::default(),
+                 buffers: FxHashMap::default(),
+@@ -11222,6 +11534,10 @@ mod tests {
+                 retire_tried: std::time::Instant::now(),
+                 mapped: FxHashMap::default(),
+                 pinned: FxHashMap::default(),
++                pinned_at: FxHashMap::default(),
++                aliased_tiles: FxHashMap::default(),
++                phys_home_tile: FxHashMap::default(),
++                tile_phys_home: FxHashMap::default(),
+                 parked: FxHashMap::default(),
+                 kept: FxHashMap::default(),
+                 pending: Vec::new(),
+@@ -11357,6 +11673,10 @@ mod tests {
+                 retire_tried: std::time::Instant::now(),
+                 mapped: FxHashMap::default(),
+                 pinned: FxHashMap::default(),
++                pinned_at: FxHashMap::default(),
++                aliased_tiles: FxHashMap::default(),
++                phys_home_tile: FxHashMap::default(),
++                tile_phys_home: FxHashMap::default(),
+                 parked: FxHashMap::default(),
+                 kept: FxHashMap::default(),
+                 pending: Vec::new(),
+@@ -14301,4 +14621,31 @@ mod tests {
+         assert_eq!(strict_tile_range(usize::MAX - 0x100, 0x1000), None);
+         assert_eq!(strict_tile_range(usize::MAX - 0x10, 0x10), None);
+     }
++
++    #[test]
++    fn alias_holder_refcount_tracks_multiple_vas_until_last_release() {
++        let mut aliased: FxHashMap<(u32, u32), FxHashSet<usize>> = FxHashMap::default();
++        let tile = (3u32, 17u32);
++        let (va1, va2, va3) = (0x10_0000usize, 0x20_0000usize, 0x30_0000usize);
++
++        // Unaliased tiles have no other holders and release immediately.
++        assert!(!alias_has_other_holder(&aliased, va1, tile));
++        assert!(alias_remove_holder(&mut aliased, va1, tile));
++
++        // Alias across three VAs: removing the first two keeps the tile live.
++        let set = aliased.entry(tile).or_default();
++        set.insert(va1);
++        set.insert(va2);
++        set.insert(va3);
++        assert!(alias_has_other_holder(&aliased, va1, tile));
++        assert!(alias_has_other_holder(&aliased, va2, tile));
++        assert!(!alias_remove_holder(&mut aliased, va2, tile));
++        assert!(alias_has_other_holder(&aliased, va1, tile));
++        assert!(!alias_remove_holder(&mut aliased, va3, tile));
++
++        // Only va1 remains: va1 has no other holder, and removing va1 frees the tile entry.
++        assert!(!alias_has_other_holder(&aliased, va1, tile));
++        assert!(alias_remove_holder(&mut aliased, va1, tile));
++        assert!(!aliased.contains_key(&tile));
++    }
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 8b56c39c..bef3d8f8 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -1043,18 +1043,19 @@ const WINE_POOL_PAGES: u32 = 256;
+ const WINE_TIER1_SAMPLED_PAGES_MIN_BYTES: u64 = u64::MAX;
+ /// Minimum size of sampled 2D textures (single-mip, multi-mip, and 2D arrays) routed to Tier-1
+ /// shared-zero-tile lazy residency under Wine when `XCL_VRAM_SAMPLED_PAGES_MIN_KB` is unset:
+-/// captures streamed textures >= 512 KiB (1024x1024+ BCn/RGBA, arrays/cubemaps) where unpopulated
+-/// levels waste GiBs of committed VRAM, while `< 512 KiB` textures use `small_tex` and vkd3d's
+-/// buddy suballocator (zero per-texture kernel VM map entries).
+-const WINE_TIER1_LAZY_SAMPLED_MIN_BYTES: u64 = 512 * 1024;
+-/// Elevated minimum size once live Tier-1 lazy reserved textures pass 2/3 of the VM-map cap:
+-/// reserve the remaining kernel VM map slots for large >= 2 MiB streamed textures while smaller
+-/// textures suballocate cleanly in the driver's buddy chunks.
+-const WINE_TIER1_LAZY_HIGH_MIN_BYTES: u64 = 2 * 1024 * 1024;
++/// captures streamed textures >= 256 KiB (512x512 BC7/RGBA, 1024x512+, 1024x1024+, arrays/cubemaps)
++/// where unpopulated levels waste GiBs of committed VRAM, while `< 256 KiB` textures (512x512 BC1
++/// and smaller) use `small_tex` and vkd3d's buddy suballocator (zero per-texture kernel VM map
++/// entries).
++const WINE_TIER1_LAZY_SAMPLED_MIN_BYTES: u64 = 256 * 1024;
++/// Elevated minimum size once live Tier-1 lazy reserved textures pass 7/8 of the VM-map cap:
++/// reserve the remaining kernel VM map slots for large >= 1 MiB streamed textures (e.g. 1024x1024
++/// BC7 and larger) while smaller textures suballocate cleanly in the driver's buddy chunks.
++const WINE_TIER1_LAZY_HIGH_MIN_BYTES: u64 = 1024 * 1024;
+ /// Default hard cap on concurrently live Tier-1 lazy reserved textures under Wine to preserve
+ /// kernel VM map entry headroom for GPU targets, driver buddy chunks, and streaming buffers
+ /// (override with `XCL_VRAM_TIER1_LAZY_MAX`; `0` disables the cap).
+-const WINE_TIER1_LAZY_MAX_TEXTURES: usize = 1536;
++const WINE_TIER1_LAZY_MAX_TEXTURES: usize = 1792;
+ /// Runtime OOM backoff ceiling tightened if `CreateReservedResource` ever returns `E_OUTOFMEMORY`
+ /// for a sampled texture on Tier 1.
+ static TIER1_LAZY_OOM_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+@@ -1130,7 +1131,7 @@ fn resolved_tier1_lazy_max_textures() -> usize {
+ /// Effective minimum sampled-texture byte threshold for reserved pages: when Tier-1 Wine defaults
+ /// to aliasing-only (`u64::MAX`) and shared-zero-tile lazy residency is active for a sampled 2D
+ /// texture (single-mip, multi-mip, or 2D array), admit textures >= `WINE_TIER1_LAZY_SAMPLED_MIN_BYTES`
+-/// up to 2/3 of `hard_cap`, then >= `WINE_TIER1_LAZY_HIGH_MIN_BYTES` up to `hard_cap`, and
++/// up to 7/8 of `hard_cap`, then >= `WINE_TIER1_LAZY_HIGH_MIN_BYTES` up to `hard_cap`, and
+ /// aliasing-only (`u64::MAX`) once `hard_cap` is reached so kernel VM map entries never exhaust.
+ fn sampled_pages_min_bytes_effective(
+     configured_min: u64,
+@@ -1149,7 +1150,7 @@ fn sampled_pages_min_bytes_effective(
+         if live_lazy >= hard_cap {
+             return u64::MAX;
+         }
+-        if live_lazy >= (hard_cap * 2) / 3 {
++        if live_lazy >= (hard_cap * 7) / 8 {
+             return WINE_TIER1_LAZY_HIGH_MIN_BYTES;
+         }
+     }
+@@ -6517,17 +6518,17 @@ mod tests {
+         assert_eq!(pages_eligible_with_zero(&base_2d, D3D12_TILED_RESOURCES_TIER_1.0, true).1, false);
+         assert_eq!(pages_eligible_with_zero(&depth_2d, D3D12_TILED_RESOURCES_TIER_1.0, true).0, false);
+ 
+-        // Tier 1 Wine lazy threshold uses a two-tier VM-map cap: >=512 KiB below 2/3 cap,
+-        // >=2 MiB up to cap, and aliasing-only (`u64::MAX`) at/above cap; explicit env override wins.
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 0, 1536), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1023, 1536), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1024, 1536), WINE_TIER1_LAZY_HIGH_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1535, 1536), WINE_TIER1_LAZY_HIGH_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1536, 1536), u64::MAX);
++        // Tier 1 Wine lazy threshold uses a two-tier VM-map cap: >=256 KiB below 7/8 cap,
++        // >=1 MiB up to cap, and aliasing-only (`u64::MAX`) at/above cap; explicit env override wins.
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 0, 1792), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1567, 1792), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1568, 1792), WINE_TIER1_LAZY_HIGH_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1791, 1792), WINE_TIER1_LAZY_HIGH_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1792, 1792), u64::MAX);
+         assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 5000, 0), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, false, true, 0, 1536), u64::MAX);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, false, 0, 1536), u64::MAX);
+-        assert_eq!(sampled_pages_min_bytes_effective(256 * 1024, true, true, 2000, 1536), 256 * 1024);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, false, true, 0, 1792), u64::MAX);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, false, 0, 1792), u64::MAX);
++        assert_eq!(sampled_pages_min_bytes_effective(128 * 1024, true, true, 2000, 1792), 128 * 1024);
+         assert_eq!(tier1_lazy_max_textures_for(None, true), WINE_TIER1_LAZY_MAX_TEXTURES);
+         assert_eq!(tier1_lazy_max_textures_for(None, false), 0);
+         assert_eq!(tier1_lazy_max_textures_for(Some("0"), true), 0);
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index cb6cc6c8..0e791496 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -2220,7 +2220,10 @@ unsafe fn commit_homes_ahead(away: &mut Away, ats: impl Iterator<Item = usize>)
+ 
+ /// `n` pages from `home` committed and backed in sparse VRAM if `home` lies in a sparse window
+ /// (a sparse home is only reserved, or CPU-committed as cold unmapped storage, until mapped here).
+-unsafe fn commit_homes(home: usize, n: usize) -> bool {
++/// When `aliases` supplies `(home_va, old_va)` pairs for pages moving back from pinned sparse
++/// mappings, those tiles alias the existing pinned pool tile before `sparse::committed` fills the
++/// rest of the range.
++unsafe fn commit_homes_with_aliases(home: usize, n: usize, aliases: &[(usize, Option<usize>)]) -> bool {
+     let Some(u) = crate::gpu::uma::get() else { return false };
+     if !lazy_home(home) {
+         return true;
+@@ -2232,6 +2235,9 @@ unsafe fn commit_homes(home: usize, n: usize) -> bool {
+         return false;
+     }
+     if u.is_sparse(home) {
++        for &(home_i, old_at) in aliases {
++            crate::hle::d3d12x::sparse::alias_physical_tile(old_at, home_i, home_i);
++        }
+         crate::hle::d3d12x::sparse::committed(home, len);
+         // Pages previously CPU-committed as cold unmapped storage may hold non-zero bytes whose
+         // write-watch dirty bits were already reset before sparse VRAM tiles were mapped; touch
+@@ -2341,7 +2347,7 @@ unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usi
+         page_placed(page, home.unwrap_or(0), true, home.is_some());
+         // (an address among the homes the caller maps back is one of them: it stays)
+         if !committed.contains(&at) {
+-            release_at(at);
++            release_at_with_home(at, home);
+         }
+         true
+     } else {
+@@ -2350,13 +2356,14 @@ unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usi
+ }
+ 
+ /// The memory at `at`, which a page mapped away from home left, decommitted (UMA memory that is
+-/// committed as a whole stays).
+-unsafe fn release_at(at: usize) {
++/// committed as a whole stays). When `home` is provided, any pinned sparse pool tile at `at` is
++/// indexed under `home` before decommitting so a subsequent remap from `home` reuses it.
++unsafe fn release_at_with_home(at: usize, home: Option<usize>) {
+     if crate::gpu::uma::get().is_some_and(|u| u.is_committed(at)) {
+         return;
+     }
+     if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
+-        crate::hle::d3d12x::sparse::decommitted(at, PHYS_PAGE);
++        crate::hle::d3d12x::sparse::decommitted_with_home(at, PHYS_PAGE, home);
+     }
+     // (most pages are mapped in the CPU view of a pair: the tiles of its GPU view show them)
+     source_going(at, PHYS_PAGE, false, || mem::VirtualFree(at as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT));
+@@ -2381,13 +2388,18 @@ unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma:
+     }
+     away.at.remove(&old);
+     away.page.remove(&page);
++    let home = page_home(page).unwrap_or(0);
++    let mut aliased = false;
+     // (before its bytes come, as in `map_pages`)
+     if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
+-        crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
++        aliased = crate::hle::d3d12x::sparse::alias_physical_tile(Some(old), home, at);
++        if !aliased {
++            crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
++        }
+     }
+     std::ptr::copy_nonoverlapping(old as *const u8, at as *mut u8, PHYS_PAGE);
+     page_placed(page, at, false, true);
+-    release_at(old);
++    release_at_with_home(old, (!aliased && home != 0).then_some(home));
+     away.at.insert(at, page);
+     away.page.insert(page, at);
+     Ok(true)
+@@ -2486,6 +2498,7 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
+         e.1 = e.1.saturating_sub(1);
+         if e.1 == 0 {
+             g.remove(&first);
++            crate::hle::d3d12x::sparse::forget_physical_homes(home, count * PHYS_PAGE);
+             // (a tile may show a page kept in the block: `source_part`)
+             source_going(home, count * PHYS_PAGE, true, || {
+                 if u.is_sparse(home) {
+@@ -2537,7 +2550,16 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+             fnd::SetLastError(fnd::ERROR_NOT_SUPPORTED); // scattered pages need an address
+             return std::ptr::null_mut();
+         };
+-        if !commit_homes(home, n) {
++        let aliases: Vec<(usize, Option<usize>)> = if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(home)) {
++            pages
++                .iter()
++                .enumerate()
++                .filter_map(|(i, &p)| away.page.get(&p).copied().map(|old| (home + i * PHYS_PAGE, Some(old))))
++                .collect()
++        } else {
++            Vec::new()
++        };
++        if !commit_homes_with_aliases(home, n, &aliases) {
+             fnd::SetLastError(fnd::ERROR_NOT_ENOUGH_MEMORY);
+             return std::ptr::null_mut();
+         }
+@@ -2622,7 +2644,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+         if committed_page(home) {
+             // (told before its bytes come: a look for CPU writes between the two would take the
+             // written pages of a tile that has no video memory yet, and nothing reported them again)
+-            if in_sparse {
++            if in_sparse && !crate::hle::d3d12x::sparse::alias_physical_tile(Some(home), home, at) {
+                 crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
+             }
+             std::ptr::copy_nonoverlapping(home as *const u8, at as *mut u8, PHYS_PAGE);
+-- 
+2.48.1.windows.1
+
