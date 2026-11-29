@@ -1,0 +1,219 @@
+From c41793e450b3a42d26d86f6b45c57f1525fb2225 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:49:35 +0100
+Subject: [PATCH] D3D12.X: cap Tier-1 lazy reserved textures to preserve kernel
+ VM map entries
+
+On Tier-1 Wine hosts (e.g. PS5 RADV), each `CreateReservedResource` reserves a
+dedicated sparse Vulkan virtual BO consuming a kernel VM map entry, whereas
+committed textures below vkd3d-proton's 8 MiB threshold suballocate into shared
+32 MiB buddy chunks using zero per-texture VM map entries. Lowering the Tier-1
+lazy threshold to 128 KiB let live reserved resources exceed ~2,700 during heavy
+world streaming and hit `E_OUTOFMEMORY` even with >600 MiB VRAM and ~1 GiB RAM
+free.
+
+- Raise `WINE_TIER1_LAZY_SAMPLED_MIN_BYTES` back to 512 KiB (keeping single-mip
+  and 2D-array `Levels::whole` lazy support) so 128-511 KiB textures suballocate
+  via the driver buddy allocator with zero per-texture VM map entries.
+- Add a two-tier live cap (`WINE_TIER1_LAZY_MAX_TEXTURES = 1536`, overridable
+  via `XCL_VRAM_TIER1_LAZY_MAX`, `0` = unlimited): >=512 KiB up to 2/3 cap
+  (1024), >=2 MiB up to cap (1536), aliasing-only at/above cap.
+- Tighten `TIER1_LAZY_OOM_CAP` automatically if `CreateReservedResource` ever
+  returns `E_OUTOFMEMORY` for a sampled texture on Tier 1, and reduce
+  `RESERVED_POOL_MAX_WINE` from 32 to 16.
+- Raise the `XCL_ACTIVITY=1` committed-fallback diagnostic sample threshold from
+  128 KiB to 512 KiB so large fallbacks are not crowded out.
+---
+ crates/xcl/src/hle/d3d12x/title_textures.rs |   4 +-
+ crates/xcl/src/hle/d3d12x/vram.rs           | 111 ++++++++++++++++----
+ 2 files changed, 94 insertions(+), 21 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index 96aee1f4..42050455 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -514,9 +514,9 @@ unsafe fn committed_allocation_bytes(device: *mut c_void, resource: *mut c_void,
+     // textures still fall back to committed resources instead of `small_tex` or lazy `Pages`.
+     static BUCKETS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+     static BIG_SAMPLES: AtomicU64 = AtomicU64::new(0);
+-    if bytes >= 128 * 1024 && BIG_SAMPLES.fetch_add(1, Ordering::Relaxed) < 16 {
++    if bytes >= 512 * 1024 && BIG_SAMPLES.fetch_add(1, Ordering::Relaxed) < 16 {
+         crate::xlog_info!(
+-            "D3D12.X: committed sampled fallback >=128K: dim={} {}x{}x{} mips={} fmt={} samples={} flags={:#x} layout={} va={:#x} pc={} KiB",
++            "D3D12.X: committed sampled fallback >=512K: dim={} {}x{}x{} mips={} fmt={} samples={} flags={:#x} layout={} va={:#x} pc={} KiB",
+             desc.Dimension.0,
+             desc.Width,
+             desc.Height,
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 8deffbaa..8b56c39c 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -751,7 +751,7 @@ fn forget_resource_backing(resource: usize) {
+ /// Reserved resources hold no backing memory of their own (tiles are unmapped when parked).
+ const RESERVED_POOL_MAX: usize = 512;
+ /// Tighter recycle pool cap under Wine where each reserved resource can hold kernel VM map entries.
+-const RESERVED_POOL_MAX_WINE: usize = 32;
++const RESERVED_POOL_MAX_WINE: usize = 16;
+ 
+ fn reserved_pool_cap_for(under_wine: bool) -> usize {
+     if under_wine { RESERVED_POOL_MAX_WINE } else { RESERVED_POOL_MAX }
+@@ -1043,10 +1043,21 @@ const WINE_POOL_PAGES: u32 = 256;
+ const WINE_TIER1_SAMPLED_PAGES_MIN_BYTES: u64 = u64::MAX;
+ /// Minimum size of sampled 2D textures (single-mip, multi-mip, and 2D arrays) routed to Tier-1
+ /// shared-zero-tile lazy residency under Wine when `XCL_VRAM_SAMPLED_PAGES_MIN_KB` is unset:
+-/// captures streamed textures >= 128 KiB (512x512+ BCn/RGBA, arrays/cubemaps) where unpopulated
+-/// levels or whole unstreamed textures waste GiBs of committed VRAM, while `small_tex` packs
+-/// <= 64 KiB textures into 4 MiB heaps to conserve kernel VM map entries.
+-const WINE_TIER1_LAZY_SAMPLED_MIN_BYTES: u64 = 128 * 1024;
++/// captures streamed textures >= 512 KiB (1024x1024+ BCn/RGBA, arrays/cubemaps) where unpopulated
++/// levels waste GiBs of committed VRAM, while `< 512 KiB` textures use `small_tex` and vkd3d's
++/// buddy suballocator (zero per-texture kernel VM map entries).
++const WINE_TIER1_LAZY_SAMPLED_MIN_BYTES: u64 = 512 * 1024;
++/// Elevated minimum size once live Tier-1 lazy reserved textures pass 2/3 of the VM-map cap:
++/// reserve the remaining kernel VM map slots for large >= 2 MiB streamed textures while smaller
++/// textures suballocate cleanly in the driver's buddy chunks.
++const WINE_TIER1_LAZY_HIGH_MIN_BYTES: u64 = 2 * 1024 * 1024;
++/// Default hard cap on concurrently live Tier-1 lazy reserved textures under Wine to preserve
++/// kernel VM map entry headroom for GPU targets, driver buddy chunks, and streaming buffers
++/// (override with `XCL_VRAM_TIER1_LAZY_MAX`; `0` disables the cap).
++const WINE_TIER1_LAZY_MAX_TEXTURES: usize = 1536;
++/// Runtime OOM backoff ceiling tightened if `CreateReservedResource` ever returns `E_OUTOFMEMORY`
++/// for a sampled texture on Tier 1.
++static TIER1_LAZY_OOM_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+ /// a page no target uses any more is kept this long for the next target at its address (with
+ /// what it holds – a title may make a target again over memory it rendered to)
+ const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+@@ -1093,19 +1104,56 @@ fn sampled_pages_min_bytes_for(env: Option<&str>, tiled_tier: i32, under_wine: b
+     }
+ }
+ 
++fn tier1_lazy_max_textures_for(env: Option<&str>, under_wine: bool) -> usize {
++    if let Some(n) = env.and_then(|v| v.trim().parse::<usize>().ok()) {
++        return n;
++    }
++    if under_wine { WINE_TIER1_LAZY_MAX_TEXTURES } else { 0 }
++}
++
++fn resolved_tier1_lazy_max_textures() -> usize {
++    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    let base = *CAP.get_or_init(|| {
++        tier1_lazy_max_textures_for(
++            std::env::var("XCL_VRAM_TIER1_LAZY_MAX").ok().as_deref(),
++            crate::util::under_wine(),
++        )
++    });
++    let oom = TIER1_LAZY_OOM_CAP.load(std::sync::atomic::Ordering::Relaxed);
++    if base == 0 {
++        if oom == usize::MAX { 0 } else { oom }
++    } else {
++        base.min(oom)
++    }
++}
++
+ /// Effective minimum sampled-texture byte threshold for reserved pages: when Tier-1 Wine defaults
+ /// to aliasing-only (`u64::MAX`) and shared-zero-tile lazy residency is active for a sampled 2D
+-/// texture (single-mip, multi-mip, or 2D array), admit textures >= `WINE_TIER1_LAZY_SAMPLED_MIN_BYTES`.
++/// texture (single-mip, multi-mip, or 2D array), admit textures >= `WINE_TIER1_LAZY_SAMPLED_MIN_BYTES`
++/// up to 2/3 of `hard_cap`, then >= `WINE_TIER1_LAZY_HIGH_MIN_BYTES` up to `hard_cap`, and
++/// aliasing-only (`u64::MAX`) once `hard_cap` is reached so kernel VM map entries never exhaust.
+ fn sampled_pages_min_bytes_effective(
+     configured_min: u64,
+     effective_lazy: bool,
+     has_zero_heap: bool,
++    live_lazy: usize,
++    hard_cap: usize,
+ ) -> u64 {
+-    if configured_min == u64::MAX && effective_lazy && has_zero_heap {
+-        WINE_TIER1_LAZY_SAMPLED_MIN_BYTES
+-    } else {
+-        configured_min
++    if configured_min != u64::MAX {
++        return configured_min;
++    }
++    if !(effective_lazy && has_zero_heap) {
++        return u64::MAX;
++    }
++    if hard_cap > 0 {
++        if live_lazy >= hard_cap {
++            return u64::MAX;
++        }
++        if live_lazy >= (hard_cap * 2) / 3 {
++            return WINE_TIER1_LAZY_HIGH_MIN_BYTES;
++        }
+     }
++    WINE_TIER1_LAZY_SAMPLED_MIN_BYTES
+ }
+ 
+ /// Strip non-write flags (`ALLOW_SIMULTANEOUS_ACCESS`, `ALLOW_CROSS_ADAPTER`) from read-only
+@@ -2163,9 +2211,11 @@ impl Pages {
+         let pool_mb = (pool_pages as usize * PAGE) >> 20;
+         if tiled_tier < D3D12_TILED_RESOURCES_TIER_2.0 {
+             let sampled_policy = if sampled_min_bytes == u64::MAX && zero_heap.is_some() {
++                let cap = resolved_tier1_lazy_max_textures();
+                 format!(
+-                    "aliasing + >={} KiB 2D/array lazy (shared 64 KiB zero tile)",
+-                    WINE_TIER1_LAZY_SAMPLED_MIN_BYTES >> 10
++                    "aliasing + >={} KiB 2D/array lazy (cap {}, shared 64 KiB zero tile)",
++                    WINE_TIER1_LAZY_SAMPLED_MIN_BYTES >> 10,
++                    cap,
+                 )
+             } else if sampled_min_bytes == u64::MAX {
+                 "aliasing only".to_string()
+@@ -2754,7 +2804,9 @@ unsafe fn place_on_pages(
+         let has_zero = pages.zero_heap.is_some();
+         let (eligible, allow_lazy, why) = pages_eligible_with_zero(desc, pages.tiled_tier, has_zero);
+         effective_lazy = lazy && allow_lazy;
+-        let min_bytes = sampled_pages_min_bytes_effective(pages.sampled_min_bytes, effective_lazy, has_zero);
++        let live_lazy = LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) as usize;
++        let hard_cap = resolved_tier1_lazy_max_textures();
++        let min_bytes = sampled_pages_min_bytes_effective(pages.sampled_min_bytes, effective_lazy, has_zero, live_lazy, hard_cap);
+         if !eligible {
+             reject_reason = Some(why);
+             false
+@@ -2806,6 +2858,18 @@ unsafe fn place_on_pages(
+             hr = super::real::dev_create_reserved_resource(this, &tiled as *const _ as usize, state as usize, clear as usize, riid, ppv);
+         }
+         if hr < 0 || (*ppv).is_null() {
++            if hr == windows::Win32::Foundation::E_OUTOFMEMORY.0 && !require_aligned && effective_lazy {
++                let live_lazy = LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) as usize;
++                let tightened = live_lazy.saturating_sub(32).max(1);
++                let prev = TIER1_LAZY_OOM_CAP.fetch_min(tightened, std::sync::atomic::Ordering::Relaxed);
++                if tightened < prev {
++                    crate::xlog_warn!(
++                        "D3D12.X: CreateReservedResource hit E_OUTOFMEMORY at {} live lazy textures – tightening Tier-1 lazy cap to {} to preserve VM map entries",
++                        live_lazy,
++                        tightened,
++                    );
++                }
++            }
+             log(&format!("{hr:#x}"));
+             return None;
+         }
+@@ -6453,12 +6517,21 @@ mod tests {
+         assert_eq!(pages_eligible_with_zero(&base_2d, D3D12_TILED_RESOURCES_TIER_1.0, true).1, false);
+         assert_eq!(pages_eligible_with_zero(&depth_2d, D3D12_TILED_RESOURCES_TIER_1.0, true).0, false);
+ 
+-        // Tier 1 Wine lazy threshold admits >=128 KiB sampled 2D textures (single-mip, multi-mip,
+-        // and 2D arrays) when zero-tile lazy residency is active, while non-lazy stays aliasing-only.
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, false, true), u64::MAX);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, false), u64::MAX);
+-        assert_eq!(sampled_pages_min_bytes_effective(256 * 1024, true, true), 256 * 1024);
++        // Tier 1 Wine lazy threshold uses a two-tier VM-map cap: >=512 KiB below 2/3 cap,
++        // >=2 MiB up to cap, and aliasing-only (`u64::MAX`) at/above cap; explicit env override wins.
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 0, 1536), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1023, 1536), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1024, 1536), WINE_TIER1_LAZY_HIGH_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1535, 1536), WINE_TIER1_LAZY_HIGH_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 1536, 1536), u64::MAX);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 5000, 0), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, false, true, 0, 1536), u64::MAX);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, false, 0, 1536), u64::MAX);
++        assert_eq!(sampled_pages_min_bytes_effective(256 * 1024, true, true, 2000, 1536), 256 * 1024);
++        assert_eq!(tier1_lazy_max_textures_for(None, true), WINE_TIER1_LAZY_MAX_TEXTURES);
++        assert_eq!(tier1_lazy_max_textures_for(None, false), 0);
++        assert_eq!(tier1_lazy_max_textures_for(Some("0"), true), 0);
++        assert_eq!(tier1_lazy_max_textures_for(Some("900"), false), 900);
+ 
+         // Whole-resource lazy group for 2D arrays covers all tiles and 0..mips in one group.
+         let whole = Levels::whole(64, 10).unwrap();
