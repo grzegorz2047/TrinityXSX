@@ -143,11 +143,7 @@ fi
 # 4. Patched prospero-win source (HEAD stays at PROSPERO_WIN_REV for build_runner.py verification)
 pw_src="$work/prospero-win"
 fetch_commit "$PROSPERO_WIN_REPO" "$PROSPERO_WIN_REV" "$pw_src"
-echo "==> Applying patches/prospero-win"
-for p in "$root"/patches/prospero-win/*.patch; do
-  echo "    $(basename "$p")"
-  git -C "$pw_src" apply --whitespace=nowarn "$p"
-done
+bash "$root/tools/apply-prospero-win.sh" "$pw_src"
 
 # 5. Cross-compiled opus.dll (BSD-3-Clause, cached in wine_cache)
 runtime_stage="$work/xcl-runtime-stage"

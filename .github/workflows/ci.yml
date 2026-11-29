@@ -14,6 +14,7 @@ on:
       - sce_sys/**
       - standalone/**
       - tools/setup-sources.sh
+      - tools/apply-prospero-win.sh
       - tools/fetch-deps.sh
       - tools/make-ps5-package.sh
       - tools/build-standalone-ffpkg.sh
@@ -21,6 +22,8 @@ on:
       - tools/innoextract/**
       - tools/netinput-sender/**
       - tools/sync_upstream.py
+      - tools/rebase_patches.py
+      - tools/test_sync_upstream.py
       - tools/compat.py
       - tools/test_compat.py
       - tools/ps5_bench.py
@@ -40,6 +43,7 @@ on:
       - sce_sys/**
       - standalone/**
       - tools/setup-sources.sh
+      - tools/apply-prospero-win.sh
       - tools/fetch-deps.sh
       - tools/make-ps5-package.sh
       - tools/build-standalone-ffpkg.sh
@@ -47,6 +51,8 @@ on:
       - tools/innoextract/**
       - tools/netinput-sender/**
       - tools/sync_upstream.py
+      - tools/rebase_patches.py
+      - tools/test_sync_upstream.py
       - tools/compat.py
       - tools/test_compat.py
       - tools/ps5_bench.py
@@ -89,6 +95,7 @@ jobs:
           python3 -m unittest tools.test_ps5_bench -v
           python3 -m unittest tools.test_release_guard -v
           python3 -m unittest tools.test_innoextract_patch -v
+          python3 -m unittest tools.test_sync_upstream -v
           python3 tools/compat.py --check
 
       - name: Verify sce_sys ProsperoStore metadata
@@ -107,11 +114,12 @@ jobs:
           print(f"sce_sys OK: titleId={param['titleId']} contentVersion={cv} icon0={w}x{h}")
           PY
 
-      - name: Syntax-check tools/sync_upstream.py, release_guard.py & standalone build scripts
+      - name: Syntax-check tools/sync_upstream.py, rebase_patches.py, release_guard.py & standalone build scripts
         run: |
-          python3 -m py_compile tools/sync_upstream.py tools/release_guard.py standalone/native/build_launcher.py standalone/native/build_prefix_seed.py
+          python3 -m py_compile tools/sync_upstream.py tools/rebase_patches.py tools/release_guard.py standalone/native/build_launcher.py standalone/native/build_prefix_seed.py
           bash -n tools/build-standalone-ffpkg.sh
           bash -n tools/setup-sources.sh
+          bash -n tools/apply-prospero-win.sh
 
       # library/ is TrinityXSX's own code, formatted with library/rustfmt.toml. XCL's own tree is
       # not rustfmt-clean (see its CONTRIBUTING.md), so only library/ is checked.
@@ -121,18 +129,16 @@ jobs:
           rustfmt --version
           rustfmt --check library/*.rs
 
-      - name: Verify patches/prospero-win apply cleanly to pinned prospero-win
+      - name: Verify patches/prospero-win and overlay apply cleanly to pinned prospero-win
         run: |
           set -euo pipefail
           . ./pins.env
+          python3 tools/netinput-sender/make_page_c.py --check standalone/prospero-win-overlay/src/pw_webinput_page.c
           tmp=$(mktemp -d)
           git init -q "$tmp/pw"
           git -C "$tmp/pw" fetch -q --depth 1 "$PROSPERO_WIN_REPO" "$PROSPERO_WIN_REV"
           git -C "$tmp/pw" checkout -q FETCH_HEAD
-          for p in patches/prospero-win/*.patch; do
-            echo "Applying $p"
-            git -C "$tmp/pw" apply --whitespace=nowarn "$PWD/$p"
-          done
+          bash tools/apply-prospero-win.sh "$tmp/pw"
           # The capture page the PS5 serves is generated from tools/netinput-sender/src/web/index.html.
           python3 tools/netinput-sender/make_page_c.py --check "$tmp/pw/src/pw_webinput_page.c"
           # The network keyboard/mouse, Touchpad menu, and in-game toast host tests.
@@ -444,7 +450,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .work/wine-cache
-          key: wine-cache-v3-${{ hashFiles('pins.env', 'patches/prospero-win/0002-*', 'patches/prospero-win/0003-*', 'patches/prospero-win/0004-*', 'patches/prospero-win/0011-*', 'patches/prospero-win/0014-*', 'patches/prospero-win/0017-*', 'patches/prospero-win/0018-*', 'patches/prospero-win/0019-*', 'patches/prospero-win/0020-*', 'patches/prospero-win/0023-*', 'standalone/native/build_prefix_seed.py') }}
+          key: wine-cache-v4-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/0001-*', 'patches/prospero-win/0002-*', 'standalone/native/build_prefix_seed.py') }}
 
       - name: Fetch DXVK and DXC
         run: tools/fetch-deps.sh

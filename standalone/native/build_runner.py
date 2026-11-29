@@ -296,25 +296,26 @@ def build(
                 metadata["contentVersion"] = SERVER_DIAGNOSTIC_VERSION if server[2] else REBUILT_SERVER_VERSION
         params.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         with (runner / "SOURCES.txt").open("a", encoding="utf-8") as sources:
-            sources.write("\nTrinityXSX native runner: patches/prospero-win/0001-Use-the-title-sandbox.patch\n")
+            sources.write("\nTrinityXSX native runner: patches/prospero-win/ + standalone/prospero-win-overlay/\n")
             sources.write(f"Writable library root: {DATA_ROOT}\n")
             if server:
                 sources.write(f"TrinityXSX PS5 Wine server: Wine {WINE_REVISION}\n")
-                sources.write("Patch: patches/prospero-win/0002-Inspect-server-directories-by-descriptor.patch\n")
+                sources.write("Patch: patches/prospero-win/0001-Inspect-server-directories-by-descriptor-on-PS5.patch\n")
+                sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{SERVER_PATCH}\n")
                 if server[2]:
-                    sources.write("Patch: patches/prospero-win/0003-Log-Wine-server-startup-errors.patch\n")
+                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{SERVER_DIAGNOSTIC_PATCH}\n")
                 if server[3]:
-                    sources.write("Patch: patches/prospero-win/0004-Skip-config-dir-owner-check-on-PS5.patch\n")
+                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{SERVER_OWNER_PATCH}\n")
                 sources.write(f"wineserver.prx SHA-256: {server[1]}\n")
             if ntdll_mod:
                 if ntdll_mod[2]:
-                    sources.write("Patch: patches/prospero-win/0011-Backport-ntdll-patch-0986-hot-subpage-access.patch\n")
+                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{NTDLL_SUBPAGE_PATCH}\n")
                 sources.write(f"ntdll.prx SHA-256: {ntdll_mod[1]}\n")
             if win32u_mod:
                 if win32u_mod[2]:
-                    sources.write("Patch: patches/prospero-win/0014-Pause-Vulkan-present-in-win32u-while-Touchpad-menu-open.patch\n")
+                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{WIN32U_MENU_PAUSE_PATCH}\n")
                 if win32u_mod[3]:
-                    sources.write("Patch: patches/prospero-win/0023-Add-semi-transparent-in-game-toast-notifications.patch\n")
+                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{WIN32U_TOAST_PATCH}\n")
                 sources.write(f"win32u.prx SHA-256: {win32u_mod[1]}\n")
             if mono_info:
                 sources.write(f"Wine Mono {wine_mono_version}: {mono_info[0]} files, SHA-256: {mono_info[1]}\n")

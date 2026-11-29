@@ -15,7 +15,7 @@ The TrinityXSX game library that runs on the PS5: the catalog and folder browser
 
 These files are part of the `xcl` crate. They are not a crate of their own. They use XCL's `Config`, launcher and helpers. `xcl.exe` must also stay a single executable, because it holds the TLS callback, host mode and link flags the games run in.
 
-The last XCL patch (`patches/xcl/0032-…`) wires them in:
+The last XCL patch (`patches/xcl/0018-…`) wires them in:
 
 ```rust
 #[path = "../../../../library/library.rs"]

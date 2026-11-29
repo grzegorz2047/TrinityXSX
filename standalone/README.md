@@ -67,8 +67,8 @@ For a local rebuild, use Clang 18, LLD and the published PS5 SDK. The launcher
 and runner builds use the native application boilerplate's startup and image
 tools at `38c9175869f101c8ab7f2c14195c69c5e581e905`. The runtime files come
 from the verified prospero-win v0.3.0 archive.
-Apply `patches/prospero-win/0001-Use-the-title-sandbox.patch` to the matching
-runner source before building it. Use the clean Playden Kit 0.36 bottle
+Apply `tools/apply-prospero-win.sh` (which overlays `standalone/prospero-win-overlay/`
+and applies `patches/prospero-win/*.patch`) to the matching runner source before building it. Use the clean Playden Kit 0.36 bottle
 template as the prefix seed.
 
 ```powershell

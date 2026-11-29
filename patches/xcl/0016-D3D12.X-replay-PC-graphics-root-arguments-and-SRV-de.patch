@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 08:39:39 +0100
+Subject: [PATCH] D3D12.X: replay PC graphics root arguments and SRV descriptor
+
+---
+ crates/xcl/src/hle/d3d12x/bind.rs         | 118 ++++++++++++++++++++--
+ crates/xcl/src/hle/d3d12x/console_heap.rs |  26 +++++
+ crates/xcl/src/hle/d3d12x/real.rs         |   6 +-
+ 3 files changed, 136 insertions(+), 14 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index b50b835..27d9e1f 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -19,6 +19,16 @@ use windows::Win32::Graphics::Direct3D12::*;
+ 
+ use super::console_list::{self, Layout, Param};
+ 
++#[derive(Clone)]
++enum PcGfxOp {
++    Table(u32, u64),
++    Constant(u32, u32, u32),
++    Constants(u32, Vec<u32>, u32),
++    Cbv(u32, u64),
++    Srv(u32, u64),
++    Uav(u32, u64),
++}
++
+ #[derive(Default)]
+ struct State {
+     layout: Option<Arc<Layout>>,
+@@ -29,6 +39,8 @@ struct State {
+     /// the title's graphics root signature (a PC object), bound before a draw with an
+     /// untranslated pipeline – created with it – since SetGraphicsRootSignature binds nothing
+     rs_gfx: usize,
++    /// graphics root bindings replayed for untranslated PC pipelines
++    pc_gfx_ops: Vec<PcGfxOp>,
+     pso: usize,
+     /// Retained nonblocking decision for `pso`.
+     resolution: Option<super::pso_async::PipelineResolution>,
+@@ -1080,6 +1092,7 @@ fn install_reset(
+         s.layout_gfx = None;
+         s.args_gfx.clear();
+         s.rs_gfx = 0;
++        s.pc_gfx_ops.clear();
+         s.heaps = [0; 2];
+         // (the scratch blocks are in `res_retired` already)
+         (s.scratch, s.scratch_used, s.scratch_taken, s.scratch_in_args, s.record_open) = (None, 0, 0, false, None);
+@@ -1183,6 +1196,7 @@ fn install_clear_state(
+         s.layout_gfx = None;
+         s.args_gfx.clear();
+         s.rs_gfx = 0;
++        s.pc_gfx_ops.clear();
+         s.heaps = [0; 2];
+         old_resolution
+     });
+@@ -1200,6 +1214,7 @@ pub(super) struct PreparedSplit {
+     layout_gfx: Option<Arc<Layout>>,
+     args_gfx: Vec<u8>,
+     rs_gfx: usize,
++    pc_gfx_ops: Vec<PcGfxOp>,
+     pso: usize,
+     resolution: Option<super::pso_async::PipelineResolution>,
+     heaps: [u32; 2],
+@@ -1236,8 +1251,8 @@ pub(super) fn initial_pipeline(list: *mut c_void) -> (usize, Option<super::pso_a
+ /// allocates and retires, before the split commits (`install_prepared_split` stores it).
+ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize) -> PreparedSplit {
+     let backing = native_backing(to, allocator);
+-    let (layout, args, layout_gfx, args_gfx, rs_gfx, pso, resolution, heaps) = with(from, |s| {
+-        (s.layout.clone(), s.args.clone(), s.layout_gfx.clone(), s.args_gfx.clone(), s.rs_gfx, s.pso,
++    let (layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps) = with(from, |s| {
++        (s.layout.clone(), s.args.clone(), s.layout_gfx.clone(), s.args_gfx.clone(), s.rs_gfx, s.pc_gfx_ops.clone(), s.pso,
+             s.resolution.clone(), s.heaps)
+     });
+     let (old, blocks, res_bufs, res_marks, res_untracked, had_fb) = with(to, |s| {
+@@ -1264,12 +1279,12 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
+     unmark_deferring(to);
+     console_list::hold_until_reset(old, blocks);
+     retire_recording_res(old, res_bufs, res_marks, res_untracked);
+-    PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pso, resolution, heaps }
++    PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps }
+ }
+ 
+ /// Install a preflighted split state without cloning or growing the state map.
+ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
+-    let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pso, resolution, heaps } = prepared;
++    let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps } = prepared;
+     let entry = STATES.get(to).expect("prepared split destination state");
+     let old_resolution = {
+         let mut s = entry.state.lock().unwrap();
+@@ -1281,6 +1296,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
+         s.layout_gfx = layout_gfx;
+         s.args_gfx = args_gfx;
+         s.rs_gfx = rs_gfx;
++        s.pc_gfx_ops = pc_gfx_ops;
+         s.pso = pso;
+         s.heaps = heaps;
+         std::mem::replace(&mut s.resolution, resolution)
+@@ -1454,6 +1470,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
+         s.args_gfx = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+         s.layout_gfx = layout;
+         s.rs_gfx = rs as usize;
++        s.pc_gfx_ops.clear();
+     });
+ }
+ 
+@@ -1462,6 +1479,10 @@ pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void,
+     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+     put_in(this, true, i, 0, &(handle as u32).to_le_bytes());
++    with(this, |s| {
++        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Table(idx, _) if *idx == i));
++        s.pc_gfx_ops.push(PcGfxOp::Table(i, handle));
++    });
+ }
+ 
+ /// #38 SetGraphicsRoot32BitConstant (PC #34)
+@@ -1469,6 +1490,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_constant(this: *mut c_voi
+     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+     put_in(this, true, i, offset, &value.to_le_bytes());
++    with(this, |s| s.pc_gfx_ops.push(PcGfxOp::Constant(i, value, offset)));
+ }
+ 
+ /// #40 SetGraphicsRoot32BitConstants (PC #36)
+@@ -1476,18 +1498,86 @@ pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_vo
+     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+     if !data.is_null() {
+-        let bytes: Vec<u8> = std::slice::from_raw_parts(data, n as usize).iter().flat_map(|w| w.to_le_bytes()).collect();
++        let slice = std::slice::from_raw_parts(data, n as usize);
++        let bytes: Vec<u8> = slice.iter().flat_map(|w| w.to_le_bytes()).collect();
+         put_in(this, true, i, offset, &bytes);
++        let words = slice.to_vec();
++        with(this, |s| s.pc_gfx_ops.push(PcGfxOp::Constants(i, words, offset)));
+     }
+ }
+ 
+-/// #42 / #44 / #46 SetGraphicsRoot{ConstantBuffer,ShaderResource,UnorderedAccess}View (PC #38 /
+-/// #40 / #42)
+-pub(super) unsafe extern "system" fn set_graphics_root_descriptor(this: *mut c_void, i: u32, va: u64) {
++/// #42 SetGraphicsRootConstantBufferView (PC #38)
++pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i: u32, va: u64) {
++    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
++    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
++    note_address(va);
++    put_in(this, true, i, 0, &va.to_le_bytes());
++    with(this, |s| {
++        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Cbv(idx, _) if *idx == i));
++        s.pc_gfx_ops.push(PcGfxOp::Cbv(i, va));
++    });
++}
++
++/// #44 SetGraphicsRootShaderResourceView (PC #40)
++pub(super) unsafe extern "system" fn set_graphics_root_srv(this: *mut c_void, i: u32, va: u64) {
+     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+     note_address(va);
+     put_in(this, true, i, 0, &va.to_le_bytes());
++    with(this, |s| {
++        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Srv(idx, _) if *idx == i));
++        s.pc_gfx_ops.push(PcGfxOp::Srv(i, va));
++    });
++}
++
++/// #46 SetGraphicsRootUnorderedAccessView (PC #42)
++pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i: u32, va: u64) {
++    let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
++    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
++    note_address(va);
++    put_in(this, true, i, 0, &va.to_le_bytes());
++    with(this, |s| {
++        s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Uav(idx, _) if *idx == i));
++        s.pc_gfx_ops.push(PcGfxOp::Uav(i, va));
++    });
++}
++
++unsafe fn replay_pc_graphics_ops(list: &ID3D12GraphicsCommandList, ops: Vec<PcGfxOp>) {
++    for op in ops {
++        match op {
++            PcGfxOp::Table(i, handle) => {
++                if let Some(gpu) = super::console_heap::pc_gpu_handle(handle) {
++                    list.SetGraphicsRootDescriptorTable(i, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
++                }
++            }
++            PcGfxOp::Constant(i, value, offset) => {
++                list.SetGraphicsRoot32BitConstant(i, value, offset);
++            }
++            PcGfxOp::Constants(i, words, offset) => {
++                if !words.is_empty() {
++                    list.SetGraphicsRoot32BitConstants(i, words.len() as u32, words.as_ptr() as *const c_void, offset);
++                }
++            }
++            PcGfxOp::Cbv(i, va) => {
++                let pc_va = super::list_x::pc_va_of(va);
++                if pc_va != 0 {
++                    list.SetGraphicsRootConstantBufferView(i, pc_va);
++                }
++            }
++            PcGfxOp::Srv(i, va) => {
++                let pc_va = super::list_x::pc_va_of(va);
++                if pc_va != 0 {
++                    list.SetGraphicsRootShaderResourceView(i, pc_va);
++                }
++            }
++            PcGfxOp::Uav(i, va) => {
++                let pc_va = super::list_x::pc_va_of(va);
++                if pc_va != 0 {
++                    list.SetGraphicsRootUnorderedAccessView(i, pc_va);
++                }
++            }
++        }
++    }
+ }
+ 
+ /// `XCL_TRACE_ADDRESSES=1`: root descriptor addresses of console code – in unified memory
+@@ -3312,9 +3402,14 @@ fn draw_pipeline(resolved: usize, bound_unbuilt: bool) -> DrawPipeline {
+ /// translated draw left, XCL's ABI or a two-pass one), except on a bundle, which takes its
+ /// caller's.
+ unsafe fn bind_title_root_signature(this: *mut c_void, list: &ID3D12GraphicsCommandList) -> bool {
+-    let rs = with(this, |s| s.rs_gfx) as *mut c_void;
+-    if let Some(r) = ID3D12RootSignature::from_raw_borrowed(&rs) {
++    let (rs, ops) = with(this, |s| (s.rs_gfx, s.pc_gfx_ops.clone()));
++    let rs_ptr = rs as *mut c_void;
++    if let Some(r) = ID3D12RootSignature::from_raw_borrowed(&rs_ptr) {
++        if ops.iter().any(|op| matches!(op, PcGfxOp::Table(_, _))) {
++            super::list_x::ensure_view_heap(this);
++        }
+         list.SetGraphicsRootSignature(r);
++        replay_pc_graphics_ops(list, ops);
+         return true;
+     }
+     super::list_x::tracked_list_type(this) == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE)
+@@ -4193,7 +4288,8 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ID3D12GraphicsCommandList
+         if super::pso_async::is_pending(pso) {
+             super::list_x::note_dropped_draw(this);
+         }
+-        // a PC pipeline (also a stand-in or fallback): the title's root signature
++        // a PC pipeline (also a stand-in or fallback): bind the title's root signature and
++        // replay any recorded PC graphics root arguments (CBVs, constants, descriptor tables).
+         if !bind_title_root_signature(this, &list) {
+             note_no_root_signature();
+             return None;
+diff --git a/crates/xcl/src/hle/d3d12x/console_heap.rs b/crates/xcl/src/hle/d3d12x/console_heap.rs
+index 3c9dd50..16b4f15 100644
+--- a/crates/xcl/src/hle/d3d12x/console_heap.rs
++++ b/crates/xcl/src/hle/d3d12x/console_heap.rs
+@@ -973,6 +973,32 @@ pub fn start(obj: usize) -> Option<u64> {
+     HEAPS.lock().unwrap().iter().find(|h| h.obj == obj).map(|h| h.shadow as u64)
+ }
+ 
++/// Shader-visible PC GPU descriptor handle for the SRV (or sampler) at a console descriptor handle.
++pub fn pc_gpu_handle(handle: u64) -> Option<u64> {
++    if handle == 0 {
++        return None;
++    }
++    let full = if handle < (1u64 << 32) {
++        crate::gpu::uma::get().map(|u| u.base() as u64 + handle)?
++    } else {
++        handle
++    };
++    let s = slot(full)?;
++    if s.sampler {
++        let heaps = HEAPS.lock().unwrap();
++        let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
++        return (h.pc_gpu != 0).then(|| h.pc_gpu + (s.k * h.inc) as u64);
++    }
++    if s.shared_srv != 0 {
++        let g = GLOBAL.lock().unwrap();
++        let g = g.as_ref()?;
++        return Some(g.gpu + s.index as u64 * g.inc as u64);
++    }
++    let heaps = HEAPS.lock().unwrap();
++    let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
++    (h.pc_gpu != 0).then(|| h.pc_gpu + (2 * s.k * h.inc) as u64)
++}
++
+ /// A console slot: where its descriptor goes and its PC descriptors.
+ #[derive(Clone, Copy, Debug)]
+ pub struct Slot {
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index b5734f3..6a9b1cc 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -1618,9 +1618,9 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
+                 (36, b::set_graphics_root_table as usize),
+                 (38, b::set_graphics_root_constant as usize),
+                 (40, b::set_graphics_root_constants as usize),
+-                (42, b::set_graphics_root_descriptor as usize),
+-                (44, b::set_graphics_root_descriptor as usize),
+-                (46, b::set_graphics_root_descriptor as usize),
++                (42, b::set_graphics_root_cbv as usize),
++                (44, b::set_graphics_root_srv as usize),
++                (46, b::set_graphics_root_uav as usize),
+                 (26, l::resource_barrier_x as usize),
+                 (27, l::execute_bundle as usize),
+                 (25, b::set_pipeline_state as usize),

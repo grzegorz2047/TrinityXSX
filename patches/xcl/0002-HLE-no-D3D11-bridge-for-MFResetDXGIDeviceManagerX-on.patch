@@ -1,4 +1,4 @@
-From f19502fcd3245bfa513c4748a897956f9934e1c0 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:32 +0100
 Subject: [PATCH] HLE: no D3D11 bridge for MFResetDXGIDeviceManagerX on
@@ -8,7 +8,7 @@ Subject: [PATCH] HLE: no D3D11 bridge for MFResetDXGIDeviceManagerX on
  1 file changed, 55 insertions(+)
 
 diff --git a/crates/xcl/src/hle/mfplat.rs b/crates/xcl/src/hle/mfplat.rs
-index b0e757ba..c37a4705 100644
+index b0e757b..c37a470 100644
 --- a/crates/xcl/src/hle/mfplat.rs
 +++ b/crates/xcl/src/hle/mfplat.rs
 @@ -160,6 +160,22 @@ unsafe fn create_d3d11_bridge(luid: Option<LUID>) -> Result<IUnknown, String> {
@@ -92,6 +92,3 @@ index b0e757ba..c37a4705 100644
 +        }
 +    }
  }
--- 
-2.48.1.windows.1
-

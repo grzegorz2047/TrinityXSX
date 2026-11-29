@@ -1,5 +1,5 @@
 //! TXIN v1: one 64-byte UDP datagram carrying the sender's whole keyboard and mouse state.
-//! The receiver is prospero-win's src/pw_netinput.c (patches/prospero-win/0012); keep the two in step.
+//! The receiver is prospero-win's src/pw_netinput.c (standalone/prospero-win-overlay/src/pw_netinput.c); keep the two in step.
 //!
 //! ```text
 //! offset size field (little-endian)

@@ -288,7 +288,10 @@ def export_and_verify_patches(
         exported = sorted(out_dir.glob("*.patch"))
         verify_dir = Path(tmp) / "verify"
         subprocess.run(
-            ["git", "-C", str(repo_dir), "worktree", "add", "--detach", "-q", str(verify_dir), base_rev],
+            [
+                "git", "-c", "core.autocrlf=false", "-C", str(repo_dir),
+                "worktree", "add", "--detach", "-q", str(verify_dir), base_rev,
+            ],
             check=True, env=env,
         )
         try:
@@ -394,7 +397,10 @@ def rebase_patch_series(
         with TemporaryDirectory(prefix="strict-check-") as tmp:
             strict_dir = Path(tmp) / "strict"
             subprocess.run(
-                ["git", "-C", str(repo_dir), "worktree", "add", "--detach", "-q", str(strict_dir), new_rev],
+                [
+                    "git", "-c", "core.autocrlf=false", "-C", str(repo_dir),
+                    "worktree", "add", "--detach", "-q", str(strict_dir), new_rev,
+                ],
                 check=True, env=env,
             )
             try:

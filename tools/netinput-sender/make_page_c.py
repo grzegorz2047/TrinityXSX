@@ -1,10 +1,11 @@
 """Write the capture page as C for prospero-win's runner (src/pw_webinput_page.c).
 
 The page lives once, in tools/netinput-sender/src/web/index.html: txin-sender serves it on 127.0.0.1 and the
-PS5 runner (patches/prospero-win/0013) serves it on the LAN. Run this after changing the page and refresh the
-patch:
+PS5 runner (standalone/prospero-win-overlay/src/pw_webinput_page.c) serves it on the LAN. Run this after
+changing the page:
 
-    python tools/netinput-sender/make_page_c.py <prospero-win checkout>/src/pw_webinput_page.c
+    python tools/netinput-sender/make_page_c.py
+    python tools/netinput-sender/make_page_c.py --check
     python tools/netinput-sender/make_page_c.py --check <prospero-win checkout>/src/pw_webinput_page.c
 """
 
@@ -12,6 +13,7 @@ import sys
 from pathlib import Path
 
 PAGE = Path(__file__).resolve().parent / "src" / "web" / "index.html"
+DEFAULT_TARGET = Path(__file__).resolve().parents[2] / "standalone" / "prospero-win-overlay" / "src" / "pw_webinput_page.c"
 
 
 def render(page: bytes) -> str:
@@ -36,10 +38,10 @@ def render(page: bytes) -> str:
 def main(argv: list[str]) -> int:
     check = argv[:1] == ["--check"]
     paths = argv[1:] if check else argv
-    if len(paths) != 1:
+    if len(paths) > 1:
         print(__doc__, file=sys.stderr)
         return 2
-    target = Path(paths[0])
+    target = Path(paths[0]) if paths else DEFAULT_TARGET
     page = PAGE.read_bytes().replace(b"\r\n", b"\n")
     text = render(page)
     if check:
