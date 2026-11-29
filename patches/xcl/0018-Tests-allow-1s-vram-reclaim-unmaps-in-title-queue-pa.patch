@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@localhost>
+Date: Sun, 29 Nov 2026 02:51:01 +0100
+Subject: [PATCH] Tests: allow 1s vram reclaim unmaps in title queue page-wait
+ test
+
+Under --test-threads=1, vram::before_execute() inside submit_on() can pass
+its 1 s sweep_and_reclaim interval and advance pages.value with unmap signals
+before the upload's ExecuteCommandLists waits again, so waited >= mapped.
+---
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index e6a68a9e..6c353fc3 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -4488,10 +4488,12 @@ pub(super) mod tests {
+             let _queue_uploads = DirectQueueUploads::new(&queue);
+             let (item, _mem) = r8_item(&texture, 0x3C);
+             own_work(|| submit_on(dev, &queue, &[item])).unwrap();
+-            assert_eq!(
+-                super::super::vram::waited_for_test(raw_device as usize, key),
+-                mapped,
+-                "the title queue's upload must wait for the page mappings made before it"
++            // vram::before_execute can also trigger its 1 s sweep_and_reclaim unmaps
++            // during submit_on, advancing pages.value past `mapped` before ExecuteCommandLists.
++            let waited = super::super::vram::waited_for_test(raw_device as usize, key);
++            assert!(
++                waited >= mapped,
++                "the title queue's upload must wait for the page mappings made before it (waited={waited}, mapped={mapped})"
+             );
+             assert_eq!(read_r8(dev, &queue, &texture), vec![0x3C; 64 * 64]);
+         }

@@ -4,7 +4,7 @@
 
 ## What gets measured
 
-XCL's benchmark mode (`patches/xcl/0018`) does the measuring. It waits for a game's first frame, lets the game run for a warm-up period, then records every presented frame for the measured time. That covers both D3D12.X `PresentX` and native Vulkan titles. Then it writes one JSON file and ends the game:
+XCL's benchmark mode (`patches/xcl/0019`) does the measuring. It waits for a game's first frame, lets the game run for a warm-up period, then records every presented frame for the measured time. That covers both D3D12.X `PresentX` and native Vulkan titles. Then it writes one JSON file and ends the game:
 
 | Field | Meaning |
 | --- | --- |
