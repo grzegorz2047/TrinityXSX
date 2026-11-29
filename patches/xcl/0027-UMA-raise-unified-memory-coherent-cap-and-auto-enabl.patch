@@ -1,0 +1,246 @@
+From 0b10c8e49e2239fc3e84770a7c9112dadb20d215 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:13:02 +0100
+Subject: [PATCH] UMA: raise unified-memory coherent cap and auto-enable 16
+ heap windows for GPU-view titles under Wine
+
+On unified-memory Wine hosts (such as PS5, reporting 12 GiB RAM),
+OpenExistingHeapFromAddress imports coherent UMA zero-copy (1x physical
+memory), whereas spilling title GPU heaps into sparse VRAM + arenas
+duplicates them in physical memory (2x) and exhausts VRAM. Meanwhile,
+auto_coherent_cap() capped coherent UMA at RAM/8 (1.5 GiB on 12 GiB) for
+Windows WDDM discrete GPUs, and titles that reserve GPU-only views
+paired via CopyPageMappingsBatchX need the 16-window heap layout (6 view
+windows) so console shaders do not read zeros outside the 4-window
+aperture.
+
+- Under Wine, raise auto_coherent_cap() to (RAM / 3).min(MAX_SIZE) (4 GiB
+  on 12 GiB hosts, still sized on demand by uma_coherent*.txt) and scale
+  the free-commit guard to title + 2 GiB instead of the 17 GiB Windows
+  pagefile heuristic.
+- When a title pairs a GPU-only view reservation outside UMA view
+  windows, persist <data>/cache/uma_views.txt so subsequent launches
+  under Wine automatically enable XCL_HEAP_WINDOWS + 16 UMA windows
+  (unless overridden by env), leaving titles without GPU views on 4
+  windows unchanged.
+- Restore recomp::pso::set_title_windows() via an RAII guard after
+  in-process graphics preparation so host runs do not retain a stale
+  TITLE_WINDOWS override.
+---
+ crates/xcl/src/gpu/recomp/pso.rs | 13 ++++-
+ crates/xcl/src/gpu/uma.rs        | 82 +++++++++++++++++++++++++++++---
+ crates/xcl/src/hle/kernelx.rs    |  7 ++-
+ crates/xcl/src/shaders.rs        | 14 ++++++
+ 4 files changed, 107 insertions(+), 9 deletions(-)
+
+diff --git a/crates/xcl/src/gpu/recomp/pso.rs b/crates/xcl/src/gpu/recomp/pso.rs
+index efde89ea..fd2d03dc 100644
+--- a/crates/xcl/src/gpu/recomp/pso.rs
++++ b/crates/xcl/src/gpu/recomp/pso.rs
+@@ -139,6 +139,11 @@ pub fn set_title_windows(windows: u32) {
+     TITLE_WINDOWS.store(windows, std::sync::atomic::Ordering::Relaxed);
+ }
+ 
++/// Current override stored by `set_title_windows` (0: use runtime UMA windows).
++pub fn title_windows() -> u32 {
++    TITLE_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
++}
++
+ /// `n` windows as this run's programs take them (`mem_windows`; also the keys
+ /// `xcl shaders --precompile` makes, so they are the ones the runtime looks up).
+ pub fn windows_for(n: u32) -> u32 {
+@@ -188,8 +193,12 @@ pub fn in_switch_form<R>(f: impl FnOnce() -> R) -> R {
+ /// setups failed with it (the driver's compiler ending the process; a device removal when the
+ /// views are made on an 8 GB card) that other machines do not show.
+ pub fn heap_windows() -> bool {
+-    static ENV: OnceLock<bool> = OnceLock::new();
+-    *ENV.get_or_init(|| std::env::var("XCL_HEAP_WINDOWS").is_ok_and(|v| v.trim() == "1")) && !crate::hle::d3d12x::console_heap::window_views_failed()
++    static ENV: OnceLock<Option<bool>> = OnceLock::new();
++    let requested = match *ENV.get_or_init(|| std::env::var("XCL_HEAP_WINDOWS").ok().map(|v| v.trim() == "1")) {
++        Some(explicit) => explicit,
++        None => crate::gpu::uma::auto_view_windows_enabled(),
++    };
++    requested && !crate::hle::d3d12x::console_heap::window_views_failed()
+ }
+ 
+ /// `XCL_HEAP_FLAT=1` (with heap windows): the direct DXIL translator reads a compute stage's heap
+diff --git a/crates/xcl/src/gpu/uma.rs b/crates/xcl/src/gpu/uma.rs
+index e4e34f01..f77ff22e 100644
+--- a/crates/xcl/src/gpu/uma.rs
++++ b/crates/xcl/src/gpu/uma.rs
+@@ -91,9 +91,16 @@ fn slot_limit(windows: usize) -> usize {
+ }
+ 
+ /// Requested runtime UMA window count (`XCL_UMA_WINDOWS=4|8|16`, default 4).
+-/// Layouts wider than 4 windows require `XCL_HEAP_WINDOWS=1`.
++/// Layouts wider than 4 windows require `XCL_HEAP_WINDOWS=1`. Under Wine, a title that
++/// previously reserved a GPU-only view outside the 4-window aperture (`uma_views.txt`)
++/// automatically opts into 16 heap windows unless overridden by env.
+ pub(crate) fn configured_runtime_windows() -> usize {
+-    let Ok(val) = std::env::var("XCL_UMA_WINDOWS") else { return MAX_WINDOWS };
++    let Ok(val) = std::env::var("XCL_UMA_WINDOWS") else {
++        if auto_view_windows_enabled() && crate::gpu::recomp::pso::heap_windows() {
++            return MAX_HEAP_WINDOWS;
++        }
++        return MAX_WINDOWS;
++    };
+     let n = val.trim().parse::<usize>().unwrap_or(0);
+     if !matches!(n, MAX_WINDOWS | 8 | MAX_HEAP_WINDOWS) {
+         crate::xlog_warn!("UMA: XCL_UMA_WINDOWS={val:?} must be 4, 8, or 16 – using {MAX_WINDOWS}");
+@@ -106,6 +113,41 @@ pub(crate) fn configured_runtime_windows() -> usize {
+     n
+ }
+ 
++fn views_file() -> std::path::PathBuf {
++    crate::state::data_dir().join("cache").join("uma_views.txt")
++}
++
++/// Record that this title reserved a GPU-only view (`mirrors`) while running without view
++/// windows, so subsequent launches under Wine enable the 16-window heap layout automatically.
++pub(crate) fn note_needs_view_windows() {
++    static NOTED: AtomicBool = AtomicBool::new(false);
++    if NOTED.swap(true, Ordering::AcqRel) {
++        return;
++    }
++    let f = views_file();
++    if !f.is_file() {
++        if let Some(d) = f.parent() {
++            let _ = std::fs::create_dir_all(d);
++        }
++        let _ = std::fs::write(&f, "1\n");
++        crate::xlog_info!("UMA: title reserved a GPU-only view outside memory windows – enabling 16 heap windows (6 view windows) from the next run");
++    }
++}
++
++/// True under Wine when neither `XCL_UMA_WINDOWS` nor `XCL_HEAP_WINDOWS` is explicitly set and
++/// a prior run of this title recorded `uma_views.txt`.
++pub(crate) fn auto_view_windows_enabled() -> bool {
++    if !crate::util::under_wine() {
++        return false;
++    }
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("XCL_UMA_WINDOWS").is_none()
++            && std::env::var_os("XCL_HEAP_WINDOWS").is_none()
++            && views_file().is_file()
++    })
++}
++
+ /// bytes of sparse window 0 only 32-bit descriptor heaps get (`Uma::desc_range`)
+ const DESC_HEADROOM: usize = 512 << 20;
+ /// cap on the eager committed coherent window in `for_runtime` (per-draw args, readback buffers)
+@@ -1044,12 +1086,27 @@ const AUTO_CAP_BELOW_RAM: u64 = 24 << 30;
+ /// available RAM went from ~1.6 to 2.6-3.2 GB, with the runs no shorter. Below
+ /// `AUTO_CAP_BELOW_RAM`, the window is at most an eighth of the RAM, at least 1 GiB.
+ /// `XCL_COHERENT_MB` still sets the size; `XCL_COHERENT_AUTO_CAP=0` turns the cap off.
+-fn auto_coherent_cap(total_ram: Option<u64>) -> Option<usize> {
++fn auto_coherent_cap_for(total_ram: Option<u64>, wine: bool) -> Option<usize> {
+     if std::env::var("XCL_COHERENT_AUTO_CAP").is_ok_and(|v| v.trim() == "0") {
+         return None;
+     }
+     let ram = total_ram?;
+-    (ram < AUTO_CAP_BELOW_RAM).then(|| ((ram / 8).max(1 << 30)) as usize)
++    if ram >= AUTO_CAP_BELOW_RAM {
++        return None;
++    }
++    if wine {
++        // Unified-memory Wine hosts (such as PS5) import the coherent window zero-copy via
++        // OpenExistingHeapFromAddress (1x physical memory), whereas spilling title GPU heaps to
++        // sparse VRAM + video-memory arenas duplicates them (2x physical memory). Allow up to
++        // one-third of RAM (capped at one 4 GiB window), still sized on demand by uma_coherent*.txt.
++        Some(((ram / 3).min(MAX_SIZE as u64).max(1 << 30)) as usize)
++    } else {
++        Some(((ram / 8).max(1 << 30)) as usize)
++    }
++}
++
++fn auto_coherent_cap(total_ram: Option<u64>) -> Option<usize> {
++    auto_coherent_cap_for(total_ram, crate::util::under_wine())
+ }
+ 
+ fn total_physical() -> Option<u64> {
+@@ -1072,11 +1129,16 @@ pub fn coherent_hint_for(windows: usize) -> usize {
+     // and textures (WDDM charges commit for each video-memory allocation too) and the window
+     // itself – a retail game took ~18 GB; with less free it runs without (its GPU heaps outside
+     // unified memory: no image) rather than taking the system's commit
+-    if title > 0 && free_commit() < NEEDS_FOR_COHERENT_HEAPS {
++    let commit_need = if crate::util::under_wine() {
++        title.saturating_add(2 << 30)
++    } else {
++        NEEDS_FOR_COHERENT_HEAPS
++    };
++    if title > 0 && free_commit() < commit_need {
+         crate::xlog_warn!(
+             "UMA: {} MB of commit free, under {} MB: the title's GPU heaps stay outside unified memory (a larger page file gives them the coherent window)",
+             free_commit() >> 20,
+-            NEEDS_FOR_COHERENT_HEAPS >> 20
++            commit_need >> 20
+         );
+         return RUNTIME_COMMITTED_CAP.min(cap);
+     }
+@@ -1786,4 +1848,12 @@ mod auto_cap_tests {
+         assert_eq!(auto_coherent_cap(Some(32 << 30)), None);
+         assert_eq!(auto_coherent_cap(None), None);
+     }
++
++    #[test]
++    fn wine_unified_memory_hosts_allow_up_to_one_third_ram_coherent_window() {
++        assert_eq!(auto_coherent_cap_for(Some(12 << 30), true), Some(MAX_SIZE));
++        assert_eq!(auto_coherent_cap_for(Some(6 << 30), true), Some(2 << 30));
++        assert_eq!(auto_coherent_cap_for(Some(32 << 30), true), None);
++        assert_eq!(auto_coherent_cap_for(Some(12 << 30), false), Some((12usize << 30) / 8));
++    }
+ }
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index 78382ed7..28bc0ba7 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -1055,7 +1055,12 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t:
+     if gpu_visible_fallback(addr, t, p) {
+         let q = reserve_watched(size, t, p);
+         if !q.is_null() {
+-            mirrors::reserved(q as usize, size, t, p);
++            if mirrors::reserved(q as usize, size, t, p)
++                && mirrors::is_gpu_view_reservation(t, p)
++                && uma.is_some_and(|u| !u.is_view(q as usize))
++            {
++                crate::gpu::uma::note_needs_view_windows();
++            }
+             trace_mem("VirtualAlloc (GPU-visible, write-watched)", addr as usize, size, t as u64, p, q as usize);
+             return q;
+         }
+diff --git a/crates/xcl/src/shaders.rs b/crates/xcl/src/shaders.rs
+index ad4c4986..c4d62135 100644
+--- a/crates/xcl/src/shaders.rs
++++ b/crates/xcl/src/shaders.rs
+@@ -3180,6 +3180,13 @@ fn build_graphics_in_process(
+     progress.workers.store(1, Ordering::Relaxed);
+     progress.graphics.store(true, Ordering::Relaxed);
+     let gfx_windows = windows & !recomp::HEAP_WINDOWS;
++    struct TitleWindowsGuard(u32);
++    impl Drop for TitleWindowsGuard {
++        fn drop(&mut self) {
++            recomp::pso::set_title_windows(self.0);
++        }
++    }
++    let _title_windows_guard = TitleWindowsGuard(recomp::pso::title_windows());
+     recomp::pso::set_title_windows(gfx_windows);
+     let cache_before = real::driver_cache_stats();
+     let pipelines = Pipelines::for_adapter(&progress.adapter);
+@@ -3306,6 +3313,13 @@ pub(super) fn run_graphics_job_in_process(
+     if missing != 0 || ready.len() != count {
+         return Err(format!("Graphics preparation incomplete: {missing} missing shaders ({} of {count} buildable)", ready.len()));
+     }
++    struct TitleWindowsGuard(u32);
++    impl Drop for TitleWindowsGuard {
++        fn drop(&mut self) {
++            recomp::pso::set_title_windows(self.0);
++        }
++    }
++    let _title_windows_guard = TitleWindowsGuard(recomp::pso::title_windows());
+     recomp::pso::set_title_windows(windows);
+     let pipelines = Pipelines::for_adapter(&progress.adapter)?;
+     let library_path = job.with_file_name("graphics.plib.pending");
+-- 
+2.48.1.windows.1
+
