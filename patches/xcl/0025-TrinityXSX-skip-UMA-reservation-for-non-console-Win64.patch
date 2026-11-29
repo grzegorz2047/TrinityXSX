@@ -1,4 +1,4 @@
-From 68c122e099d235366fdc3a08de343ec1c32d7ebd Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:40 +0100
 Subject: [PATCH] TrinityXSX: skip 1 GiB UMA reservation for non-console Win64
@@ -24,10 +24,10 @@ index e4e34f01..412e22f4 100644
              let req = configured_runtime_windows();
              let coherent = coherent_hint_for(req);
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 2d50e4de..eeef28bb 100644
+index cf14d5f7..91143485 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -116,7 +116,10 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -117,7 +117,10 @@ pub fn host_main(boot_path: &Path) -> i32 {
          if let Some(graphics) = non_console_graphics(&boot.config.graphics) {
              boot.config.graphics = graphics.into();
          }
@@ -39,6 +39,3 @@ index 2d50e4de..eeef28bb 100644
      }
      crate::debug_tools::init(&boot.config);
      crate::hle::netoff::install_getnameinfo_guard();
--- 
-2.48.1.windows.1
-

@@ -1,4 +1,4 @@
-From 6a6b8abbd7c0bbeacd55241f71e5fbb63ded14a4 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:39:41 +0100
 Subject: [PATCH] TrinityXSX: add 1-button restart, VKD3D feature level, shader
@@ -33,7 +33,7 @@ index a3bd31dd..f1723251 100644
              activity: false,
              trace_input: false,
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index eeef28bb..c3cac039 100644
+index 91143485..3ba696de 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
 @@ -100,6 +100,11 @@ pub fn host_main(boot_path: &Path) -> i32 {
@@ -48,6 +48,3 @@ index eeef28bb..c3cac039 100644
      if std::env::var_os("XCL_NETWORK").is_none() && !boot.config.network {
          std::env::set_var("XCL_NETWORK", "0");
      }
--- 
-2.48.1.windows.1
-

@@ -1,4 +1,4 @@
-From e0852a56c38cfa94b64f50c467dee6b696221ef2 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 16:04:43 +0100
 Subject: [PATCH] TrinityXSX: benchmark mode (XCL_BENCH_SECONDS)
@@ -21,7 +21,7 @@ it. Recording costs one atomic load per present when it is off.
  2 files changed, 202 insertions(+), 1 deletion(-)
 
 diff --git a/crates/xcl/src/hle/d3d12x/present.rs b/crates/xcl/src/hle/d3d12x/present.rs
-index efce86a6..5e497fd8 100644
+index 009013d9..742902ad 100644
 --- a/crates/xcl/src/hle/d3d12x/present.rs
 +++ b/crates/xcl/src/hle/d3d12x/present.rs
 @@ -41,6 +41,22 @@ static RTVS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
@@ -64,7 +64,7 @@ index efce86a6..5e497fd8 100644
          crate::xlog_info!("present: first game frame shown ({w}x{h})");
      }
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index b37a94d0..ea0452d9 100644
+index 91b70aa5..9e60763c 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
 @@ -73,6 +73,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
@@ -75,7 +75,7 @@ index b37a94d0..ea0452d9 100644
      crate::log::log_panics();
      crate::xlog_info!("XCL {} – host for '{}'", env!("CARGO_PKG_VERSION"), boot.title);
      crate::xlog_info!("game: {} (read-only folder: {})", boot.exe_path.display(), boot.game_root.display());
-@@ -422,7 +423,12 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -423,7 +424,12 @@ pub fn host_main(boot_path: &Path) -> i32 {
  
      let mounts: Vec<(String, String)> = boot.config.mounts.iter().map(|(k, v)| (k.clone(), boot.expand(v))).collect();
      // (the shader cache is XCL's too: on a drive a console mount names it must stay where it is)
@@ -89,7 +89,7 @@ index b37a94d0..ea0452d9 100644
      let _ = std::fs::create_dir_all(boot.data_dir.join("temp"));
  
      if let Err(e) = crate::vfs_hooks::install() {
-@@ -471,6 +477,161 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -472,6 +478,161 @@ pub fn host_main(boot_path: &Path) -> i32 {
      code as i32
  }
  
@@ -251,7 +251,7 @@ index b37a94d0..ea0452d9 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -496,6 +657,28 @@ mod tests {
+@@ -497,6 +658,28 @@ mod tests {
  mod trinityxsx_tests {
      use super::*;
  
@@ -280,6 +280,3 @@ index b37a94d0..ea0452d9 100644
      #[test]
      fn non_console_executables_leave_the_d3d12x_paths_and_keep_other_choices() {
          for d3d12x in ["", "d3d12", "D3D12", "real", "Real"] {
--- 
-2.48.1.windows.1
-

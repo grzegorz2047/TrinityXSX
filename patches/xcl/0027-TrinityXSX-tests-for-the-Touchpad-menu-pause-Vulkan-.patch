@@ -1,4 +1,4 @@
-From b460d93766bbff8428b87ddd7ebf527aa8d5bf60 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 01:46:31 +0100
 Subject: [PATCH] TrinityXSX: tests for the Touchpad menu pause, Vulkan hooks,
@@ -8,10 +8,10 @@ Subject: [PATCH] TrinityXSX: tests for the Touchpad menu pause, Vulkan hooks,
  crates/xcl/src/config.rs                  |  56 ++++
  crates/xcl/src/hle/d3d12x/bind.rs         | 315 ++++++++++++++++++++++
  crates/xcl/src/hle/d3d12x/console_heap.rs | 158 +++++++++++
- crates/xcl/src/hle/d3d12x/present.rs      | 235 ++++++++++++++++
+ crates/xcl/src/hle/d3d12x/present.rs      | 238 ++++++++++++++++
  crates/xcl/src/host.rs                    |  15 ++
  crates/xcl/tests/trinityxsx_no_uma.rs     |  22 ++
- 6 files changed, 801 insertions(+)
+ 6 files changed, 804 insertions(+)
  create mode 100644 crates/xcl/tests/trinityxsx_no_uma.rs
 
 diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
@@ -568,7 +568,7 @@ index 16b4f150..ed81b645 100644
 +    }
 +}
 diff --git a/crates/xcl/src/hle/d3d12x/present.rs b/crates/xcl/src/hle/d3d12x/present.rs
-index 27bf723b..efce86a6 100644
+index 27bf723b..009013d9 100644
 --- a/crates/xcl/src/hle/d3d12x/present.rs
 +++ b/crates/xcl/src/hle/d3d12x/present.rs
 @@ -2655,3 +2655,241 @@ mod frame_dump_tests {
@@ -814,10 +814,10 @@ index 27bf723b..efce86a6 100644
 +    }
 +}
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 0978c71d..55264b67 100644
+index 3ba696de..91b70aa5 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -491,3 +491,18 @@ mod tests {
+@@ -492,3 +492,18 @@ mod tests {
          assert!(commit > 0 && commit <= limit, "{commit} of {limit}");
      }
  }
@@ -864,6 +864,3 @@ index 00000000..0c13c838
 +        .unwrap();
 +    assert!(status.success(), "child test failed: {status}");
 +}
--- 
-2.48.1.windows.1
-
