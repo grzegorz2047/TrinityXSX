@@ -1,0 +1,379 @@
+From c0e88ccfae4ddbff27008127cc9a52b5530ba8d4 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:49:09 +0100
+Subject: [PATCH] D3D12.X/UMA: cap Wine upload pools, reclaim transient
+ buffers, and scope reduced coherent cache
+
+On unified-memory Wine hosts (such as PS5), D3D12 UPLOAD heaps and two-pass
+scratch buffers consume the same physical RAM pool as VRAM and CPU direct
+memory. Previously, idle texture-upload buffers stayed resident up to 512 MiB
+indefinitely, in-flight texture uploads could queue up to 512 MiB..2 GiB
+before waiting, VRAM OOM pressure reclaim did not drain upload/staging or
+two-pass free pools, and lowering title_memory_mb inherited an oversized
+coherent-window measurement from a higher-budget run.
+
+- Cap idle texture_upload::FREE at 64 MiB under Wine (vs 512 MiB on native
+  Windows), drop evicted buffers outside the mutex, add drain_free(), and
+  reclaim + retry once on E_OUTOFMEMORY in texture_upload::take().
+- Cap title_textures in-flight upload thresholds to 64/256 MiB under Wine
+  (vs 512 MiB/2 GiB) and add deadlock-free reclaim_completed_uploads() using
+  try_lock() per queue.
+- Add gpu::texture::drain_uploaders() and bind::drain_free_res() (via
+  FreePool::drain_all()), and invoke all four reclaim paths from
+  vram::reclaim_under_pressure().
+- Scope uma_coherent cache filenames for reduced custom title_memory_mb
+  budgets (<6144 MiB on Series S / <13824 MiB on Series X) while preserving
+  existing filenames for standard budgets.
+---
+ crates/xcl/src/gpu/texture.rs               | 12 +++
+ crates/xcl/src/gpu/uma.rs                   | 28 ++++++-
+ crates/xcl/src/hle/d3d12x/bind.rs           | 27 +++++++
+ crates/xcl/src/hle/d3d12x/texture_upload.rs | 83 +++++++++++++++------
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 38 +++++++++-
+ crates/xcl/src/hle/d3d12x/vram.rs           | 17 ++++-
+ 6 files changed, 174 insertions(+), 31 deletions(-)
+
+diff --git a/crates/xcl/src/gpu/texture.rs b/crates/xcl/src/gpu/texture.rs
+index 0371295e..246dc52c 100644
+--- a/crates/xcl/src/gpu/texture.rs
++++ b/crates/xcl/src/gpu/texture.rs
+@@ -222,6 +222,18 @@ unsafe impl Send for Uploader {}
+ /// queue (raw pointer) → its uploader, while no batch uses it
+ static UPLOADERS: std::sync::Mutex<Option<std::collections::HashMap<usize, Uploader>>> = std::sync::Mutex::new(None);
+ 
++/// Drop every idle per-queue `Uploader` staging buffer (outside the lock) and return bytes freed.
++pub(crate) fn drain_uploaders() -> u64 {
++    let drained = {
++        let mut g = UPLOADERS.lock().unwrap();
++        g.take()
++    };
++    let Some(map) = drained else { return 0 };
++    let bytes: u64 = map.values().filter_map(|u| u.staging.as_ref().map(|&(_, _, cap)| cap)).sum();
++    drop(map);
++    bytes
++}
++
+ /// the smallest upload buffer made, and the placement alignment of texture data in it
+ const STAGING_MIN: u64 = 4 << 20;
+ const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+diff --git a/crates/xcl/src/gpu/uma.rs b/crates/xcl/src/gpu/uma.rs
+index 93716575..4433c74f 100644
+--- a/crates/xcl/src/gpu/uma.rs
++++ b/crates/xcl/src/gpu/uma.rs
+@@ -1048,7 +1048,10 @@ pub fn leave_out() {
+ /// made windows of 4095 + 998 MB in runs that put at most 105 MB in them, each shadowed by as
+ /// much video memory with `XCL_UMA_SHADOW=1`.
+ fn coherent_file(route: &str) -> std::path::PathBuf {
+-    crate::state::data_dir().join("cache").join(coherent_file_name(route, crate::state::config().is_series_s()))
++    let cfg = crate::state::config();
++    crate::state::data_dir()
++        .join("cache")
++        .join(coherent_file_name_for_budget(route, cfg.is_series_s(), cfg.title_memory_mb))
+ }
+ 
+ /// The file in `<data>/cache` that keeps the coherent window's size for `route`, one number:
+@@ -1067,6 +1070,21 @@ fn coherent_file_name(route: &str, series_s: bool) -> String {
+     format!("uma_coherent_{}{device}.txt", route.replace(':', "_"))
+ }
+ 
++/// Variant of `coherent_file_name` scoped to reduced custom `title_memory_mb` budgets so lowering
++/// a title's memory ceiling (e.g. 4096 MiB on unified-memory hosts) does not inherit an oversized
++/// coherent-window measurement from a higher-budget run.
++fn coherent_file_name_for_budget(route: &str, series_s: bool, title_memory_mb: u64) -> String {
++    let standard_floor = if series_s { 6_144 } else { 13_824 };
++    if title_memory_mb == 0 || title_memory_mb >= standard_floor {
++        return coherent_file_name(route, series_s);
++    }
++    let device = if series_s { "_lockhart" } else { "" };
++    if route == ALL_HEAPS {
++        return format!("uma_coherent{device}_{title_memory_mb}m.txt");
++    }
++    format!("uma_coherent_{}{device}_{title_memory_mb}m.txt", route.replace(':', "_"))
++}
++
+ /// The setting of `XCL_COHERENT_HEAPS` that puts every GPU heap in the coherent window (none),
+ /// as `kernelx::coherent_heaps_route` names it.
+ pub const ALL_HEAPS: &str = "all";
+@@ -1843,6 +1861,14 @@ mod tests {
+         // the Series S profile's own files, beside the Series X ones
+         assert_eq!(coherent_file_name(ALL_HEAPS, true), "uma_coherent_lockhart.txt");
+         assert_eq!(coherent_file_name("sparse:16", true), "uma_coherent_sparse_16_lockhart.txt");
++        // default and >=6144 MiB budgets preserve the existing filenames, while reduced budgets
++        // get a dedicated file so lowering title_memory_mb does not stay pinned to a larger window
++        assert_eq!(coherent_file_name_for_budget(ALL_HEAPS, true, 0), "uma_coherent_lockhart.txt");
++        assert_eq!(coherent_file_name_for_budget(ALL_HEAPS, true, 6_144), "uma_coherent_lockhart.txt");
++        assert_eq!(coherent_file_name_for_budget(ALL_HEAPS, true, 4_096), "uma_coherent_lockhart_4096m.txt");
++        assert_eq!(coherent_file_name_for_budget("sparse:16", true, 4_096), "uma_coherent_sparse_16_lockhart_4096m.txt");
++        assert_eq!(coherent_file_name_for_budget(ALL_HEAPS, false, 13_824), "uma_coherent.txt");
++        assert_eq!(coherent_file_name_for_budget(ALL_HEAPS, false, 8_192), "uma_coherent_8192m.txt");
+         let names: Vec<String> = [false, true].iter().flat_map(|&s| [ALL_HEAPS, "off", "sparse", "sparse:16", "sparse:64"].map(|r| coherent_file_name(r, s))).collect();
+         assert!(names.iter().enumerate().all(|(i, n)| !names[..i].contains(n)), "one file per setting and console: {names:?}");
+         // what is written is what builds before wrote (`bytes.to_string()`) and parse
+diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index 27d9e1fd..0aa772db 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -674,6 +674,18 @@ pub(super) fn release_allocator_res(allocator: usize) {
+     }
+ }
+ 
++/// Immediately release GPU-completed fenced and idle two-pass scratch/record buffers under VRAM
++/// pressure, dropping COM objects outside the pool mutex.
++pub(super) fn drain_free_res() -> u64 {
++    reclaim_fenced();
++    let (gone, bytes) = match FREE_RES.try_lock() {
++        Ok(mut free) => free.drain_all(),
++        Err(_) => (Vec::new(), 0),
++    };
++    drop(gone);
++    bytes
++}
++
+ /// A buffer of `FREE_RES` on the device `dev` of `min..=max` bytes, for a recording to take.
+ fn take_free(dev: usize, min: u64, max: u64) -> Option<TwoPassBuf> {
+     reclaim_fenced();
+@@ -820,6 +832,13 @@ impl<T> FreePool<T> {
+             })
+             .collect()
+     }
++
++    /// Take every buffer currently kept in the pool (for OOM pressure recovery).
++    fn drain_all(&mut self) -> (Vec<T>, u64) {
++        let bytes = std::mem::replace(&mut self.bytes, 0);
++        let items = self.free.drain(..).map(|(_, _, _, t)| t).collect();
++        (items, bytes)
++    }
+ }
+ 
+ const STATE_SHARDS: usize = 64;
+@@ -8034,6 +8053,14 @@ void main(uint t : SV_GroupIndex) {
+         assert!(p.take_idle(t + Duration::from_millis(1999), FREE_RES_IDLE).is_empty());
+         assert_eq!(p.take_idle(t + FREE_RES_IDLE, FREE_RES_IDLE).len(), 32);
+         assert_eq!((p.bytes, p.free.len()), (0, 0));
++
++        // Pressure drain reclaims everything immediately regardless of age.
++        assert!(p.put(t, 16 * mib, 7, 1).is_empty());
++        assert!(p.put(t, 32 * mib, 7, 2).is_empty());
++        let (drained, freed) = p.drain_all();
++        assert_eq!(drained, vec![1, 2]);
++        assert_eq!(freed, 48 * mib);
++        assert_eq!((p.bytes, p.free.len()), (0, 0));
+     }
+ 
+     /// Two-pass buffers alive stay within the cap: one that would pass it is not counted (and not
+diff --git a/crates/xcl/src/hle/d3d12x/texture_upload.rs b/crates/xcl/src/hle/d3d12x/texture_upload.rs
+index dfc1b7fc..ae39a74d 100644
+--- a/crates/xcl/src/hle/d3d12x/texture_upload.rs
++++ b/crates/xcl/src/hle/d3d12x/texture_upload.rs
+@@ -793,6 +793,25 @@ fn capacity(bytes: u64) -> Option<u64> {
+ }
+ 
+ const FREE_BYTES: u64 = 512 << 20;
++/// Tighter idle upload-buffer cache under Wine (unified-memory hosts draw UPLOAD heaps from the
++/// same physical RAM budget as VRAM and CPU direct memory; 64 MiB keeps hot <=32 MiB batches warm
++/// while reclaiming up to 448 MiB of idle staging memory).
++const WINE_FREE_BYTES: u64 = 64 << 20;
++
++fn free_bytes_cap_for(under_wine: bool) -> u64 {
++    if under_wine { WINE_FREE_BYTES } else { FREE_BYTES }
++}
++
++/// Drop every idle upload buffer held in `FREE` (outside the mutex) and return bytes freed.
++pub(super) fn drain_free() -> u64 {
++    let drained: Vec<Job> = {
++        let mut g = FREE.lock().unwrap();
++        std::mem::take(&mut *g)
++    };
++    let bytes = drained.iter().map(|j| j.bytes).sum();
++    drop(drained);
++    bytes
++}
+ 
+ /// A job whose buffer takes `bytes` bytes.
+ unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
+@@ -810,25 +829,28 @@ unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
+     let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(e)?;
+     list.Close().map_err(e)?;
+     let _ = list.SetName(windows::core::w!("xcl texture upload list"));
++    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++        Width: cap,
++        Height: 1,
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++        ..Default::default()
++    };
+     let mut buf: Option<ID3D12Resource> = None;
+-    dev.CreateCommittedResource(
+-        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+-        D3D12_HEAP_FLAG_NONE,
+-        &D3D12_RESOURCE_DESC {
+-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+-            Width: cap,
+-            Height: 1,
+-            DepthOrArraySize: 1,
+-            MipLevels: 1,
+-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+-            ..Default::default()
+-        },
+-        D3D12_RESOURCE_STATE_GENERIC_READ,
+-        None,
+-        &mut buf,
+-    )
+-    .map_err(e)?;
++    let create_res = dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf);
++    let create_res = match create_res {
++        Err(err) if err.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
++            let _ = drain_free();
++            super::vram::reclaim_under_pressure_for(dev.as_raw());
++            dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf)
++        }
++        other => other,
++    };
++    create_res.map_err(e)?;
+     let buf = buf.ok_or("texture upload buffer")?;
+     let mut p: *mut c_void = std::ptr::null_mut();
+     buf.Map(0, None, Some(&mut p)).map_err(e)?;
+@@ -837,13 +859,18 @@ unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
+ 
+ /// The GPU is done with `job`.
+ pub(super) fn give_back(job: Job) {
+-    let mut g = FREE.lock().unwrap();
+-    g.push(job);
+-    // (the biggest goes first: one burst does not keep its buffers for good)
+-    while g.iter().map(|j| j.bytes).sum::<u64>() > FREE_BYTES {
+-        let Some(i) = g.iter().enumerate().max_by_key(|(_, j)| j.bytes).map(|(i, _)| i) else { break };
+-        g.swap_remove(i);
++    let cap = free_bytes_cap_for(crate::util::under_wine());
++    let mut dropped = Vec::new();
++    {
++        let mut g = FREE.lock().unwrap();
++        g.push(job);
++        // (the biggest goes first: one burst does not keep its buffers for good)
++        while g.iter().map(|j| j.bytes).sum::<u64>() > cap {
++            let Some(i) = g.iter().enumerate().max_by_key(|(_, j)| j.bytes).map(|(i, _)| i) else { break };
++            dropped.push(g.swap_remove(i));
++        }
+     }
++    drop(dropped);
+ }
+ 
+ /// Upload `items` on `queue` (a DIRECT one): the ones that could not be (with why), and the job to
+@@ -1292,6 +1319,14 @@ mod tests {
+         assert_eq!(capacity(u64::MAX), None);
+     }
+ 
++    #[test]
++    fn wine_caps_idle_upload_pool_tighter_than_native_windows() {
++        assert_eq!(free_bytes_cap_for(false), FREE_BYTES);
++        assert_eq!(free_bytes_cap_for(true), WINE_FREE_BYTES);
++        assert!(WINE_FREE_BYTES < FREE_BYTES);
++        assert!(WINE_FREE_BYTES >= 64 << 20);
++    }
++
+     /// A page the title decommits while it is read (or that never was committed) reads as zeros.
+     #[test]
+     fn memory_that_is_not_there_reads_as_zeros() {
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index b6cae15d..e46ba736 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -2661,6 +2661,31 @@ pub(super) fn forget_queue(id: super::present::QueueId) {
+ /// in earnest past the second (a title's queue can stand at a wait that another submit ends)
+ const IN_FLIGHT_BYTES: u64 = 512 << 20;
+ const IN_FLIGHT_MAX: u64 = 2 << 30;
++/// Tighter in-flight upload caps under Wine so streaming bursts recycle completed UPLOAD buffers
++/// promptly instead of piling up hundreds of MiB in unified memory.
++const WINE_IN_FLIGHT_BYTES: u64 = 64 << 20;
++const WINE_IN_FLIGHT_MAX: u64 = 256 << 20;
++
++fn in_flight_caps_for(under_wine: bool) -> (u64, u64) {
++    if under_wine { (WINE_IN_FLIGHT_BYTES, WINE_IN_FLIGHT_MAX) } else { (IN_FLIGHT_BYTES, IN_FLIGHT_MAX) }
++}
++
++/// Drop all GPU-completed in-flight upload jobs across every tracked queue without returning them
++/// to `texture_upload::FREE`. Uses `try_lock()` per queue so callers already holding a queue slot
++/// (such as `texture_upload::take` under OOM pressure) never deadlock.
++pub(super) unsafe fn reclaim_completed_uploads() -> u64 {
++    let states: Vec<QueueUploadState> = ON_QUEUE.lock().unwrap().values().cloned().collect();
++    let mut retired = Vec::new();
++    for state in states {
++        let Ok(mut slot) = state.try_lock() else { continue };
++        if let Some(q) = slot.as_mut() {
++            retired.extend(reclaim(q, u64::MAX, 0));
++        }
++    }
++    let bytes = retired.iter().map(|j| j.bytes).sum();
++    drop(retired);
++    bytes
++}
+ 
+ unsafe fn title_queue_for(dev: &ID3D12Device, title: Option<&ID3D12CommandQueue>) -> Option<ID3D12CommandQueue> {
+     let q = title?;
+@@ -2765,8 +2790,9 @@ unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[tex
+     q.bytes += f.bytes;
+     let sent = texture_upload::Sent { queue: key, fence: q.fence.clone(), value: q.value };
+     q.in_flight.push_back((sent.value, f));
+-    let mut retired = reclaim(q, IN_FLIGHT_BYTES, 20);
+-    retired.extend(reclaim(q, IN_FLIGHT_MAX, 10_000));
++    let (soft_cap, hard_cap) = in_flight_caps_for(crate::util::under_wine());
++    let mut retired = reclaim(q, soft_cap, 20);
++    retired.extend(reclaim(q, hard_cap, 10_000));
+     drop(slot);
+     retired.into_iter().for_each(texture_upload::give_back);
+     Ok((failed, bytes, Some(sent)))
+@@ -7144,6 +7170,14 @@ pub(super) mod tests {
+         assert!(!batch_fits(1, 4096, 1, 2, 4096));
+     }
+ 
++    #[test]
++    fn wine_caps_in_flight_texture_uploads_tighter_than_native_windows() {
++        assert_eq!(in_flight_caps_for(false), (IN_FLIGHT_BYTES, IN_FLIGHT_MAX));
++        let (soft, hard) = in_flight_caps_for(true);
++        assert_eq!((soft, hard), (WINE_IN_FLIGHT_BYTES, WINE_IN_FLIGHT_MAX));
++        assert!(soft < hard && hard < IN_FLIGHT_BYTES);
++    }
++
+     /// Hashing the title's bytes must not fault with 0xC0000005 when another thread decommits
+     /// and commits pages of them meanwhile (memory outside the coherent window is not read in
+     /// place).
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 4e6531fa..b7479fb2 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -3158,15 +3158,24 @@ unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) {
+     retire_heaps_and_sweep_wait(dev, dev_key, newly_reclaimed, unmap_mark, std::time::Duration::from_millis(200));
+     super::late_release::flush_wait(std::time::Duration::from_millis(200));
+ 
+-    // 6. Drop any GPU-completed retired sparse pools immediately instead of waiting 2 seconds.
++    // 6. Drop any GPU-completed retired sparse pools and idle upload/staging/two-pass buffers.
+     let sparse_freed = super::sparse::reclaim_retired_now();
+-    if reserved_drained > 0 || pool_heaps_reclaimed > 0 || arenas_reclaimed > 0 || sparse_freed > 0 {
++    let upload_in_flight_freed = super::title_textures::reclaim_completed_uploads();
++    let upload_free_freed = super::texture_upload::drain_free();
++    let staging_freed = crate::gpu::texture::drain_uploaders();
++    let two_pass_freed = super::bind::drain_free_res();
++    let transient_freed = upload_in_flight_freed
++        .saturating_add(upload_free_freed)
++        .saturating_add(staging_freed)
++        .saturating_add(two_pass_freed);
++    if reserved_drained > 0 || pool_heaps_reclaimed > 0 || arenas_reclaimed > 0 || sparse_freed > 0 || transient_freed > 0 {
+         crate::xlog_info!(
+-            "D3D12.X: VRAM pressure reclaim: {} pooled reserved resource(s), {} pool heap(s), {} idle arena(s), {} MiB sparse pool(s)",
++            "D3D12.X: VRAM pressure reclaim: {} pooled reserved resource(s), {} pool heap(s), {} idle arena(s), {} MiB sparse pool(s), {} MiB upload/staging/two-pass",
+             reserved_drained,
+             pool_heaps_reclaimed,
+             arenas_reclaimed,
+-            sparse_freed >> 20
++            sparse_freed >> 20,
++            transient_freed >> 20
+         );
+     }
+ }
+-- 
+2.48.1.windows.1
+
