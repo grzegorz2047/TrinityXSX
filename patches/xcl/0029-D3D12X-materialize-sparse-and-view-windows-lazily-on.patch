@@ -1,0 +1,682 @@
+From d5dadb783c6d6ae7cfeac535bb1522c19a7a7d3e Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:00:34 +0100
+Subject: [PATCH] D3D12.X: materialize sparse and view windows lazily on demand
+ under Wine
+
+On PS5 RADV each 4 GiB CreateReservedResource buffer maps 2048 non-coalescable 2 MiB zero-block direct-memory entries. Eagerly creating all 9 sparse+view windows (36 GiB) in 16-window mode overflowed the kernel direct-memory map limit at window 8, leaked the 7 previously created COM buffers on error, and caused subsequent allocations (including loading the game executable) to fail with ENOMEM.
+
+Fix both:
+1. Release all created ID3D12Resource handles if sparse::init fails mid-loop or in new_state (only transfer raw pointers to the caller after success).
+2. Defer upper sparse windows (k > 0) and GPU-view windows until first use under Wine (overrideable with XCL_SPARSE_LAZY_WINDOWS=0|1). Window 0 stays eager; deferred slots start as null raw UAVs in the shared descriptor heap and are materialized on demand via sparse::ensure_window on first commit, placed buffer, GPU-view tile bind/remap, or window VA/buffer lookup, updating console_heap::set_window_view and real::set_uma_window atomically.
+---
+ crates/xcl/src/hle/d3d12x/console_heap.rs |  26 ++
+ crates/xcl/src/hle/d3d12x/list_x.rs       |   9 +-
+ crates/xcl/src/hle/d3d12x/real.rs         |  56 ++-
+ crates/xcl/src/hle/d3d12x/sparse.rs       | 423 +++++++++++++++++++++-
+ 4 files changed, 485 insertions(+), 29 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/console_heap.rs b/crates/xcl/src/hle/d3d12x/console_heap.rs
+index 16b4f150..25daf767 100644
+--- a/crates/xcl/src/hle/d3d12x/console_heap.rs
++++ b/crates/xcl/src/hle/d3d12x/console_heap.rs
+@@ -631,6 +631,25 @@ pub unsafe fn set_window_views(dev: &ID3D12Device, windows: &[(usize, usize)]) -
+     ok
+ }
+ 
++/// Update a single memory window descriptor (`MEM_HEAP_BASE + k`) in the shared heap after a
++/// deferred sparse/view window is materialized on demand. Never holds `GLOBAL` during the device
++/// call because an adopted device's UAV hook may re-enter descriptor bookkeeping.
++pub unsafe fn set_window_view(k: usize, raw: usize, bytes: usize) -> bool {
++    if k >= crate::gpu::uma::MAX_HEAP_WINDOWS || raw == 0 || bytes == 0 {
++        return false;
++    }
++    let Some((device, cpu, inc)) = GLOBAL.lock().unwrap().as_ref().map(|s| (s.dev.clone(), s.cpu, s.inc)) else {
++        return false;
++    };
++    let raw = raw as *mut std::ffi::c_void;
++    let Some(r) = ID3D12Resource::from_raw_borrowed(&raw) else {
++        return false;
++    };
++    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + (crate::gpu::recomp::MEM_HEAP_BASE as u64 + k as u64) * inc as u64) as usize };
++    device.CreateUnorderedAccessView(r, None::<&ID3D12Resource>, Some(&crate::gpu::recomp::runner::raw_window_uav(bytes as u64)), at);
++    true
++}
++
+ /// `count` descriptors of the shared heap: the index of the first. None: no shared heap, or
+ /// no room left in it.
+ fn reserve_global(count: u32) -> Option<u32> {
+@@ -1921,6 +1940,13 @@ mod tests {
+             windows[7] = (0, 0x10000);
+             assert!(!set_window_views(&dev, &windows));
+             assert_eq!(CALLS.load(Ordering::Relaxed), 0);
++            // Updating a single materialized window slot writes only that descriptor without holding GLOBAL.
++            assert!(set_window_view(7, window.0, window.1));
++            assert_eq!(CALLS.swap(0, Ordering::Relaxed), 1);
++            assert_eq!(NULLS.load(Ordering::Relaxed), 0);
++            assert!(!set_window_view(crate::gpu::uma::MAX_HEAP_WINDOWS, window.0, window.1));
++            assert!(!set_window_view(7, 0, window.1));
++            assert!(!set_window_view(7, window.0, 0));
+             assert!(UNLOCKED.load(Ordering::Relaxed), "device callback ran while GLOBAL was locked");
+             *GLOBAL.lock().unwrap() = None;
+         }
+diff --git a/crates/xcl/src/hle/d3d12x/list_x.rs b/crates/xcl/src/hle/d3d12x/list_x.rs
+index b18c6e1c..b22c57d1 100644
+--- a/crates/xcl/src/hle/d3d12x/list_x.rs
++++ b/crates/xcl/src/hle/d3d12x/list_x.rs
+@@ -5665,7 +5665,14 @@ pub(super) unsafe fn prepare_draw(list: *mut c_void) {
+ /// as it is (a PC resource's GPU address – it may lie in a window's range by number).
+ fn pc_va(va: u64) -> u64 {
+     match crate::gpu::uma::get() {
+-        Some(u) => pc_va_in(u, va, real::uma_window_va),
++        Some(u) => pc_va_in(u, va, |k| {
++            real::uma_window_va(k).or_else(|| {
++                (u.is_sparse_window(k) || u.is_view_window(k))
++                    .then(|| unsafe { super::sparse::ensure_window(k) })
++                    .filter(|&ok| ok)
++                    .and_then(|_| real::uma_window_va(k))
++            })
++        }),
+         None => va,
+     }
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 3a80c36d..7a86654e 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -513,20 +513,37 @@ static UMA_WINDOW_VAS: [AtomicU64; crate::gpu::uma::MAX_HEAP_WINDOWS] = [const {
+ /// how many there are
+ static UMA_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+ 
+-/// `uma_window_vas()[k]`, without its lock.
++/// `uma_window_vas()[k]`, without its lock (None when unmaterialized / 0).
+ pub(super) fn uma_window_va(k: usize) -> Option<u64> {
+-    (k < UMA_WINDOWS.load(Ordering::Acquire)).then(|| UMA_WINDOW_VAS[k].load(Ordering::Relaxed))
++    (k < UMA_WINDOWS.load(Ordering::Acquire))
++        .then(|| UMA_WINDOW_VAS[k].load(Ordering::Acquire))
++        .filter(|&va| va != 0)
+ }
+ 
+ fn set_uma_windows(bufs: Vec<(usize, u64)>) {
+     UMA_WINDOWS.store(0, Ordering::Release);
+-    for (at, b) in UMA_WINDOW_VAS.iter().zip(&bufs) {
+-        at.store(b.1, Ordering::Relaxed);
++    for (k, at) in UMA_WINDOW_VAS.iter().enumerate() {
++        at.store(bufs.get(k).map_or(0, |b| b.1), Ordering::Release);
+     }
+     UMA_WINDOWS.store(bufs.len().min(UMA_WINDOW_VAS.len()), Ordering::Release);
+     *UMA_BUFFER.lock().unwrap() = bufs;
+ }
+ 
++/// Publish a lazily materialized sparse/view window `k` into `UMA_BUFFER` and `UMA_WINDOW_VAS`.
++/// Returns `false` if slot `k` is out of range or already populated (caller releases `buf_raw`).
++pub(super) fn set_uma_window(k: usize, buf_raw: usize, va: u64) -> bool {
++    let mut guard = UMA_BUFFER.lock().unwrap();
++    let Some(slot) = guard.get_mut(k) else { return false };
++    if slot.0 != 0 {
++        return false;
++    }
++    *slot = (buf_raw, va);
++    if let Some(at) = UMA_WINDOW_VAS.get(k) {
++        at.store(va, Ordering::Release);
++    }
++    true
++}
++
+ /// The window buffer holding `len` bytes at UMA address `p`, and their offset in it. Not for a
+ /// view window: what the lists' memory operations write is read back to the CPU at its own
+ /// address (`sparse::readback_after_execute`), and a GPU view has no CPU memory there.
+@@ -537,7 +554,11 @@ pub(super) fn uma_window_buffer(p: usize, len: usize) -> Option<(usize, u64)> {
+     if p - base + len > size {
+         return None;
+     }
+-    Some((UMA_BUFFER.lock().ok()?.get(k)?.0, (p - base) as u64))
++    let mut raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
++    if raw == 0 && u.is_sparse_window(k) && u.is_title_address(p) && unsafe { super::sparse::ensure_window(k) } {
++        raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
++    }
++    (raw != 0).then_some((raw, (p - base) as u64))
+ }
+ 
+ /// `uma_window_buffer`, and a view window's buffer too: for a caller that hands the range to
+@@ -550,14 +571,23 @@ pub(super) fn uma_window_buffer_gpu(p: usize, len: usize) -> Option<(usize, u64)
+     if p - base + len > size {
+         return None;
+     }
+-    Some((UMA_BUFFER.lock().ok()?.get(k)?.0, (p - base) as u64))
++    let mut raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
++    if raw == 0 && (u.is_sparse_window(k) || u.is_view_window(k)) && u.is_title_address(p) && unsafe { super::sparse::ensure_window(k) } {
++        raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
++    }
++    (raw != 0).then_some((raw, (p - base) as u64))
+ }
+ 
+ /// GPU virtual address of a UMA address (None: not in UMA or not open on the GPU).
+ pub fn uma_va_of(p: usize) -> Option<u64> {
+     let u = crate::gpu::uma::get()?;
+     let k = u.window_of(p)?;
+-    Some(uma_window_va(k)? + (p - u.window(k).0) as u64)
++    let w = uma_window_va(k).or_else(|| {
++        ((u.is_sparse_window(k) || u.is_view_window(k)) && u.is_title_address(p) && unsafe { super::sparse::ensure_window(k) })
++            .then(|| uma_window_va(k))
++            .flatten()
++    })?;
++    Some(w + (p - u.window(k).0) as u64)
+ }
+ 
+ /// What the start-up check of the coherent UMA windows found (`check_uma_import`): empty – not
+@@ -788,7 +818,17 @@ unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
+     }
+     // shaders take the windows from the shared descriptor heap (`pso::heap_windows`)
+     if n > 1 && crate::gpu::recomp::pso::heap_windows() {
+-        let views: Vec<(usize, usize)> = bufs.iter().enumerate().map(|(k, b)| (b.0, u.window(k).1)).collect();
++        let views: Vec<(usize, usize)> = bufs
++            .iter()
++            .enumerate()
++            .map(|(k, b)| {
++                if b.0 == 0 && super::sparse::is_lazy_window(u, k) {
++                    (0, 0)
++                } else {
++                    (b.0, u.window(k).1)
++                }
++            })
++            .collect();
+         if super::console_heap::set_window_views(device, &views) {
+             crate::xlog_info!("D3D12.X: memory windows from the shared descriptor heap (no per-access switch)");
+         }
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index cae13913..6dcf451e 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -3392,37 +3392,224 @@ pub unsafe fn shadow_window(dev: &ID3D12Device, base: usize, size: usize, buf: &
+     true
+ }
+ 
++/// Serializes on-demand creation of deferred sparse/view window buffers so concurrent threads
++/// never create two reserved resources for the same window index.
++static WINDOW_CREATE: Mutex<()> = Mutex::new(());
++/// Bitmask of window indices (`0..MAX_HEAP_WINDOWS`) whose on-demand `CreateReservedResource`
++/// failed on the current device, cleared by `init`.
++static WINDOW_FAILED: AtomicU32 = AtomicU32::new(0);
++
++fn parse_lazy_windows(env: Option<&str>, under_wine: bool) -> bool {
++    match env.map(str::trim) {
++        Some("0") | Some("false") | Some("off") => false,
++        Some("1") | Some("true") | Some("on") => true,
++        _ => under_wine,
++    }
++}
++
++/// Whether upper sparse windows (`k > 0`) and GPU-view windows are created lazily on first use
++/// instead of eagerly during `init`. Defaults to on under Wine (on PS5 RADV each 4 GiB sparse
++/// buffer creates 2048 non-coalescable 2 MiB `sceKernelMapDirectMemory` zero-block mappings, so
++/// creating 9 × 4 GiB eagerly overflows the kernel's direct-memory map limit before the title loads).
++pub(super) fn lazy_windows() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| parse_lazy_windows(std::env::var("XCL_SPARSE_LAZY_WINDOWS").ok().as_deref(), crate::util::under_wine()))
++}
++
++/// True when window `k` is a sparse/view window deferred until first use. Window 0 is always eager.
++pub(super) fn is_lazy_window(u: &crate::gpu::uma::Uma, k: usize) -> bool {
++    is_lazy_window_with(u, k, lazy_windows())
++}
++
++fn is_lazy_window_with(u: &crate::gpu::uma::Uma, k: usize, lazy: bool) -> bool {
++    lazy && (u.is_view_window(k) || (k > 0 && u.is_sparse_window(k)))
++}
++
++fn managed_window_mask_for_range(u: &crate::gpu::uma::Uma, a: usize, n: usize) -> u32 {
++    if n == 0 {
++        return 0;
++    }
++    let end = a.saturating_add(n);
++    let mut mask = 0u32;
++    for k in 0..u.shader_windows().min(crate::gpu::uma::MAX_HEAP_WINDOWS) {
++        if !u.is_sparse_window(k) && !u.is_view_window(k) {
++            continue;
++        }
++        let (base, size) = u.window(k);
++        if a < base.saturating_add(size) && end > base {
++            mask |= 1u32 << k;
++        }
++    }
++    mask
++}
++
++unsafe fn create_window_resource(dev: &ID3D12Device, u: &crate::gpu::uma::Uma, k: usize) -> windows::core::Result<ID3D12Resource> {
++    let (_, size) = u.window(k);
++    let mut r: Option<ID3D12Resource> = None;
++    dev.CreateReservedResource(&buffer_desc(size as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut r)?;
++    let r = r.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
++    // (a name for what a device removal reports about an address, `real::log_device_removed`)
++    let _ = r.SetName(&windows::core::HSTRING::from(format!("xcl memory window {k}{}", if u.is_view_window(k) { " (GPU views)" } else { "" })));
++    Ok(r)
++}
++
++/// Ensure sparse/view window `k` has a live D3D12 reserved buffer in `State::windows`, `UMA_BUFFER`,
++/// and the shared descriptor heap. Fast path when already materialized is a single atomic load.
++/// Must not be called while holding `STATE`.
++pub(super) unsafe fn ensure_window(k: usize) -> bool {
++    if k >= crate::gpu::uma::MAX_HEAP_WINDOWS {
++        return false;
++    }
++    if super::real::uma_window_va(k).is_some() {
++        return true;
++    }
++    let bit = 1u32 << k;
++    if (WINDOW_FAILED.load(Ordering::Acquire) & bit) != 0 {
++        return false;
++    }
++    let Some(u) = crate::gpu::uma::get() else { return false };
++    if !u.is_sparse_window(k) && !u.is_view_window(k) {
++        return false;
++    }
++    let (base, size) = u.window(k);
++    let _guard = WINDOW_CREATE.lock().unwrap();
++    if super::real::uma_window_va(k).is_some() {
++        return true;
++    }
++    if (WINDOW_FAILED.load(Ordering::Acquire) & bit) != 0 {
++        return false;
++    }
++    let dev = {
++        let g = lock_state();
++        let Some(s) = g.as_ref() else { return false };
++        if s.window_index(base).is_some() {
++            return true;
++        }
++        s.dev.clone()
++    };
++    let r = match create_window_resource(&dev, u, k) {
++        Ok(r) => r,
++        Err(e) => {
++            WINDOW_FAILED.fetch_or(bit, Ordering::AcqRel);
++            crate::xlog_warn!("sparse window {k} (on demand): CreateReservedResource: {e}");
++            return false;
++        }
++    };
++    let installed = {
++        let mut g = lock_state();
++        match g.as_mut() {
++            Some(s) if s.dev.as_raw() == dev.as_raw() => {
++                if s.window_index(base).is_some() {
++                    return true;
++                }
++                if s.poison.is_some() {
++                    let tiles = size.div_ceil(TILE) as u32;
++                    s.poison_all(&r, tiles);
++                    s.refresh_poison();
++                }
++                s.windows.push((base, r.clone()));
++                true
++            }
++            _ => false,
++        }
++    };
++    if !installed {
++        return false;
++    }
++    let gpu_va = r.GetGPUVirtualAddress();
++    let buf_raw = r.into_raw() as usize;
++    super::console_heap::set_window_view(k, buf_raw, size);
++    if !super::real::set_uma_window(k, buf_raw, gpu_va) {
++        drop(ID3D12Resource::from_raw(buf_raw as *mut c_void));
++    }
++    crate::xlog_info!(
++        "D3D12.X: materialized {} window {k} on demand at VA {gpu_va:#x}",
++        if u.is_view_window(k) { "GPU-view" } else { "sparse" }
++    );
++    true
++}
++
++unsafe fn materialize_window_mask(mut mask: u32) {
++    while mask != 0 {
++        let k = mask.trailing_zeros() as usize;
++        mask &= mask - 1;
++        let _ = ensure_window(k);
++    }
++}
++
++unsafe fn ensure_windows_in_range(a: usize, n: usize) {
++    if n == 0 || !lazy_windows() {
++        return;
++    }
++    let Some(u) = crate::gpu::uma::get() else { return };
++    let mut mask = managed_window_mask_for_range(u, a, n);
++    let failed = WINDOW_FAILED.load(Ordering::Acquire);
++    mask &= !failed;
++    while mask != 0 {
++        let k = mask.trailing_zeros() as usize;
++        mask &= mask - 1;
++        if super::real::uma_window_va(k).is_none() {
++            let _ = ensure_window(k);
++        }
++    }
++}
++
+ /// The sparse windows' buffers on `dev`: `(window_index, buffer_raw, gpu_va)` for each
+ /// sparse window in `gpu::uma` and each view window, made the same way (empty: no sparse
+ /// windows). Nothing of a view window is mapped here: its tiles get video memory when asked for.
+ pub unsafe fn init(dev: &ID3D12Device) -> Vec<(usize, usize, u64)> {
+     let Some(u) = crate::gpu::uma::get() else { return Vec::new() };
+-    let mut out = Vec::new();
+-    let mut windows = Vec::new();
++    let lazy = lazy_windows();
++    let early_mask = if lazy {
++        let early = EARLY.lock().unwrap();
++        early.iter().fold(0u32, |m, (&a, &b)| m | managed_window_mask_for_range(u, a, b.saturating_sub(a)))
++    } else {
++        0
++    };
++    let mut any_managed = false;
++    let mut deferred_sparse = 0usize;
++    let mut deferred_views = 0usize;
++    let mut created: Vec<(usize, usize, ID3D12Resource)> = Vec::new();
+     for k in 0..u.shader_windows() {
+         if !u.is_sparse_window(k) && !u.is_view_window(k) {
+             continue;
+         }
+-        let (base, size) = u.window(k);
+-        let mut r: Option<ID3D12Resource> = None;
+-        if let Err(e) = dev.CreateReservedResource(&buffer_desc(size as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut r) {
+-            crate::xlog_warn!("sparse window {k}: CreateReservedResource: {e}");
+-            return Vec::new();
++        any_managed = true;
++        if is_lazy_window_with(u, k, lazy) && (early_mask & (1u32 << k)) == 0 {
++            if u.is_view_window(k) {
++                deferred_views += 1;
++            } else {
++                deferred_sparse += 1;
++            }
++            continue;
+         }
+-        let Some(r) = r else { return Vec::new() };
+-        // (a name for what a device removal reports about an address, `real::log_device_removed`)
+-        let _ = r.SetName(&windows::core::HSTRING::from(format!("xcl memory window {k}{}", if u.is_view_window(k) { " (GPU views)" } else { "" })));
+-        out.push((k, r.clone().into_raw() as usize, r.GetGPUVirtualAddress()));
+-        windows.push((base, r));
++        let (base, _) = u.window(k);
++        let r = match create_window_resource(dev, u, k) {
++            Ok(r) => r,
++            Err(e) => {
++                crate::xlog_warn!("sparse window {k}: CreateReservedResource: {e}");
++                // `created` drops here and releases every COM resource created so far.
++                return Vec::new();
++            }
++        };
++        created.push((k, base, r));
+     }
+-    if out.is_empty() {
+-        return out;
++    if !any_managed {
++        return Vec::new();
+     }
++    let windows: Vec<(usize, ID3D12Resource)> = created.iter().map(|(_, base, r)| (*base, r.clone())).collect();
+     let made = new_state(dev, windows);
+     match made {
+         Ok(mut s) => {
+-            let views = out.iter().filter(|w| u.is_view_window(w.0)).count();
+-            crate::xlog_info!("D3D12.X: {} sparse window(s) for the title's own memory and {views} for GPU views of it (tiled buffers on video memory)", out.len() - views);
++            let views = created.iter().filter(|w| u.is_view_window(w.0)).count();
++            if deferred_sparse + deferred_views > 0 {
++                crate::xlog_info!(
++                    "D3D12.X: {} sparse window(s) for the title's own memory and {views} for GPU views of it (tiled buffers on video memory; {deferred_sparse} sparse + {deferred_views} view window(s) deferred until first use)",
++                    created.len() - views
++                );
++            } else {
++                crate::xlog_info!("D3D12.X: {} sparse window(s) for the title's own memory and {views} for GPU views of it (tiled buffers on video memory)", created.len() - views);
++            }
+             let sw = view_switches();
+             if let Some(pattern) = sw.poison {
+                 s.poison_windows(pattern);
+@@ -3448,6 +3635,7 @@ pub unsafe fn init(dev: &ID3D12Device) -> Vec<(usize, usize, u64)> {
+             let old_queue = QUEUE.lock().unwrap().replace(s.queue.clone());
+             let _old_rb = READBACKS.lock().unwrap().replace(Arc::clone(&s.readbacks));
+             let mut state = STATE.lock().unwrap();
++            WINDOW_FAILED.store(0, Ordering::Release);
+             let old = state.replace(s);
+             let s = state.as_mut().unwrap();
+             for (a, b) in std::mem::take(&mut *EARLY.lock().unwrap()) {
+@@ -3468,7 +3656,13 @@ pub unsafe fn init(dev: &ID3D12Device) -> Vec<(usize, usize, u64)> {
+                 drop(old);
+             }
+             drop(old_queue);
+-            out
++            created
++                .into_iter()
++                .map(|(k, _, r)| {
++                    let va = r.GetGPUVirtualAddress();
++                    (k, r.into_raw() as usize, va)
++                })
++                .collect()
+         }
+         Err(e) => {
+             crate::xlog_warn!("sparse windows: {e}");
+@@ -3483,6 +3677,48 @@ impl State {
+         self.windows.iter().position(|(b, _)| a >= *b && a < *b + crate::gpu::uma::WINDOW)
+     }
+ 
++    /// Bitmask of deferred sparse/view windows referenced by this submit's pending GPU-view asks,
++    /// remaps, or write asks that are not yet materialized in `self.windows` (and have not failed).
++    /// View tiles are only counted when backed by a mapped CPU page (`Under::Cpu`).
++    fn missing_lazy_windows(&self, write_asks: &[(usize, usize)]) -> u32 {
++        let Some(u) = crate::gpu::uma::get() else { return 0 };
++        let failed = WINDOW_FAILED.load(Ordering::Acquire);
++        let mut mask = 0u32;
++        for &g in self.asks.iter().take(MIRROR_ASKS_MAX) {
++            if self.mapped.contains_key(&g) || self.mirror_src.contains_key(&g) || self.window_index(g).is_some() {
++                continue;
++            }
++            if let Some(k) = u.window_of(g).filter(|&k| k < crate::gpu::uma::MAX_HEAP_WINDOWS && (u.is_sparse_window(k) || u.is_view_window(k))) {
++                let bit = 1u32 << k;
++                if (mask | failed) & bit == 0 && matches!(tile_shows(g), Under::Cpu(_)) {
++                    mask |= bit;
++                }
++            }
++        }
++        for &g in self.remaps.iter().take(MIRROR_ASKS_MAX) {
++            if self.mapped.get(&g).is_some_and(|e| e.src == 0) || self.window_index(g).is_some() {
++                continue;
++            }
++            if let Some(k) = u.window_of(g).filter(|&k| k < crate::gpu::uma::MAX_HEAP_WINDOWS && (u.is_sparse_window(k) || u.is_view_window(k))) {
++                let bit = 1u32 << k;
++                if (mask | failed) & bit == 0 && matches!(tile_shows(g), Under::Cpu(_)) {
++                    mask |= bit;
++                }
++            }
++        }
++        for &(a, n) in write_asks {
++            let mut m = managed_window_mask_for_range(u, a, n) & !(mask | failed);
++            while m != 0 {
++                let k = m.trailing_zeros() as usize;
++                m &= m - 1;
++                if self.window_index(u.window(k).0).is_none() {
++                    mask |= 1u32 << k;
++                }
++            }
++        }
++        mask
++    }
++
+     /// Capture every identity used by unlocked sparse planning while this State is authoritative.
+     /// The returned value owns hashes and mapping metadata; it retains no title-memory borrow.
+     /// (A tile over a CPU view, `TileEntry::src`, is read at its CPU address: its own is no memory.)
+@@ -5648,6 +5884,7 @@ pub unsafe fn committed_with_protection(a: usize, n: usize, writable: bool) {
+         return;
+     }
+     super::title_textures::mark_hot(a, n);
++    ensure_windows_in_range(a, n);
+     let mut g = lock_in_turn(&STATE, &SUBMITS_WAITING);
+     let _held = holding(Holder::Commits);
+     forget_released(&mut g);
+@@ -8123,9 +8360,25 @@ unsafe fn before_execute_locked(
+     if REMAPPING.swap(false, Ordering::AcqRel) {
+         take_remaps(&mut s.remaps, &mut REMAPS.lock().unwrap());
+     }
+-    if WRITE_ASKING.swap(false, Ordering::AcqRel) {
+-        let asks = std::mem::take(&mut *WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()));
+-        s.give_memory(&asks);
++    let write_asks = if WRITE_ASKING.swap(false, Ordering::AcqRel) {
++        std::mem::take(&mut *WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()))
++    } else {
++        Vec::new()
++    };
++    let missing = if lazy_windows() { s.missing_lazy_windows(&write_asks) } else { 0 };
++    if missing != 0 {
++        if !write_asks.is_empty() {
++            WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()).extend(write_asks);
++            WRITE_ASKING.store(true, Ordering::Release);
++        }
++        drop(held);
++        drop(g);
++        drop(observed);
++        materialize_window_mask(missing);
++        continue 'prepare;
++    }
++    if !write_asks.is_empty() {
++        s.give_memory(&write_asks);
+     }
+     let waited = t_lock.elapsed().as_micros() as u64;
+     PHASES[0].fetch_add(waited, Ordering::Relaxed);
+@@ -8205,6 +8458,11 @@ unsafe fn before_execute_locked(
+ /// description): a reserved resource over the window's tiles there, starting at the 64 KiB
+ /// below `va` (returned: its distance from there).
+ pub unsafe fn place_buffer(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, state: u32, riid: *const windows_sys::core::GUID, ppv: *mut *mut c_void) -> Option<(crate::util::HRESULT, usize)> {
++    let start = va & !(TILE - 1);
++    let bytes = desc.Width as usize;
++    if bytes > 0 {
++        ensure_windows_in_range(start, (va - start).saturating_add(bytes));
++    }
+     let _placement = PLACEMENT.lock().unwrap();
+     place_buffer_in(
+         &STATE,
+@@ -13563,4 +13821,129 @@ mod tests {
+             assert_eq!(iso.rb.lock().unwrap().submitting, 0);
+         }
+     }
++
++    #[test]
++    fn lazy_windows_policy_defaults_to_wine_and_honors_override() {
++        assert!(!parse_lazy_windows(None, false));
++        assert!(parse_lazy_windows(None, true));
++        assert!(parse_lazy_windows(Some("1"), false));
++        assert!(parse_lazy_windows(Some("true"), false));
++        assert!(parse_lazy_windows(Some("on"), false));
++        assert!(!parse_lazy_windows(Some("0"), true));
++        assert!(!parse_lazy_windows(Some("false"), true));
++        assert!(!parse_lazy_windows(Some("off"), true));
++        assert!(parse_lazy_windows(Some("invalid"), true));
++        assert!(!parse_lazy_windows(Some("invalid"), false));
++    }
++
++    #[test]
++    fn lazy_windows_keeps_window_zero_eager_and_defers_upper_sparse_and_views() {
++        use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS, VIEW_WINDOWS, WINDOW};
++        let u = Uma::for_runtime_windows(64 << 20, 64 << 20, MAX_HEAP_WINDOWS).expect("16-window UMA");
++        assert!(u.is_sparse_window(0));
++        assert!(!is_lazy_window_with(&u, 0, true), "window 0 must stay eager");
++        assert!(!is_lazy_window_with(&u, 0, false));
++        let mut deferred_sparse = 0usize;
++        let mut deferred_views = 0usize;
++        for k in 0..u.shader_windows() {
++            assert!(!is_lazy_window_with(&u, k, false));
++            if k > 0 && u.is_sparse_window(k) {
++                assert!(is_lazy_window_with(&u, k, true), "upper sparse window {k} should be lazy");
++                deferred_sparse += 1;
++            } else if u.is_view_window(k) {
++                assert!(is_lazy_window_with(&u, k, true), "view window {k} should be lazy");
++                deferred_views += 1;
++            } else {
++                assert!(!is_lazy_window_with(&u, k, true), "non-sparse/view window {k} must not be lazy");
++            }
++        }
++        assert_eq!(deferred_sparse, 2);
++        assert_eq!(deferred_views, VIEW_WINDOWS);
++
++        // Range crossing sparse window 1 -> sparse window 2 -> committed window 3 -> view window 4
++        let w1_base = u.window(1).0;
++        let mask = managed_window_mask_for_range(&u, w1_base + WINDOW - 0x10000, 2 * WINDOW + 0x20000);
++        assert_eq!(mask, (1u32 << 1) | (1u32 << 2) | (1u32 << 4));
++        assert_eq!(managed_window_mask_for_range(&u, w1_base, 0), 0);
++    }
++
++    #[test]
++    fn init_releases_created_resources_when_a_later_window_fails() {
++        const CHILD: &str = "XCL_TEST_SPARSE_INIT_NO_LEAK_CHILD";
++        if std::env::var_os(CHILD).is_none() {
++            let output = std::process::Command::new(std::env::current_exe().unwrap())
++                .args(["--exact", "hle::d3d12x::sparse::tests::init_releases_created_resources_when_a_later_window_fails", "--nocapture"])
++                .env(CHILD, "1")
++                .env("XCL_SPARSE_LAZY_WINDOWS", "0")
++                .env("XCL_UMA_MB", "64")
++                .env("XCL_COHERENT_MB", "64")
++                .output()
++                .unwrap();
++            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
++            return;
++        }
++        use std::sync::atomic::AtomicI32;
++        static REFS: AtomicI32 = AtomicI32::new(0);
++        static CALLS: AtomicU32 = AtomicU32::new(0);
++        #[repr(C)]
++        struct FakeObj {
++            vt: *const usize,
++        }
++        unsafe extern "system" fn dev_add_ref(_this: *mut c_void) -> u32 { 1 }
++        unsafe extern "system" fn dev_release(_this: *mut c_void) -> u32 { 1 }
++        unsafe extern "system" fn res_add_ref(_this: *mut c_void) -> u32 {
++            (REFS.fetch_add(1, Ordering::SeqCst) + 1) as u32
++        }
++        unsafe extern "system" fn res_release(_this: *mut c_void) -> u32 {
++            (REFS.fetch_sub(1, Ordering::SeqCst) - 1).max(0) as u32
++        }
++        unsafe extern "system" fn res_set_name(_this: *mut c_void, _name: *const u16) -> windows::core::HRESULT {
++            windows::core::HRESULT(0)
++        }
++        unsafe extern "system" fn res_get_va(_this: *mut c_void) -> u64 {
++            0x40_0000_0000
++        }
++        static mut FAKE_RES: FakeObj = FakeObj { vt: std::ptr::null() };
++        unsafe extern "system" fn create_reserved(
++            _this: *mut c_void,
++            _desc: *const D3D12_RESOURCE_DESC,
++            _state: D3D12_RESOURCE_STATES,
++            _clear: *const D3D12_CLEAR_VALUE,
++            _riid: *const windows::core::GUID,
++            out: *mut *mut c_void,
++        ) -> windows::core::HRESULT {
++            let n = CALLS.fetch_add(1, Ordering::SeqCst);
++            if n == 0 {
++                REFS.fetch_add(1, Ordering::SeqCst);
++                *out = &raw mut FAKE_RES as *mut c_void;
++                windows::core::HRESULT(0)
++            } else {
++                *out = std::ptr::null_mut();
++                windows::Win32::Foundation::E_OUTOFMEMORY
++            }
++        }
++        // ID3D12Device vtable: 1=AddRef, 2=Release, 30=CreateReservedResource
++        let mut dev_vt = [0usize; 40];
++        dev_vt[1] = dev_add_ref as usize;
++        dev_vt[2] = dev_release as usize;
++        dev_vt[30] = create_reserved as usize;
++        // ID3D12Resource vtable: 1=AddRef, 2=Release, 6=SetName, 11=GetGPUVirtualAddress
++        let mut res_vt = [0usize; 16];
++        res_vt[1] = res_add_ref as usize;
++        res_vt[2] = res_release as usize;
++        res_vt[6] = res_set_name as usize;
++        res_vt[11] = res_get_va as usize;
++        let mut fake_dev = FakeObj { vt: dev_vt.as_ptr() };
++        unsafe {
++            FAKE_RES.vt = res_vt.as_ptr();
++            // Ensure global UMA is initialized with at least 2 sparse windows.
++            assert!(crate::gpu::uma::get().is_some(), "UMA init");
++            let dev = ID3D12Device::from_raw(&mut fake_dev as *mut _ as *mut c_void);
++            let out = init(&dev);
++            assert!(out.is_empty(), "init must fail when window 1 returns E_OUTOFMEMORY");
++            assert_eq!(CALLS.load(Ordering::SeqCst), 2, "window 0 succeeded and window 1 failed");
++            assert_eq!(REFS.load(Ordering::SeqCst), 0, "window 0 resource must be released without leaking");
++            std::mem::forget(dev);
++        }
++    }
+ }
