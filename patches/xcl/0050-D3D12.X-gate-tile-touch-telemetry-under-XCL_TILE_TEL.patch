@@ -1,4 +1,4 @@
-From c9839bc706dc36ffbdb7d34a7fa7d734d36af5ca Mon Sep 17 00:00:00 2001
+From 6d18e178562cf7b0aa1e5696401e7eb6e01f2069 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 11:40:26 +0100
 Subject: [PATCH 50/51] D3D12.X: gate tile/touch telemetry under
@@ -14,8 +14,8 @@ Move 0049's heavy per-operation sparse GPU-write and placed-texture touch teleme
  crates/xcl/src/hle/d3d12x/memory_report.rs |  7 ++++
  crates/xcl/src/hle/d3d12x/real.rs          |  6 ++--
  crates/xcl/src/hle/d3d12x/sparse.rs        | 37 +++++++++++-----------
- crates/xcl/src/hle/d3d12x/vram.rs          |  8 ++---
- 5 files changed, 43 insertions(+), 33 deletions(-)
+ crates/xcl/src/hle/d3d12x/vram.rs          | 20 ++++++++----
+ 5 files changed, 52 insertions(+), 36 deletions(-)
 
 diff --git a/crates/xcl/src/hle/d3d12x/list_x.rs b/crates/xcl/src/hle/d3d12x/list_x.rs
 index 4b76cf41..753feb64 100644
@@ -255,9 +255,18 @@ index 0115696a..d56d8e20 100644
      }
  }
 diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
-index 7cc414f9..6bbaf375 100644
+index 7cc414f9..41f81cf1 100644
 --- a/crates/xcl/src/hle/d3d12x/vram.rs
 +++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -3259,7 +3259,7 @@ fn forget_pages(resource: usize, held: bool) -> Option<RecycleInfo> {
+             LEVEL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+             LEVEL_STATS[1].fetch_sub(t.total as u64, std::sync::atomic::Ordering::Relaxed);
+             LEVEL_STATS[2].fetch_sub(mapped, std::sync::atomic::Ordering::Relaxed);
+-            if super::memory_report::enabled() {
++            if super::memory_report::tile_telemetry_enabled() {
+                 DESTROYED_LAZY_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                 if mapped == 0 {
+                     DESTROYED_LAZY_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 @@ -3973,9 +3973,9 @@ impl LazyBreakdown {
      }
  }
@@ -270,7 +279,29 @@ index 7cc414f9..6bbaf375 100644
          return None;
      }
      let mut b = LazyBreakdown::default();
-@@ -4191,9 +4191,9 @@ pub(super) fn note_srv(resource: usize, desc: Option<&D3D12_SHADER_RESOURCE_VIEW
+@@ -4171,14 +4171,20 @@ pub(super) fn mapped_level_tiles(resource: usize) -> Option<u64> {
+ }
+ 
+ /// Record which mip levels of placed sampled texture `resource` an SRV can sample.
++/// Runs under `XCL_ACTIVITY=1` to maintain `TEXEL_STATS` (`sampled texels`), while the
++/// `TOUCH_SRV` bit used by `lazy sampled breakdown` is gated on `XCL_TILE_TELEMETRY=1`
++/// alongside `note_touch`.
+ pub(super) fn note_srv(resource: usize, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) {
+     if !super::memory_report::enabled() || resource == 0 || !is_placed_texture(resource) {
+         return;
+     }
++    let record_touch = super::memory_report::tile_telemetry_enabled();
+     let mut g = PAGES.lock().unwrap();
+     for pages in g.values_mut().flatten() {
+         let Some(t) = pages.targets.get_mut(&resource) else { continue };
+-        t.touch_mask |= TOUCH_SRV;
++        if record_touch {
++            t.touch_mask |= TOUCH_SRV;
++        }
+         let Some(tm) = t.texels.as_mut() else { return };
+         let (first_srv, added) = tm.record_srv(desc);
+         if first_srv {
+@@ -4191,9 +4197,9 @@ pub(super) fn note_srv(resource: usize, desc: Option<&D3D12_SHADER_RESOURCE_VIEW
      }
  }
  
@@ -282,3 +313,15 @@ index 7cc414f9..6bbaf375 100644
          return;
      }
      let mut g = PAGES.lock().unwrap();
+@@ -4205,7 +4211,7 @@ pub(super) fn note_touch(resource: usize, bits: u8) {
+     }
+ }
+ 
+-/// Title VA and byte span of a placed `vram` texture (used by `XCL_ACTIVITY=1` GPU-write telemetry).
++/// Title VA and byte span of a placed `vram` texture (used by `XCL_TILE_TELEMETRY=1` GPU-write telemetry).
+ pub(super) fn target_va_bytes(resource: usize) -> Option<(usize, usize)> {
+     if resource == 0 || !is_placed_texture(resource) {
+         return None;
+-- 
+2.48.1.windows.1
+

@@ -1,4 +1,4 @@
-From 538e2da749eb1aac2f86164856f5c4d1b9c3d056 Mon Sep 17 00:00:00 2001
+From 1ab78d4b39eeaedda94814f45f754928c5cef387 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 11:52:18 +0100
 Subject: [PATCH 51/51] kernelx,D3D12.X: add memory-query telemetry and
@@ -9,21 +9,21 @@ Add pure diagnostic telemetry (zero behavior change) to measure title memory-sta
 1. Memory-query telemetry (kernelx.rs, resolver.rs, host.rs):
    - Track lock-free atomic call counts and last returned values (total, avail, used, flags) for TitleMemoryStatus, JobTitleMemoryStatus, and XMemGetWorkingSetStatistics.
    - Log the caller return chain (module+offset) and returned values on the first call to each API, and emit a host.rs summary line only when any counter changes.
-   - Log at import-resolution time when any title module imports GlobalMemoryStatusEx, GlobalMemoryStatus, K32GetProcessMemoryInfo, or GetProcessMemoryInfo.
+   - Log at import-resolution time AND on dynamic GetProcAddress lookups (capped, with caller stack) when any title module resolves GlobalMemoryStatusEx, GlobalMemoryStatus, K32GetProcessMemoryInfo, or GetProcessMemoryInfo.
 
 2. Committed sampled texture histogram (title_textures.rs, vram.rs, device_x.rs, host.rs):
-   - Classify why each committed sampled texture skipped reserved/lazy Pages (below-threshold, non-2d-array, target-flags, lazy-cap, fallback).
-   - Emit a live count + MB histogram every 10 s in host.rs across five size buckets (<64K, 64-128K, 128-256K, 256-512K, >=512K) and all five reason buckets.
+   - Classify why each committed sampled texture skipped reserved/lazy Pages into distinct reasons: below-threshold, non-2d-array, target-flags, lazy-not-allowed, no-zero-heap, lazy-cap, and fallback.
+   - Emit a live count + MB histogram every 10 s in host.rs across five console-size buckets (<64K, 64-128K, 128-256K, 256-512K, >=512K, summing PC VRAM bytes alongside total console bytes) and all seven reason buckets.
 
-Includes unit tests for import matching, memory-query counters, skip-reason classification, and histogram formatting.
+Includes unit tests for import and GetProcAddress matching, memory-query counters, skip-reason classification, and histogram formatting.
 ---
  crates/xcl/src/hle/d3d12x/device_x.rs       |  12 +-
- crates/xcl/src/hle/d3d12x/title_textures.rs | 168 ++++++++++++++++-
- crates/xcl/src/hle/d3d12x/vram.rs           | 139 ++++++++++++--
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 193 ++++++++++++++++++-
+ crates/xcl/src/hle/d3d12x/vram.rs           | 149 +++++++++++++--
  crates/xcl/src/hle/kernelx.rs               | 199 +++++++++++++++++++-
  crates/xcl/src/host.rs                      |  13 ++
- crates/xcl/src/resolver.rs                  |  25 +++
- 6 files changed, 524 insertions(+), 32 deletions(-)
+ crates/xcl/src/resolver.rs                  |  79 ++++++++
+ 6 files changed, 613 insertions(+), 32 deletions(-)
 
 diff --git a/crates/xcl/src/hle/d3d12x/device_x.rs b/crates/xcl/src/hle/d3d12x/device_x.rs
 index 8ce3681d..3118f208 100644
@@ -68,10 +68,10 @@ index 8ce3681d..3118f208 100644
                  real::note_title_address(*ppv as usize, va as usize);
                  super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
 diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
-index 42050455..fb11f927 100644
+index 42050455..a8bf22b2 100644
 --- a/crates/xcl/src/hle/d3d12x/title_textures.rs
 +++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
-@@ -82,10 +82,85 @@ struct GpuWriter {
+@@ -82,10 +82,103 @@ struct GpuWriter {
      queue: WriterQueueId,
  }
  
@@ -84,46 +84,61 @@ index 42050455..fb11f927 100644
 +    BelowThreshold = 1,
 +    Non2dArray = 2,
 +    TargetFlags = 3,
-+    LazyCap = 4,
-+    Fallback = 5,
++    LazyNotAllowed = 4,
++    NoZeroHeap = 5,
++    LazyCap = 6,
++    Fallback = 7,
 +}
 +
 +#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 +pub(super) struct CommittedHistogram {
 +    pub live_count: usize,
++    /// Total PC D3D12 allocation bytes across live committed sampled textures.
 +    pub live_bytes: u64,
-+    /// Size buckets: [<64K, 64-128K, 128-256K, 256-512K, >=512K] as (count, bytes).
++    /// Total console layout bytes across live committed sampled textures (`xg::Texture::size()`).
++    pub live_console_bytes: u64,
++    /// Console-size buckets: [<64K, 64-128K, 128-256K, 256-512K, >=512K] as (count, pc_bytes).
++    /// Bucketed by console size because PC committed textures are always >=64 KiB aligned, while
++    /// lazy-page threshold checks compare console bytes; summed bytes reflect actual PC VRAM cost.
 +    pub sizes: [(usize, u64); 5],
-+    /// Reason buckets: [below-threshold, non-2d-array, target-flags, lazy-cap, fallback] as (count, bytes).
-+    pub reasons: [(usize, u64); 5],
++    /// Reason buckets: [below-threshold, non-2d-array, target-flags, lazy-not-allowed, no-zero-heap, lazy-cap, fallback] as (count, pc_bytes).
++    pub reasons: [(usize, u64); 7],
 +}
 +
 +impl CommittedHistogram {
-+    fn record(&mut self, bytes: u64, reason: CommittedReason) {
++    fn record(&mut self, pc_bytes: u64, console_bytes: u64, reason: CommittedReason) {
++        let bucket_bytes = if console_bytes == 0 || console_bytes == u64::MAX {
++            pc_bytes
++        } else {
++            console_bytes
++        };
 +        self.live_count = self.live_count.saturating_add(1);
-+        self.live_bytes = self.live_bytes.saturating_add(bytes);
-+        let size_idx = if bytes < 64 << 10 {
++        self.live_bytes = self.live_bytes.saturating_add(pc_bytes);
++        self.live_console_bytes = self.live_console_bytes.saturating_add(bucket_bytes);
++        let size_idx = if bucket_bytes < 64 << 10 {
 +            0
-+        } else if bytes < 128 << 10 {
++        } else if bucket_bytes < 128 << 10 {
 +            1
-+        } else if bytes < 256 << 10 {
++        } else if bucket_bytes < 256 << 10 {
 +            2
-+        } else if bytes < 512 << 10 {
++        } else if bucket_bytes < 512 << 10 {
 +            3
 +        } else {
 +            4
 +        };
 +        self.sizes[size_idx].0 = self.sizes[size_idx].0.saturating_add(1);
-+        self.sizes[size_idx].1 = self.sizes[size_idx].1.saturating_add(bytes);
++        self.sizes[size_idx].1 = self.sizes[size_idx].1.saturating_add(pc_bytes);
 +        let reason_idx = match reason {
 +            CommittedReason::BelowThreshold => 0,
 +            CommittedReason::Non2dArray => 1,
 +            CommittedReason::TargetFlags => 2,
-+            CommittedReason::LazyCap => 3,
-+            CommittedReason::Fallback | CommittedReason::None => 4,
++            CommittedReason::LazyNotAllowed => 3,
++            CommittedReason::NoZeroHeap => 4,
++            CommittedReason::LazyCap => 5,
++            CommittedReason::Fallback | CommittedReason::None => 6,
 +        };
 +        self.reasons[reason_idx].0 = self.reasons[reason_idx].0.saturating_add(1);
-+        self.reasons[reason_idx].1 = self.reasons[reason_idx].1.saturating_add(bytes);
++        self.reasons[reason_idx].1 = self.reasons[reason_idx].1.saturating_add(pc_bytes);
 +    }
 +
 +    fn format_line(&self) -> String {
@@ -131,9 +146,10 @@ index 42050455..fb11f927 100644
 +        let s = self.sizes;
 +        let r = self.reasons;
 +        format!(
-+            "committed sampled histogram: live {} ({} MB); sizes: <64K {} ({} MB), 64-128K {} ({} MB), 128-256K {} ({} MB), 256-512K {} ({} MB), >=512K {} ({} MB); reasons: below-threshold {} ({} MB), non-2d-array {} ({} MB), target-flags {} ({} MB), lazy-cap {} ({} MB), fallback {} ({} MB)",
++            "committed sampled histogram: live {} (pc {} MB, console {} MB); console-sizes (pc MB): <64K {} ({} MB), 64-128K {} ({} MB), 128-256K {} ({} MB), 256-512K {} ({} MB), >=512K {} ({} MB); reasons (pc MB): below-threshold {} ({} MB), non-2d-array {} ({} MB), target-flags {} ({} MB), lazy-not-allowed {} ({} MB), no-zero-heap {} ({} MB), lazy-cap {} ({} MB), fallback {} ({} MB)",
 +            self.live_count,
 +            mb(self.live_bytes),
++            mb(self.live_console_bytes),
 +            s[0].0, mb(s[0].1),
 +            s[1].0, mb(s[1].1),
 +            s[2].0, mb(s[2].1),
@@ -144,6 +160,8 @@ index 42050455..fb11f927 100644
 +            r[2].0, mb(r[2].1),
 +            r[3].0, mb(r[3].1),
 +            r[4].0, mb(r[4].1),
++            r[5].0, mb(r[5].1),
++            r[6].0, mb(r[6].1),
 +        )
 +    }
 +}
@@ -157,7 +175,7 @@ index 42050455..fb11f927 100644
      /// the title's address of the texture
      va: usize,
      /// where its bytes are read and its CPU writes watched: `va`, or – for a texture in a GPU
-@@ -454,6 +529,16 @@ impl Table {
+@@ -454,6 +547,16 @@ impl Table {
              .fold((0usize, 0u64), |(n, bytes), e| (n.saturating_add(1), bytes.saturating_add(e.committed_bytes)))
      }
  
@@ -165,7 +183,7 @@ index 42050455..fb11f927 100644
 +        let mut h = CommittedHistogram::default();
 +        for e in self.by_res.values().chain(self.shadowed.values()) {
 +            if e.device == device && !e.placed && e.committed_bytes > 0 {
-+                h.record(e.committed_bytes, e.committed_reason);
++                h.record(e.committed_bytes, e.tex.size(), e.committed_reason);
 +            }
 +        }
 +        h
@@ -174,7 +192,7 @@ index 42050455..fb11f927 100644
      fn overlapping(&self, va: usize, len: usize) -> Vec<(usize, usize)> {
          self.active_overlaps(va, va.saturating_add(len)).into_iter().take(4).map(|(ova, ores, _)| (ores, ova)).collect()
      }
-@@ -503,6 +588,19 @@ pub(super) fn committed_bytes_for(device: usize) -> (usize, u64) {
+@@ -503,6 +606,19 @@ pub(super) fn committed_bytes_for(device: usize) -> (usize, u64) {
      TEXTURES.lock().unwrap().committed_bytes_for(device)
  }
  
@@ -194,7 +212,7 @@ index 42050455..fb11f927 100644
  unsafe fn committed_allocation_bytes(device: *mut c_void, resource: *mut c_void, placed: bool, va: usize) -> u64 {
      if placed || !super::memory_report::enabled() { return 0 }
      let Some(dev) = ID3D12Device::from_raw_borrowed(&device) else { return 0 };
-@@ -564,7 +662,20 @@ fn is_small_cpu_filled_target(w: u64, h: u32, samples: u32, flags: u32) -> bool
+@@ -564,7 +680,20 @@ fn is_small_cpu_filled_target(w: u64, h: u32, samples: u32, flags: u32) -> bool
  }
  
  /// A texture the title placed at `va` (its console desc `desc`): kept in step with the memory.
@@ -215,7 +233,7 @@ index 42050455..fb11f927 100644
      // (a new texture object, or the address of an old one again: no stale fingerprint schedule)
      STREAM_RECHECK.lock().unwrap().remove(&(res as usize));
      let tex = xg::Texture::new(desc).map_err(|hr| format!("layout {hr:#x}"))?;
-@@ -614,9 +725,11 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize,
+@@ -614,9 +743,11 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize,
      let in_gpu_view = crate::hle::kernelx::mirrors::source(va).is_some();
      let placed = super::vram::is_placed_texture(res as usize);
      let committed_backed = placed || super::small_tex::is_placed(res as usize);
@@ -228,7 +246,7 @@ index 42050455..fb11f927 100644
          va,
          src,
          in_gpu_view,
-@@ -704,6 +817,7 @@ pub(super) unsafe fn register_gpu_owned(
+@@ -704,6 +835,7 @@ pub(super) unsafe fn register_gpu_owned(
      let e = Entry {
          device: device as usize,
          committed_bytes: 0,
@@ -236,7 +254,7 @@ index 42050455..fb11f927 100644
          va,
          src,
          in_gpu_view: crate::hle::kernelx::mirrors::source(va).is_some(),
-@@ -4959,7 +5073,7 @@ pub(super) mod tests {
+@@ -4959,7 +5091,7 @@ pub(super) mod tests {
              d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
              d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
              let tex = Arc::new(xg::Texture::new(&d).unwrap());
@@ -245,7 +263,7 @@ index 42050455..fb11f927 100644
              assert_eq!(e.src, cpu + 0x2_0000);
              assert!(!recheck_source(&mut e), "nothing changed yet");
              assert_eq!(kernelx::MapTitlePhysicalPages(at as *mut c_void, 1, 0, 4, pages.as_mut_ptr()) as usize, at);
-@@ -5084,7 +5198,7 @@ pub(super) mod tests {
+@@ -5084,7 +5216,7 @@ pub(super) mod tests {
              let res = 0x7E57_0000_5000usize;
              let known: texture_upload::Known = Default::default();
              texture_upload::all_sent(&known, gpu, PAGE);
@@ -254,7 +272,7 @@ index 42050455..fb11f927 100644
              TEXTURES.lock().unwrap().insert(res, e);
              TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
              let state = || TEXTURES.lock().unwrap().by_res.get(&res).map(|e| (e.gpu_written, e.written_call)).unwrap();
-@@ -5501,6 +5615,7 @@ pub(super) mod tests {
+@@ -5501,6 +5633,7 @@ pub(super) mod tests {
          let entry = |tex: &Arc<xg::Texture>| Entry {
              device: 0,
              committed_bytes: 0,
@@ -262,7 +280,7 @@ index 42050455..fb11f927 100644
              va: 0x7E57_1000_0000,
              src: 0x7E57_1000_0000,
              in_gpu_view: false,
-@@ -5669,7 +5784,7 @@ pub(super) mod tests {
+@@ -5669,7 +5802,7 @@ pub(super) mod tests {
          assert_eq!(subresource_count(&tex), 6);
          // fake resource / list keys, never dereferenced: GPU-written, so no refresh uploads it
          let (res, other) = (0x7E57_0000_1000usize, 0x7E57_0000_2000usize);
@@ -271,7 +289,7 @@ index 42050455..fb11f927 100644
          TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
          let states = || TEXTURES.lock().unwrap().by_res.get(&res).unwrap().states.clone();
          let e1 = capture_transitions(&[(res, ALL, SRV), (other, ALL, D3D12_RESOURCE_STATE_RENDER_TARGET), (res, 4, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-@@ -5917,6 +6032,7 @@ pub(super) mod tests {
+@@ -5917,6 +6050,7 @@ pub(super) mod tests {
          let entry = |generation, gpu_written| Entry {
              device: 0,
              committed_bytes: 0,
@@ -279,7 +297,7 @@ index 42050455..fb11f927 100644
              va: 0x1000,
              src: 0x1000,
              in_gpu_view: false,
-@@ -5979,6 +6095,7 @@ pub(super) mod tests {
+@@ -5979,6 +6113,7 @@ pub(super) mod tests {
          let entry = |device, va, committed_bytes, placed| Entry {
              device,
              committed_bytes,
@@ -287,7 +305,7 @@ index 42050455..fb11f927 100644
              va,
              src: va,
              in_gpu_view: false,
-@@ -6200,6 +6317,7 @@ pub(super) mod tests {
+@@ -6200,6 +6335,7 @@ pub(super) mod tests {
          let entry = |va: usize, tex: &Arc<xg::Texture>, pending: bool, placed: bool| Entry {
              device: 0,
              committed_bytes: 0,
@@ -295,7 +313,7 @@ index 42050455..fb11f927 100644
              va,
              src: va,
              in_gpu_view: false,
-@@ -6610,6 +6728,7 @@ pub(super) mod tests {
+@@ -6610,6 +6746,7 @@ pub(super) mod tests {
          let entry = |cpu_backed: bool| Entry {
              device: 0,
              committed_bytes: 0,
@@ -303,7 +321,7 @@ index 42050455..fb11f927 100644
              va: 0x20_0000,
              src: 0x20_0000,
              in_gpu_view: false,
-@@ -6658,6 +6777,7 @@ pub(super) mod tests {
+@@ -6658,6 +6795,7 @@ pub(super) mod tests {
          let e_stream = Entry {
              device: 0,
              committed_bytes: 0,
@@ -311,7 +329,7 @@ index 42050455..fb11f927 100644
              va,
              src: va,
              in_gpu_view: false,
-@@ -6678,6 +6798,7 @@ pub(super) mod tests {
+@@ -6678,6 +6816,7 @@ pub(super) mod tests {
          let e_gpu = Entry {
              device: 0,
              committed_bytes: 0,
@@ -319,7 +337,7 @@ index 42050455..fb11f927 100644
              va: va + size,
              src: va,
              in_gpu_view: false,
-@@ -6805,6 +6926,7 @@ pub(super) mod tests {
+@@ -6805,6 +6944,7 @@ pub(super) mod tests {
                  known: Default::default(),
                  target: false,
                  committed_bytes: 0,
@@ -327,7 +345,7 @@ index 42050455..fb11f927 100644
                  gpu_writers: Vec::new(),
                  cpu_backed: true,
              };
-@@ -6918,6 +7040,7 @@ pub(super) mod tests {
+@@ -6918,6 +7058,7 @@ pub(super) mod tests {
                  known: Default::default(),
                  target: false,
                  committed_bytes: 0,
@@ -335,7 +353,7 @@ index 42050455..fb11f927 100644
                  gpu_writers: Vec::new(),
                  cpu_backed: true,
              };
-@@ -7481,4 +7604,41 @@ pub(super) mod tests {
+@@ -7481,4 +7622,48 @@ pub(super) mod tests {
              VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
          }
      }
@@ -343,45 +361,52 @@ index 42050455..fb11f927 100644
 +    #[test]
 +    fn committed_histogram_classifies_size_buckets_and_reasons() {
 +        let mut h = CommittedHistogram::default();
-+        h.record(32 << 10, CommittedReason::BelowThreshold);
-+        h.record(96 << 10, CommittedReason::BelowThreshold);
-+        h.record(192 << 10, CommittedReason::Non2dArray);
-+        h.record(384 << 10, CommittedReason::TargetFlags);
-+        h.record(2 << 20, CommittedReason::LazyCap);
-+        h.record(4 << 20, CommittedReason::Fallback);
-+        h.record(1 << 20, CommittedReason::None);
++        // Console 16 KiB padded to 64 KiB on PC must land in <64K bucket while summing PC bytes.
++        h.record(64 << 10, 16 << 10, CommittedReason::BelowThreshold);
++        h.record(128 << 10, 96 << 10, CommittedReason::BelowThreshold);
++        h.record(256 << 10, 192 << 10, CommittedReason::Non2dArray);
++        h.record(512 << 10, 384 << 10, CommittedReason::TargetFlags);
++        h.record(1 << 20, 1 << 20, CommittedReason::LazyNotAllowed);
++        h.record(2 << 20, 2 << 20, CommittedReason::NoZeroHeap);
++        h.record(2 << 20, 2 << 20, CommittedReason::LazyCap);
++        h.record(4 << 20, 4 << 20, CommittedReason::Fallback);
++        h.record(1 << 20, 1 << 20, CommittedReason::None);
 +
-+        assert_eq!(h.live_count, 7);
-+        assert_eq!(h.sizes[0].0, 1);
-+        assert_eq!(h.sizes[1].0, 1);
-+        assert_eq!(h.sizes[2].0, 1);
-+        assert_eq!(h.sizes[3].0, 1);
-+        assert_eq!(h.sizes[4], (3, 7 << 20));
-+        assert_eq!(h.reasons[0].0, 2); // below-threshold
-+        assert_eq!(h.reasons[1].0, 1); // non-2d-array
-+        assert_eq!(h.reasons[2].0, 1); // target-flags
-+        assert_eq!(h.reasons[3], (1, 2 << 20)); // lazy-cap
-+        assert_eq!(h.reasons[4], (2, 5 << 20)); // fallback (+ None)
++        assert_eq!(h.live_count, 9);
++        assert_eq!(h.sizes[0], (1, 64 << 10));
++        assert_eq!(h.sizes[1], (1, 128 << 10));
++        assert_eq!(h.sizes[2], (1, 256 << 10));
++        assert_eq!(h.sizes[3], (1, 512 << 10));
++        assert_eq!(h.sizes[4], (5, 10 << 20));
++        assert_eq!(h.reasons[0], (2, 192 << 10)); // below-threshold
++        assert_eq!(h.reasons[1], (1, 256 << 10)); // non-2d-array
++        assert_eq!(h.reasons[2], (1, 512 << 10)); // target-flags
++        assert_eq!(h.reasons[3], (1, 1 << 20)); // lazy-not-allowed
++        assert_eq!(h.reasons[4], (1, 2 << 20)); // no-zero-heap
++        assert_eq!(h.reasons[5], (1, 2 << 20)); // lazy-cap
++        assert_eq!(h.reasons[6], (2, 5 << 20)); // fallback (+ None)
 +
 +        let line = h.format_line();
-+        assert!(line.contains("live 7 (7 MB)"), "{line}");
++        assert!(line.contains("live 9 (pc 10 MB, console 10 MB)"), "{line}");
 +        assert!(line.contains("<64K 1 (0 MB)"), "{line}");
 +        assert!(line.contains("64-128K 1 (0 MB)"), "{line}");
 +        assert!(line.contains("128-256K 1 (0 MB)"), "{line}");
 +        assert!(line.contains("256-512K 1 (0 MB)"), "{line}");
-+        assert!(line.contains(">=512K 3 (7 MB)"), "{line}");
++        assert!(line.contains(">=512K 5 (10 MB)"), "{line}");
 +        assert!(line.contains("below-threshold 2 (0 MB)"), "{line}");
 +        assert!(line.contains("non-2d-array 1 (0 MB)"), "{line}");
 +        assert!(line.contains("target-flags 1 (0 MB)"), "{line}");
++        assert!(line.contains("lazy-not-allowed 1 (1 MB)"), "{line}");
++        assert!(line.contains("no-zero-heap 1 (2 MB)"), "{line}");
 +        assert!(line.contains("lazy-cap 1 (2 MB)"), "{line}");
 +        assert!(line.contains("fallback 2 (5 MB)"), "{line}");
 +    }
  }
 diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
-index 6bbaf375..77923f7e 100644
+index 41f81cf1..b3fbbba8 100644
 --- a/crates/xcl/src/hle/d3d12x/vram.rs
 +++ b/crates/xcl/src/hle/d3d12x/vram.rs
-@@ -1243,6 +1243,30 @@ fn sampled_reserved_flags(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_FLAGS {
+@@ -1243,6 +1243,36 @@ fn sampled_reserved_flags(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_FLAGS {
      }
  }
  
@@ -401,10 +426,16 @@ index 6bbaf375..77923f7e 100644
 +    if desc.Flags != D3D12_RESOURCE_FLAG_NONE {
 +        return CommittedReason::TargetFlags;
 +    }
-+    if configured_min == u64::MAX
-+        && (!effective_lazy || !has_zero_heap || (hard_cap > 0 && live_lazy >= hard_cap))
-+    {
-+        return CommittedReason::LazyCap;
++    if configured_min == u64::MAX {
++        if !has_zero_heap {
++            return CommittedReason::NoZeroHeap;
++        }
++        if !effective_lazy {
++            return CommittedReason::LazyNotAllowed;
++        }
++        if hard_cap > 0 && live_lazy >= hard_cap {
++            return CommittedReason::LazyCap;
++        }
 +    }
 +    CommittedReason::BelowThreshold
 +}
@@ -412,7 +443,7 @@ index 6bbaf375..77923f7e 100644
  /// Whether `desc` may be placed as a reserved tiled resource at `tiled_tier`, and whether lazy
  /// mip-level residency (`XCL_TEXTURE_LEVEL_PAGES`) is permitted at that tier.
  /// On Tier 1, read-only sampled textures (`Flags == NONE`) may use lazy mip levels when backed
-@@ -2930,9 +2954,9 @@ pub(super) fn canonical_va(va: usize) -> usize {
+@@ -2930,9 +2960,9 @@ pub(super) fn canonical_va(va: usize) -> usize {
  
  /// A texture at `va` as a reserved resource on the title's shared 64 KiB pages
  /// (`console_bytes`: its size on the console; tiles past the owned page boundaries are shared by
@@ -424,7 +455,7 @@ index 6bbaf375..77923f7e 100644
      dev: &ID3D12Device,
      this: *mut c_void,
      va: usize,
-@@ -2944,13 +2968,14 @@ unsafe fn place_on_pages(
+@@ -2944,13 +2974,14 @@ unsafe fn place_on_pages(
      lazy: bool,
      riid: *const windows_sys::core::GUID,
      ppv: *mut *mut c_void,
@@ -442,7 +473,7 @@ index 6bbaf375..77923f7e 100644
      }
      // reserved textures have the PC's 64 KiB tiles
      let tiled = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*desc };
-@@ -2966,9 +2991,12 @@ unsafe fn place_on_pages(
+@@ -2966,9 +2997,12 @@ unsafe fn place_on_pages(
      let mut pooled = None;
      let effective_lazy;
      let mut reject_reason: Option<&'static str> = None;
@@ -456,7 +487,7 @@ index 6bbaf375..77923f7e 100644
          let has_zero = pages.tier1_lazy_enabled;
          let (eligible, allow_lazy, why) = pages_eligible_with_zero(desc, pages.tiled_tier, has_zero);
          effective_lazy = lazy && allow_lazy;
-@@ -2986,9 +3014,21 @@ unsafe fn place_on_pages(
+@@ -2986,9 +3020,21 @@ unsafe fn place_on_pages(
          );
          if !eligible {
              reject_reason = Some(why);
@@ -479,7 +510,7 @@ index 6bbaf375..77923f7e 100644
          } else {
              let ok = *pages.reservable_cache.entry((tiled.Format.0, tiled.SampleDesc.Count)).or_insert_with(|| reservable(dev, &tiled));
              if ok {
-@@ -3001,7 +3041,7 @@ unsafe fn place_on_pages(
+@@ -3001,7 +3047,7 @@ unsafe fn place_on_pages(
      };
      if !is_reservable {
          log(reject_reason.unwrap_or("no tiled support for its format or sample count"));
@@ -488,7 +519,7 @@ index 6bbaf375..77923f7e 100644
      }
      let (hr, cached_total) = if let Some((pooled_raw, cached_total)) = pooled {
          type QiFn = unsafe extern "system" fn(*mut c_void, *const windows_sys::core::GUID, *mut *mut c_void) -> HRESULT;
-@@ -3022,7 +3062,7 @@ unsafe fn place_on_pages(
+@@ -3022,7 +3068,7 @@ unsafe fn place_on_pages(
              let hr = super::real::dev_create_reserved_resource(this, &tiled as *const _ as usize, state as usize, clear as usize, riid, ppv);
              if hr < 0 || (*ppv).is_null() {
                  log(&format!("{hr:#x}"));
@@ -497,7 +528,7 @@ index 6bbaf375..77923f7e 100644
              }
              (hr, None)
          }
-@@ -3048,12 +3088,14 @@ unsafe fn place_on_pages(
+@@ -3048,12 +3094,14 @@ unsafe fn place_on_pages(
                  }
              }
              log(&format!("{hr:#x}"));
@@ -514,7 +545,7 @@ index 6bbaf375..77923f7e 100644
      let mut total = 0u32;
      let levels = if effective_lazy {
          let mips = if desc.MipLevels > 0 { desc.MipLevels as u32 } else { res.GetDesc().MipLevels.max(1) as u32 };
-@@ -3111,7 +3153,7 @@ unsafe fn place_on_pages(
+@@ -3111,7 +3159,7 @@ unsafe fn place_on_pages(
      if !bound {
          drop(windows::core::IUnknown::from_raw(raw));
          *ppv = std::ptr::null_mut();
@@ -523,7 +554,7 @@ index 6bbaf375..77923f7e 100644
      }
      PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(raw as usize);
      let (first, own) = owned_pages(va, console_bytes, total as usize).unwrap_or((va, 0));
-@@ -3120,7 +3162,24 @@ unsafe fn place_on_pages(
+@@ -3120,7 +3168,24 @@ unsafe fn place_on_pages(
      for r in super::placements::placed(raw as usize, va, (first, first + own * PAGE), super::placements::Backing::Pages(dev_key), kind, desc) {
          super::late_release::hold_unmap(r);
      }
@@ -549,7 +580,7 @@ index 6bbaf375..77923f7e 100644
  }
  
  /// Hold a superseded texture's mapping until work submitted before this call has finished.
-@@ -4018,6 +4077,7 @@ fn tier2(dev: &ID3D12Device) -> bool {
+@@ -4018,6 +4083,7 @@ fn tier2(dev: &ID3D12Device) -> bool {
  /// the console) backed by shared 64 KiB video-memory pages; None when reserved placement is not
  /// available (the caller falls back to a committed resource).
  #[allow(clippy::too_many_arguments)]
@@ -557,7 +588,7 @@ index 6bbaf375..77923f7e 100644
  pub unsafe fn place_pages(
      this: *mut c_void,
      va: usize,
-@@ -4028,12 +4088,29 @@ pub unsafe fn place_pages(
+@@ -4028,12 +4094,29 @@ pub unsafe fn place_pages(
      riid: *const windows_sys::core::GUID,
      ppv: *mut *mut c_void,
  ) -> Option<HRESULT> {
@@ -590,7 +621,7 @@ index 6bbaf375..77923f7e 100644
      }
      // Single-slice 2D textures get per-mip-level lazy groups (`level_tiling`); 2D arrays/cubemaps
      // get a whole-resource lazy zero-tile group (`Levels::whole`) so unstreamed arrays take 0 VRAM.
-@@ -4047,8 +4124,8 @@ pub unsafe fn place_pages(
+@@ -4047,8 +4130,8 @@ pub unsafe fn place_pages(
          note_unknown_size(&clean_desc, least);
          least
      });
@@ -601,7 +632,7 @@ index 6bbaf375..77923f7e 100644
          if hr >= 0 {
              super::sparse::demote_texture_tiles(canonical_va(va), bytes as usize);
          }
-@@ -7041,4 +7118,30 @@ mod tests {
+@@ -7047,4 +7130,34 @@ mod tests {
          assert!(line.contains("untouched 1, srv-only 1, barrier 1, copy 1, write 1"), "{line}");
          assert!(line.contains("destroyed 10 (0-page 7 ~9x2M, untouched 4, srv-only 2)"), "{line}");
      }
@@ -617,7 +648,11 @@ index 6bbaf375..77923f7e 100644
 +        };
 +        assert_eq!(classify_skipped_pages_reason(&tex2d, true, true, 100, 8192, u64::MAX), CommittedReason::BelowThreshold);
 +        assert_eq!(classify_skipped_pages_reason(&tex2d, true, true, 8192, 8192, u64::MAX), CommittedReason::LazyCap);
-+        assert_eq!(classify_skipped_pages_reason(&tex2d, true, false, 100, 8192, u64::MAX), CommittedReason::LazyCap);
++        assert_eq!(classify_skipped_pages_reason(&tex2d, false, true, 100, 8192, u64::MAX), CommittedReason::LazyNotAllowed);
++        assert_eq!(classify_skipped_pages_reason(&tex2d, false, false, 100, 8192, u64::MAX), CommittedReason::NoZeroHeap);
++        assert_eq!(classify_skipped_pages_reason(&tex2d, true, false, 100, 8192, u64::MAX), CommittedReason::NoZeroHeap);
++        // Explicit finite configured_min skips only on size threshold even if lazy/zero_heap are off.
++        assert_eq!(classify_skipped_pages_reason(&tex2d, false, false, 9000, 8192, 256 * 1024), CommittedReason::BelowThreshold);
 +
 +        let tex3d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..tex2d };
 +        assert_eq!(classify_skipped_pages_reason(&tex3d, false, true, 100, 8192, u64::MAX), CommittedReason::Non2dArray);
@@ -925,7 +960,7 @@ index ba83db96..e3adf415 100644
                  // every frame pays for bringing it back; a run at the card's limit is also
                  // where the driver gave up (the guard script ends a run that stays there)
 diff --git a/crates/xcl/src/resolver.rs b/crates/xcl/src/resolver.rs
-index 72dbacae..46e8be64 100644
+index 72dbacae..a151cd81 100644
 --- a/crates/xcl/src/resolver.rs
 +++ b/crates/xcl/src/resolver.rs
 @@ -317,6 +317,13 @@ impl TraceFilter {
@@ -956,7 +991,63 @@ index 72dbacae..46e8be64 100644
      RECORDS.lock().unwrap().push(ImportRecord {
          importer: importer.to_string(),
          dll: key,
-@@ -664,4 +678,15 @@ mod tests {
+@@ -421,6 +435,55 @@ pub fn load_library(name: &str) -> Option<usize> {
+ /// GetProcAddress as seen by the game. Missing functions return None (no stub) so
+ /// that optional-API probing works.
+ pub fn get_proc_address(h: usize, what: &ImportName) -> Option<usize> {
++    let res = get_proc_address_inner(h, what);
++    if let ImportName::Name { name: sym, .. } = what {
++        if is_memory_status_import(sym) {
++            log_memory_status_get_proc_address(h, sym, res.is_some());
++        }
++    }
++    res
++}
++
++#[inline(never)]
++fn log_memory_status_get_proc_address(h: usize, sym: &str, found: bool) {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
++
++    static LOGGED: AtomicU64 = AtomicU64::new(0);
++    if LOGGED.fetch_add(1, Ordering::Relaxed) >= 32 {
++        return;
++    }
++    let target = if let Some(name) = modules::hle_name_by_handle(h) {
++        name
++    } else if let Some(m) = modules::find_mapped_by_base(h) {
++        m.name.clone()
++    } else {
++        let mut buf = [0u16; 260];
++        let n = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(h as _, buf.as_mut_ptr(), 260) };
++        if n > 0 {
++            dll_key(&String::from_utf16_lossy(&buf[..n as usize]))
++        } else {
++            format!("{h:#x}")
++        }
++    };
++    let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); 4];
++    let n = unsafe { RtlCaptureStackBackTrace(2, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
++    let caller = if n == 0 {
++        "unknown".to_string()
++    } else {
++        frames[..n]
++            .iter()
++            .map(|&f| modules::describe_address(f as usize))
++            .collect::<Vec<_>>()
++            .join(" < ")
++    };
++    crate::xlog_info!(
++        "memory query GetProcAddress: {target}!{sym} -> {} (from {caller})",
++        if found { "resolved" } else { "NULL" },
++    );
++}
++
++fn get_proc_address_inner(h: usize, what: &ImportName) -> Option<usize> {
+     let reg = registry();
+     if let Some(name) = modules::hle_name_by_handle(h) {
+         let r = match reg.module_by_name(&name).or_else(|| reg.hle_for(&name)) {
+@@ -664,4 +727,20 @@ mod tests {
          // the bare name still gives the System32 module
          assert_eq!(load_library("version.dll"), Some(sys));
      }
@@ -970,5 +1061,13 @@ index 72dbacae..46e8be64 100644
 +        assert!(is_memory_status_import("GetProcessMemoryInfo"));
 +        assert!(!is_memory_status_import("VirtualAlloc"));
 +        assert!(!is_memory_status_import("TitleMemoryStatus"));
++
++        // Dynamic lookup via GetProcAddress must still resolve cleanly while exercising the diagnostic path.
++        let k32 = load_library("kernel32.dll").expect("LoadLibrary(kernel32.dll)");
++        let sym = ImportName::Name { hint: 0, name: "GlobalMemoryStatusEx".into() };
++        assert!(get_proc_address(k32, &sym).is_some(), "GetProcAddress(kernel32, GlobalMemoryStatusEx)");
 +    }
  }
+-- 
+2.48.1.windows.1
+
