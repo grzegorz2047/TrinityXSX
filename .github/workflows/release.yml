@@ -77,7 +77,8 @@ jobs:
                "tests/test_pw_spinner.c src/pw_spinner.c" \
                "tests/test_pw_launcher_render.c src/pw_launcher_render.c" \
                "tests/test_pw_toast.c src/pw_toast.c" \
-               "tests/test_pw_wine_dmem.c wine/ps5/pw_wine_dmem.c"; do
+               "tests/test_pw_wine_dmem.c wine/ps5/pw_wine_dmem.c" \
+               "tests/test_pw_page_tables.c"; do
              cc -std=c11 -O1 -Wall -Wextra -Werror $t -o test && ./test; done
            cc -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -DPW_WINE_HEAP_SLOTS=16 \
              tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_heap.c -o test && ./test)

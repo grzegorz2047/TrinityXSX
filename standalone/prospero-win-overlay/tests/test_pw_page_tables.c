@@ -1,0 +1,108 @@
+/* The page-table estimate of native/pw_page_tables.h on mappings as
+ * sceKernelVirtualQuery reports them. */
+#include "../native/pw_page_tables.h"
+
+#include <assert.h>
+#include <stdio.h>
+
+#define MIB ((uint64_t)1 << 20)
+#define BASE ((uint64_t)0x4000000000)
+enum { CPU = 0x03, CPU_GPU = 0x33, GPU = 0x30, DIRECT = 0x02, FLEXIBLE = 0x01 };
+
+static PwPageTables run(const uint64_t (*maps)[5], unsigned count)
+{
+    PwPageTables t;
+    pw_page_tables_init(&t);
+    for (unsigned i = 0; i < count; i++)
+        pw_page_tables_add(&t, maps[i][0], maps[i][1], (int64_t)maps[i][2], (int32_t)maps[i][3],
+                           (unsigned)maps[i][4]);
+    pw_page_tables_finish(&t);
+    return t;
+}
+
+int main(void)
+{
+    PwPageTables t;
+
+    /* Nothing mapped: nothing counted. */
+    t = run(NULL, 0);
+    assert(t.cpu.blocks == 0 && t.cpu.split == 0 && t.gpu.blocks == 0);
+
+    /* 6 MiB of direct memory, all aligned: three superpages, no page tables. */
+    {
+        const uint64_t m[][5] = { { BASE, BASE + 6 * MIB, 64 * MIB, CPU_GPU, DIRECT } };
+        t = run(m, 1);
+        assert(t.cpu.blocks == 3 && t.cpu.split == 0);
+        assert(t.gpu.blocks == 3 && t.gpu.split == 0);
+    }
+
+    /* The same with a physical offset 16 KiB off 2 MiB: every block takes one. */
+    {
+        const uint64_t m[][5] = { { BASE, BASE + 6 * MIB, 64 * MIB + 0x4000, CPU_GPU, DIRECT } };
+        t = run(m, 1);
+        assert(t.cpu.blocks == 3 && t.cpu.split == 3);
+        assert(t.gpu.blocks == 3 && t.gpu.split == 3);
+    }
+
+    /* Starting 1 MiB into a block: the first and last blocks are partial, the
+     * one inside is whole. */
+    {
+        const uint64_t m[][5] = { { BASE + 1 * MIB, BASE + 7 * MIB, 1 * MIB, CPU, DIRECT } };
+        t = run(m, 1);
+        assert(t.cpu.blocks == 4 && t.cpu.split == 2);
+        assert(t.gpu.blocks == 0); /* no GPU access, none of the GPU's */
+    }
+
+    /* Two mappings sharing a block (a sparse texture with one 64 KiB page
+     * bound and the rest on the zero block): one block, one page table. */
+    {
+        const uint64_t m[][5] = {
+            { BASE, BASE + 64 * 1024, 128 * MIB, GPU, DIRECT },
+            { BASE + 64 * 1024, BASE + 2 * MIB, 64 * 1024, GPU, DIRECT },
+        };
+        t = run(m, 2);
+        assert(t.gpu.blocks == 1 && t.gpu.split == 1);
+        assert(t.cpu.blocks == 0);
+    }
+
+    /* An untouched sparse texture: its whole granule on the zero block. */
+    {
+        const uint64_t m[][5] = { { BASE + 2 * MIB, BASE + 4 * MIB, 512 * MIB, GPU, DIRECT } };
+        t = run(m, 1);
+        assert(t.gpu.blocks == 1 && t.gpu.split == 0);
+    }
+
+    /* Flexible memory and reservations: flexible takes page tables, a
+     * reservation (protection 0) nothing. */
+    {
+        const uint64_t m[][5] = {
+            { BASE, BASE + 4 * MIB, 0, CPU, FLEXIBLE },
+            { BASE + 4 * MIB, BASE + 64 * MIB, 0, 0, 0 },
+        };
+        t = run(m, 2);
+        assert(t.cpu.blocks == 2 && t.cpu.split == 2);
+    }
+
+    /* A mapping ending inside a block and the next starting in it, then one
+     * far away: the shared block counts once. */
+    {
+        const uint64_t m[][5] = {
+            { BASE, BASE + 3 * MIB, 0, CPU, DIRECT },
+            { BASE + 3 * MIB, BASE + 4 * MIB, 3 * MIB, CPU, DIRECT },
+            { BASE + 100 * MIB, BASE + 102 * MIB, 100 * MIB, CPU, DIRECT },
+        };
+        t = run(m, 3);
+        assert(t.cpu.blocks == 3 && t.cpu.split == 1);
+    }
+
+    /* A 3 GiB window is counted without walking its blocks one by one. */
+    {
+        const uint64_t m[][5] = { { BASE, BASE + 3072 * MIB, 0, CPU_GPU, DIRECT } };
+        t = run(m, 1);
+        assert(t.cpu.blocks == 1536 && t.cpu.split == 0 && t.gpu.split == 0);
+    }
+
+    printf("page table estimate passed: superpages, offsets off 2 MiB, partial blocks, shared blocks, "
+           "GPU-only and CPU-only mappings, flexible memory, reservations\n");
+    return 0;
+}
