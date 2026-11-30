@@ -1,6 +1,6 @@
-From 487e7574bb291f5dfa274a4407f33514f4e4f9e1 Mon Sep 17 00:00:00 2001
+From 6d44cb395f41c5c6c9cb273c4c024bd537a17ead Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
-Date: Mon, 30 Nov 2026 15:57:35 +0100
+Date: Mon, 30 Nov 2026 16:12:16 +0100
 Subject: [PATCH] Add 0054 zero-page breakdowns for coherent allocations,
  sparse tiles, and untracked private memory
 
@@ -19,16 +19,17 @@ breakdowns without changing any production memory allocation or unmap paths:
    (cpu-written, unsent gpu-written / pinned-only / aliased-only / untouched,
    lazy, mirrored, unmapped, plus non-exclusive unsent overlaps) and classifies
    every 64 KiB sparse_cpu page during the single sparse_cpu scan pass. Also
-   adds an opt-in `tile_telemetry = false` xcl.toml key mirroring
-   XCL_TILE_TELEMETRY=1.
+   adds an opt-in `tile_telemetry = false` xcl.toml key wired directly into
+   `memory_report::set_tile_telemetry`.
 ---
  crates/xcl/src/config.rs                    |   4 +
- crates/xcl/src/hle/d3d12x/device_x.rs       |  38 +-
+ crates/xcl/src/hle/d3d12x/device_x.rs       |  40 +-
+ crates/xcl/src/hle/d3d12x/memory_report.rs  |  20 +-
  crates/xcl/src/hle/d3d12x/sparse.rs         |  58 +++
  crates/xcl/src/hle/d3d12x/title_textures.rs |  43 ++
  crates/xcl/src/hle/kernelx.rs               | 548 ++++++++++++++++++--
  crates/xcl/src/host.rs                      |   7 +
- 6 files changed, 654 insertions(+), 44 deletions(-)
+ 7 files changed, 673 insertions(+), 47 deletions(-)
 
 diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
 index 6f357b05..567a7300 100644
@@ -53,24 +54,25 @@ index 6f357b05..567a7300 100644
              trace_net: false,
              trace_vfs: String::new(),
 diff --git a/crates/xcl/src/hle/d3d12x/device_x.rs b/crates/xcl/src/hle/d3d12x/device_x.rs
-index 3118f208..62738554 100644
+index 3118f208..580e0e86 100644
 --- a/crates/xcl/src/hle/d3d12x/device_x.rs
 +++ b/crates/xcl/src/hle/d3d12x/device_x.rs
-@@ -1207,8 +1207,12 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
-             if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
-                 if hr >= 0 && !(*ppv).is_null() {
-                     if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
--                        if let Some(bytes) = console_bytes {
-+                        let fallback_bytes = console_bytes.or_else(|| {
-+                            ID3D12Device::from_raw_borrowed(&this).map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
-+                        });
-+                        if let Some(bytes) = fallback_bytes.filter(|&s| s != u64::MAX && s != 0) {
+@@ -1210,6 +1210,14 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
+                         if let Some(bytes) = console_bytes {
                              super::title_textures::retire_overlapping(va as usize, bytes as usize);
-+                            super::title_textures::note_not_kept_in_step(*ppv as usize, va as usize, bytes as usize);
                          }
++                        if super::memory_report::enabled() {
++                            let note_bytes = console_bytes.or_else(|| {
++                                ID3D12Device::from_raw_borrowed(&this).map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
++                            });
++                            if let Some(bytes) = note_bytes.filter(|&s| s != u64::MAX && s != 0) {
++                                super::title_textures::note_not_kept_in_step(*ppv as usize, va as usize, bytes as usize);
++                            }
++                        }
                      }
                      real::note_title_address(*ppv as usize, va as usize);
-@@ -1256,15 +1260,31 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
+                     super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
+@@ -1256,15 +1264,31 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                  super::lut3d::created(if placed_hr.is_some() { "CreatePlacedResourceX (sampled: on shared pages)" } else if small_hr.is_some() { "CreatePlacedResourceX (sampled: 4 KiB placement)" } else { "CreatePlacedResourceX (sampled: committed)" }, *ppv, Some(&x), Some(va as usize), true, state);
                  return hr;
              }
@@ -110,6 +112,38 @@ index 3118f208..62738554 100644
          }
      }
      if hr >= 0 && !(*ppv).is_null() {
+diff --git a/crates/xcl/src/hle/d3d12x/memory_report.rs b/crates/xcl/src/hle/d3d12x/memory_report.rs
+index c40cd9d5..d84839d5 100644
+--- a/crates/xcl/src/hle/d3d12x/memory_report.rs
++++ b/crates/xcl/src/hle/d3d12x/memory_report.rs
+@@ -5,11 +5,23 @@ pub fn enabled() -> bool {
+     *ENABLED.get_or_init(|| std::env::var_os("XCL_ACTIVITY").is_some())
+ }
+ 
+-/// Heavy per-operation sparse GPU-write and lazy-texture touch telemetry (`XCL_TILE_TELEMETRY=1`).
+-/// Kept separate from `XCL_ACTIVITY=1` so normal diagnostic runs avoid extra per-barrier/view locks.
++static TILE_TELEMETRY_CONFIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Enable or disable tile telemetry from config (`xcl.toml` `tile_telemetry = true`), independent
++/// of when `tile_telemetry_enabled()` is first queried.
++pub fn set_tile_telemetry(enabled: bool) {
++    TILE_TELEMETRY_CONFIG.store(enabled, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Heavy per-operation sparse GPU-write and lazy-texture touch telemetry (`XCL_TILE_TELEMETRY=1`
++/// or `xcl.toml` `tile_telemetry = true`). Kept separate from `XCL_ACTIVITY=1` so normal
++/// diagnostic runs avoid extra per-barrier/view locks.
+ pub fn tile_telemetry_enabled() -> bool {
+-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ENABLED.get_or_init(|| std::env::var("XCL_TILE_TELEMETRY").is_ok_and(|v| v.trim() == "1"))
++    if TILE_TELEMETRY_CONFIG.load(std::sync::atomic::Ordering::Relaxed) {
++        return true;
++    }
++    static ENV_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENV_ENABLED.get_or_init(|| std::env::var("XCL_TILE_TELEMETRY").is_ok_and(|v| v.trim() == "1"))
+ }
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
 index d56d8e20..0925f6dd 100644
 --- a/crates/xcl/src/hle/d3d12x/sparse.rs
@@ -994,15 +1028,15 @@ index fa5ec6ae..fb79e6d3 100644
      fn virtual_alloc_and_free_track_cpu_plain_regions_and_va_census_in_zero_scan() {
          unsafe {
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 693ae011..e6c56287 100644
+index 693ae011..ab826d09 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
 @@ -115,6 +115,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
      if std::env::var_os("XCL_ACTIVITY").is_none() && boot.config.activity {
          std::env::set_var("XCL_ACTIVITY", "1");
      }
-+    if std::env::var_os("XCL_TILE_TELEMETRY").is_none() && boot.config.tile_telemetry {
-+        std::env::set_var("XCL_TILE_TELEMETRY", "1");
++    if boot.config.tile_telemetry && std::env::var("XCL_TILE_TELEMETRY").map_or(true, |v| v.trim() != "0") {
++        crate::hle::d3d12x::memory_report::set_tile_telemetry(true);
 +    }
      let mut boot = boot;
      let console_imports = crate::inspect::console_imports(&boot.exe_path);
