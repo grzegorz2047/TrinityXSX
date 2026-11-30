@@ -1,16 +1,16 @@
-From a82451349fc5f73e1eed5895c4ad4dd289d37df5 Mon Sep 17 00:00:00 2001
+From 20e45569ecc958ea6e311ddc707e1680280db638 Mon Sep 17 00:00:00 2001
 From: Grzegorz <grzegorz2047@gmail.com>
-Date: Mon, 30 Nov 2026 08:38:20 +0100
-Subject: [PATCH] Run pre-Wine PS5 GPU-only page-table probe and persist
- pt_probe.txt
+Date: Mon, 30 Nov 2026 09:01:33 +0100
+Subject: [PATCH] Gate pre-Wine PS5 page-table probe behind pt_probe.on and log
+ post-munmap stats
 
-Run a one-shot 16 MiB (8x 2 MiB) direct-memory probe single-threaded right after data mount and before Wine starts (zero thread noise), testing both type 12 (0x0c, RADV/Wine direct memory) and type 3: MAP_FIXED 0x33 + CPU touch per 2 MiB, sceKernelMprotect(..., 0x30), single-tile 64 KiB MAP_FIXED 0x33 remap in block 0 only, direct 0x30 map, and 8x 64 KiB MAP_FIXED 0x30 tiles. Logs hw_rc and persists the result to <data_root>/pt_probe.txt so log rotation cannot drop it.
+Keep normal startup free of direct-memory probe overhead by running probe_gpu_only_page_tables only when <data_root>/pt_probe.on exists, and log u1/u2/u3 page-table counts after each sceKernelMunmap so map30/fix30 deltas are unambiguously separated from prior unmaps.
 ---
- native/wine64_main.c | 112 +++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 112 insertions(+)
+ native/wine64_main.c | 119 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 119 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index fa4c16b..465350a 100644
+index fa4c16b..098415a 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -298,6 +298,13 @@ int sceKernelGetModuleInfo(int32_t handle, void *info);
@@ -27,7 +27,7 @@ index fa4c16b..465350a 100644
  int sceKernelGetPageTableStats(int *cpu_total, int *cpu_free, int *gpu_total, int *gpu_free);
  
  /* libkernel's description of one mapping of the title's own address space
-@@ -407,6 +414,110 @@ static void sample_page_tables(void)
+@@ -407,6 +414,117 @@ static void sample_page_tables(void)
      note_page_table_stats(status, cpu_total, cpu_free, gpu_total, gpu_free);
  }
  
@@ -52,10 +52,11 @@ index fa4c16b..465350a 100644
 +    int hw_rc = -1;
 +    int base_c = -1, base_g = -1, end_c = -1, end_g = -1;
 +    int m33_c = -1, m33_g = -1, mp_c = -1, mp_g = -1, rm_c = -1, rm_g = -1;
++    int u1_c = -1, u1_g = -1, u2_c = -1, u2_g = -1, u3_c = -1, u3_g = -1;
 +    int m30_c = -1, m30_g = -1, f30_c = -1, f30_g = -1;
 +    int rc_alloc, rc_m33 = -1, rc_mp = -1, rc_rm = -1, rc_m30 = -1, rc_f30 = -1;
 +    const char *alloc_api = "direct";
-+    char line[512];
++    char line[640];
 +
 +    rc_alloc = sceKernelAllocateDirectMemory(0, (int64_t)dmem_pool, bytes, align, mem_type, &phys);
 +    if (rc_alloc != 0) {
@@ -89,11 +90,13 @@ index fa4c16b..465350a 100644
 +            }
 +        }
 +        (void)sceKernelMunmap(at, bytes);
++        (void)sceKernelGetPageTableStats(&ct, &u1_c, &gt, &u1_g);
 +    }
 +    rc_m30 = sceKernelMapDirectMemory(&at2, bytes, 0x30, 0, phys, align);
 +    if (rc_m30 == 0 && at2) {
 +        (void)sceKernelGetPageTableStats(&ct, &m30_c, &gt, &m30_g);
 +        (void)sceKernelMunmap(at2, bytes);
++        (void)sceKernelGetPageTableStats(&ct, &u2_c, &gt, &u2_g);
 +    }
 +    rc_f30 = sceKernelReserveVirtualRange(&rv, bytes, 0, align);
 +    if (rc_f30 == 0 && rv) {
@@ -105,31 +108,35 @@ index fa4c16b..465350a 100644
 +        }
 +        (void)sceKernelGetPageTableStats(&ct, &f30_c, &gt, &f30_g);
 +        (void)sceKernelMunmap(rv, bytes);
++        (void)sceKernelGetPageTableStats(&ct, &u3_c, &gt, &u3_g);
 +    }
 +    (void)sceKernelReleaseDirectMemory(phys, bytes);
 +    (void)sceKernelGetPageTableStats(&ct, &end_c, &gt, &end_g);
 +    snprintf(line, sizeof(line),
 +             "PW_WINE64 pt_probe type=%d api=%s blocks=%u hw_rc=%d base=%d/%d "
-+             "map33=%d/%d(rc=%d) mprot30=%d/%d(rc=%d) remap1=%d/%d(rc=%d) "
-+             "map30=%d/%d(rc=%d) fix30=%d/%d(rc=%d) end=%d/%d",
++             "map33=%d/%d(rc=%d) mprot30=%d/%d(rc=%d) remap1=%d/%d(rc=%d) u1=%d/%d "
++             "map30=%d/%d(rc=%d) u2=%d/%d fix30=%d/%d(rc=%d) u3=%d/%d end=%d/%d",
 +             mem_type, alloc_api, (unsigned)blocks, hw_rc, base_c, base_g,
-+             m33_c, m33_g, rc_m33, mp_c, mp_g, rc_mp, rm_c, rm_g, rc_rm,
-+             m30_c, m30_g, rc_m30, f30_c, f30_g, rc_f30, end_c, end_g);
++             m33_c, m33_g, rc_m33, mp_c, mp_g, rc_mp, rm_c, rm_g, rc_rm, u1_c, u1_g,
++             m30_c, m30_g, rc_m30, u2_c, u2_g, f30_c, f30_g, rc_f30, u3_c, u3_g, end_c, end_g);
 +    PS5LOG_LOG("%s", line);
 +    if (fp) fprintf(fp, "%s\n", line);
 +}
 +
 +static void probe_gpu_only_page_tables(const char *root)
 +{
-+    size_t dmem_pool = sceKernelGetDirectMemorySize();
-+    char path[PW_WINE_LIBRARY_PATH + 32];
++    size_t dmem_pool;
++    char flag_path[PW_WINE_LIBRARY_PATH + 32];
++    char out_path[PW_WINE_LIBRARY_PATH + 32];
 +    FILE *fp = NULL;
 +
++    if (!root || !root[0]) return;
++    snprintf(flag_path, sizeof(flag_path), "%s/pt_probe.on", root);
++    if (access(flag_path, F_OK) != 0) return;
++    dmem_pool = sceKernelGetDirectMemorySize();
 +    if (!dmem_pool) return;
-+    if (root && root[0]) {
-+        snprintf(path, sizeof(path), "%s/pt_probe.txt", root);
-+        fp = fopen(path, "w");
-+    }
++    snprintf(out_path, sizeof(out_path), "%s/pt_probe.txt", root);
++    fp = fopen(out_path, "w");
 +    probe_gpu_only_page_tables_one(fp, dmem_pool, 12);
 +    probe_gpu_only_page_tables_one(fp, dmem_pool, 3);
 +    if (fp) fclose(fp);
@@ -138,7 +145,7 @@ index fa4c16b..465350a 100644
  /* How many hardware page tables the process's mappings take, estimated from
   * the mappings (pw_page_tables.h): every 2 MiB block mapped other than as one
   * aligned direct-memory superpage takes one, on the CPU and, with GPU access,
-@@ -2202,6 +2313,7 @@ int main(int argc, char **argv)
+@@ -2202,6 +2320,7 @@ int main(int argc, char **argv)
      status = pw_diagnostics_open(library_root, PW_BUILD_ID,
                                   launch.app ? launch.app->id : "launcher", launch.cycle);
      trinityxsx_startup("library-ready", status, launch.mode);
