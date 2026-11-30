@@ -1,4 +1,4 @@
-From 8bc96803c1f9d98a829249d6a583741fe2544ceb Mon Sep 17 00:00:00 2001
+From e2705bea2052df44d7bdaed9bf2c07cc6226108a Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 13:05:14 +0100
 Subject: [PATCH] kernelx,D3D12.X: trace GlobalMemoryStatusEx and split
@@ -17,26 +17,27 @@ Pure diagnostic telemetry (zero behavior change):
 
 Includes unit tests for the GlobalMemoryStatusEx wrapper, GetProcAddress wrapping, fallback subreasons, and fallback upload detail formatting.
 ---
- crates/xcl/src/hle/d3d12x/title_textures.rs | 277 +++++++++++++++++---
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 309 +++++++++++++++++---
  crates/xcl/src/hle/d3d12x/vram.rs           |  85 +++++-
- crates/xcl/src/hle/kernelx.rs               | 153 ++++++++++-
+ crates/xcl/src/hle/kernelx.rs               | 153 +++++++++-
  crates/xcl/src/resolver.rs                  |  33 ++-
- 4 files changed, 497 insertions(+), 51 deletions(-)
+ 4 files changed, 522 insertions(+), 58 deletions(-)
 
 diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
-index a8bf22b2..043d30f2 100644
+index a8bf22b2..8558802f 100644
 --- a/crates/xcl/src/hle/d3d12x/title_textures.rs
 +++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
-@@ -58,6 +58,8 @@ struct Due {
+@@ -58,6 +58,9 @@ struct Due {
      pages: Option<Arc<texture_upload::PageMap>>,
      /// registration generation (Entry::generation) when it was picked
      generation: u64,
-+    /// committed fallback entry tracked for upload diagnostics (`XCL_ACTIVITY=1`)
-+    track_fallback_upload: bool,
++    /// committed fallback upload diagnostics (`None` = not tracked, `Some(true)` = check
++    /// `range_all_zero`, `Some(false)` = already observed non-zero bytes on an earlier upload)
++    fallback_upload_diag: Option<bool>,
  }
  
  /// One incarnation of a title command queue. The raw address alone can be reused after release.
-@@ -94,7 +96,59 @@ pub(super) enum CommittedReason {
+@@ -94,7 +97,58 @@ pub(super) enum CommittedReason {
      LazyNotAllowed = 4,
      NoZeroHeap = 5,
      LazyCap = 6,
@@ -47,13 +48,12 @@ index a8bf22b2..043d30f2 100644
 +    Packed3dMips = 10,
 +    Misaligned = 11,
 +    NoTier2OrArenas = 12,
-+    Fallback = 13,
 +}
 +
 +impl CommittedReason {
 +    pub(super) fn as_str(self) -> &'static str {
 +        match self {
-+            CommittedReason::None | CommittedReason::Fallback => "other",
++            CommittedReason::None => "other",
 +            CommittedReason::BelowThreshold => "below-threshold",
 +            CommittedReason::Non2dArray => "non-2d-array",
 +            CommittedReason::TargetFlags => "target-flags",
@@ -139,7 +139,7 @@ index a8bf22b2..043d30f2 100644
 +            CommittedReason::Packed3dMips => 9,
 +            CommittedReason::Misaligned => 10,
 +            CommittedReason::NoTier2OrArenas => 11,
-+            CommittedReason::Fallback | CommittedReason::None => 12,
++            CommittedReason::None => 12,
          };
          self.reasons[reason_idx].0 = self.reasons[reason_idx].0.saturating_add(1);
          self.reasons[reason_idx].1 = self.reasons[reason_idx].1.saturating_add(pc_bytes);
@@ -313,15 +313,45 @@ index a8bf22b2..043d30f2 100644
      fn overlapping(&self, va: usize, len: usize) -> Vec<(usize, usize)> {
          self.active_overlaps(va, va.saturating_add(len)).into_iter().take(4).map(|(ova, ores, _)| (ores, ova)).collect()
      }
-@@ -2411,6 +2568,7 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut
-                     target: e.target,
+@@ -2399,18 +2556,30 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut
+             // (its pages resolved once, for all reads of this upload)
+             let pages = if e.paged { page_map(e.va, e.tex.size() as usize, true) } else { None };
+             if let Some(r) = ID3D12Resource::from_raw_borrowed(&p) {
++                let is_fallback = !e.placed && e.committed_reason.fallback_log_slot().is_some();
++                let due_device = e.device;
++                let due_src = e.src;
++                let due_tex = Arc::clone(&e.tex);
++                let due_states = e.states.clone();
++                let due_known = Arc::clone(&e.known);
++                let due_target = e.target;
++                let due_generation = e.generation;
++                let fallback_upload_diag = is_fallback.then(|| {
++                    !t.fallback_uploads.get(&res).is_some_and(|st| st.generation == due_generation && st.uploaded_nonzero)
++                });
+                 todo.push(Due {
+                     res: r.clone(),
+-                    device: e.device,
+-                    src: e.src,
+-                    tex: Arc::clone(&e.tex),
+-                    states: e.states.clone(),
+-                    known: Arc::clone(&e.known),
++                    device: due_device,
++                    src: due_src,
++                    tex: due_tex,
++                    states: due_states,
++                    known: due_known,
+                     whole,
+                     again,
+-                    target: e.target,
++                    target: due_target,
                      pages,
-                     generation: e.generation,
-+                    track_fallback_upload: !e.placed && e.committed_reason.fallback_log_slot().is_some(),
+-                    generation: e.generation,
++                    generation: due_generation,
++                    fallback_upload_diag,
                  });
                  if measure_selection {
                      retained += 1;
-@@ -3111,7 +3269,9 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+@@ -3111,7 +3280,9 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
      }).peekable();
      while todo.peek().is_some() {
          let (mut items, mut known): (Vec<texture_upload::Item>, Vec<texture_upload::Known>) = (Vec::new(), Vec::new());
@@ -332,21 +362,29 @@ index a8bf22b2..043d30f2 100644
          let (mut bytes, mut device) = (0usize, 0usize);
          while let Some((d, mut changed, n)) = todo.next_if(|(d, _, n)| batch_fits(items.len(), bytes, device, d.device, *n)) {
              device = d.device;
-@@ -3141,6 +3301,10 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+@@ -3141,6 +3312,16 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
              if super::present::trace_frame() {
                  note_content(d.src, &d.res, &subresources_in(d.src, &d.tex, d.pages.as_deref()));
              }
-+            if d.track_fallback_upload && super::memory_report::enabled() {
-+                let nonzero = !texture_upload::range_all_zero(d.pages.as_deref(), d.src, d.tex.size() as usize);
-+                fallback_meta.push((items.len(), d.res.as_raw() as usize, d.generation, n as u64, nonzero));
++            if let Some(check_nonzero) = d.fallback_upload_diag {
++                if super::memory_report::enabled() {
++                    let nonzero = if check_nonzero {
++                        !texture_upload::range_all_zero(d.pages.as_deref(), d.src, d.tex.size() as usize)
++                    } else {
++                        true
++                    };
++                    fallback_meta.push((items.len(), d.res.as_raw() as usize, d.generation, n as u64, nonzero));
++                }
 +            }
              generations.push(d.generation);
              items.push(texture_upload::Item { res: d.res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels });
              known.push(d.known);
-@@ -3180,6 +3344,14 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+@@ -3180,6 +3361,16 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
                              AGAIN.lock().unwrap().insert(it.res.as_raw() as usize);
                          }
                      }
++                    // Batches returning `to == None` submitted no GPU copies (`pieces.is_empty()`),
++                    // so only submissions with a real fence receipt update fallback upload counters.
 +                    if !fallback_meta.is_empty() {
 +                        let mut t = TEXTURES.lock().unwrap();
 +                        for (idx, res_raw, generation, sent_bytes, nonzero) in fallback_meta {
@@ -358,23 +396,23 @@ index a8bf22b2..043d30f2 100644
                  }
                  UPLOADS.fetch_add((items.len() - failed.len()) as u64, Ordering::Relaxed);
                  super::submit_cost::textures_uploaded(items.len() - failed.len(), bytes as usize, t_submit.elapsed());
-@@ -6966,6 +7138,7 @@ pub(super) mod tests {
+@@ -6966,6 +7157,7 @@ pub(super) mod tests {
                  target: false,
                  pages: None,
                  generation,
-+                track_fallback_upload: false,
++                fallback_upload_diag: None,
              };
  
              // The whole upload at frame 0 sets the baseline.
-@@ -7080,6 +7253,7 @@ pub(super) mod tests {
+@@ -7080,6 +7272,7 @@ pub(super) mod tests {
                  target: false,
                  pages: None,
                  generation,
-+                track_fallback_upload: false,
++                fallback_upload_diag: None,
              };
              let pending = || TEXTURES.lock().unwrap().by_res.get(&res_id).unwrap().pending;
              let entry = || STREAM_RECHECK.lock().unwrap().get(&res_id).copied();
-@@ -7627,43 +7801,84 @@ pub(super) mod tests {
+@@ -7627,43 +7820,83 @@ pub(super) mod tests {
      fn committed_histogram_classifies_size_buckets_and_reasons() {
          let mut h = CommittedHistogram::default();
          // Console 16 KiB padded to 64 KiB on PC must land in <64K bucket while summing PC bytes.
@@ -417,16 +455,15 @@ index a8bf22b2..043d30f2 100644
 +        h.record(1 << 20, 1 << 20, CommittedReason::Packed3dMips, None);
 +        h.record(1 << 20, 1 << 20, CommittedReason::Misaligned, None);
 +        h.record(1 << 20, 1 << 20, CommittedReason::NoTier2OrArenas, None);
-+        h.record(4 << 20, 4 << 20, CommittedReason::Fallback, None);
-+        h.record(1 << 20, 1 << 20, CommittedReason::None, None);
++        h.record(5 << 20, 5 << 20, CommittedReason::None, None);
 +
-+        assert_eq!(h.live_count, 15);
++        assert_eq!(h.live_count, 14);
          assert_eq!(h.sizes[0], (1, 64 << 10));
          assert_eq!(h.sizes[1], (1, 128 << 10));
          assert_eq!(h.sizes[2], (1, 256 << 10));
          assert_eq!(h.sizes[3], (1, 512 << 10));
 -        assert_eq!(h.sizes[4], (5, 10 << 20));
-+        assert_eq!(h.sizes[4], (11, 19 << 20));
++        assert_eq!(h.sizes[4], (10, 19 << 20));
          assert_eq!(h.reasons[0], (2, 192 << 10)); // below-threshold
          assert_eq!(h.reasons[1], (1, 256 << 10)); // non-2d-array
          assert_eq!(h.reasons[2], (1, 512 << 10)); // target-flags
@@ -440,7 +477,7 @@ index a8bf22b2..043d30f2 100644
 +        assert_eq!(h.reasons[9], (1, 1 << 20)); // packed-3d-mips
 +        assert_eq!(h.reasons[10], (1, 1 << 20)); // misaligned
 +        assert_eq!(h.reasons[11], (1, 1 << 20)); // no-tier2
-+        assert_eq!(h.reasons[12], (2, 5 << 20)); // other (Fallback + None)
++        assert_eq!(h.reasons[12], (1, 5 << 20)); // other (None)
 +        assert_eq!(h.fallback_array_mip, (2, 5 << 20));
 +        assert_eq!(h.fallback_other, (4, 4 << 20));
 +        assert_eq!(h.fallback_uploaded, (2, 5 << 20, 8 << 20));
@@ -461,7 +498,7 @@ index a8bf22b2..043d30f2 100644
 -        assert!(line.contains("128-256K 1 (0 MB)"), "{line}");
 -        assert!(line.contains("256-512K 1 (0 MB)"), "{line}");
 -        assert!(line.contains(">=512K 5 (10 MB)"), "{line}");
-+        assert!(line.contains("live 15 (pc 19 MB, console 19 MB)"), "{line}");
++        assert!(line.contains("live 14 (pc 19 MB, console 19 MB)"), "{line}");
          assert!(line.contains("below-threshold 2 (0 MB)"), "{line}");
          assert!(line.contains("non-2d-array 1 (0 MB)"), "{line}");
          assert!(line.contains("target-flags 1 (0 MB)"), "{line}");
@@ -475,18 +512,18 @@ index a8bf22b2..043d30f2 100644
 +        assert!(line.contains("packed-3d-mips 1 (1 MB)"), "{line}");
 +        assert!(line.contains("misaligned 1 (1 MB)"), "{line}");
 +        assert!(line.contains("no-tier2 1 (1 MB)"), "{line}");
-+        assert!(line.contains("other 2 (5 MB)"), "{line}");
++        assert!(line.contains("other 1 (5 MB)"), "{line}");
 +        assert!(line.contains("fallback-detail: array+mips 2 (5 MB), other 4 (4 MB); uploaded 2/6 (pc 5 MB, sent 8 MB), nonzero 1/6 (pc 3 MB)"), "{line}");
      }
  }
 diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
-index b3fbbba8..9ed26694 100644
+index b3fbbba8..f8607e9b 100644
 --- a/crates/xcl/src/hle/d3d12x/vram.rs
 +++ b/crates/xcl/src/hle/d3d12x/vram.rs
-@@ -2961,6 +2961,45 @@ pub(super) fn canonical_va(va: usize) -> usize {
- /// A texture at `va` as a reserved resource on the title's shared 64 KiB pages
- /// (`console_bytes`: its size on the console; tiles past the owned page boundaries are shared by
- /// `(va, tile_index)` so repeated placements at the same address do not leak). Err: why it could not be.
+@@ -2958,6 +2958,45 @@ pub(super) fn canonical_va(va: usize) -> usize {
+     if mapped { va } else { src }
+ }
+ 
 +/// Log the first 20 sampled-texture fallbacks per fallback subreason under `XCL_ACTIVITY=1`.
 +fn log_sampled_fallback(
 +    reason: super::title_textures::CommittedReason,
@@ -526,9 +563,9 @@ index b3fbbba8..9ed26694 100644
 +    );
 +}
 +
- #[allow(clippy::too_many_arguments)]
- unsafe fn place_on_pages_reason(
-     dev: &ID3D12Device,
+ /// A texture at `va` as a reserved resource on the title's shared 64 KiB pages
+ /// (`console_bytes`: its size on the console; tiles past the owned page boundaries are shared by
+ /// `(va, tile_index)` so repeated placements at the same address do not leak). Err: why it could not be.
 @@ -2981,7 +3020,10 @@ unsafe fn place_on_pages_reason(
          return Err(CommittedReason::Non2dArray);
      }
