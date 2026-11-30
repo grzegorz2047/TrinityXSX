@@ -1,10 +1,12 @@
-From 6d3ff491d0465dfb04fe40f92fb6ba38ba961fc5 Mon Sep 17 00:00:00 2001
+From 9e80b470fb9043eac9014d247bb9e1d86001d223 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 14:14:48 +0100
 Subject: [PATCH] Add background zero-page memory scan and read-free VA census
  telemetry
 
-Under XCL_ACTIVITY=1, spawn a low-frequency background scanner that measures
+Under XCL_ACTIVITY=1, spawn a low-frequency background scanner that verifies
+ReadProcessMemory(GetCurrentProcess(), ...) on a known non-zero buffer at
+startup (disabling cleanly with the Win32 error if unsupported) and measures
 committed readable 64 KiB pages that are all-zero separately for GPU-visible
 memory (UMA coherent title allocations including PAGE_GRAPHICS_NOACCESS-only
 bytes, coherent free tail, sparse windows, and write-watched GPU fallback
@@ -15,18 +17,19 @@ All tracked categories are coalesced and made strictly pairwise disjoint before
 scanning so nothing can be double-counted. Page inspection uses fault-safe
 ReadProcessMemory(GetCurrentProcess(), ...) after VirtualQuery filtering (fast
 64 B + 3-word sampling, full 64 KiB read only for zero candidates, skipping
-MEM_RESERVE, PAGE_NOACCESS, PAGE_GUARD, and kernelx::lazy pages), leaving
-production VirtualFree/VirtualProtect paths untouched.
+MEM_RESERVE, PAGE_NOACCESS, PAGE_GUARD, and kernelx::lazy pages), tracks any
+failed-read bytes in read_failed, and leaves production VirtualFree and
+VirtualProtect paths untouched.
 
 Each snapshot also performs a read-free VirtualQuery census over the full user
 address space (MEM_PRIVATE / MEM_MAPPED / MEM_IMAGE, readable vs unreadable)
 and reports untracked = census - tracked.
 ---
  crates/xcl/src/gpu/uma.rs          |  24 +
- crates/xcl/src/hle/kernelx.rs      | 763 ++++++++++++++++++++++++++++-
+ crates/xcl/src/hle/kernelx.rs      | 797 ++++++++++++++++++++++++++++-
  crates/xcl/src/hle/kernelx/lazy.rs |   5 +
- crates/xcl/src/host.rs             |  25 +
- 4 files changed, 812 insertions(+), 5 deletions(-)
+ crates/xcl/src/host.rs             |  29 ++
+ 4 files changed, 850 insertions(+), 5 deletions(-)
 
 diff --git a/crates/xcl/src/gpu/uma.rs b/crates/xcl/src/gpu/uma.rs
 index 3400a2c9..cc1f43f0 100644
@@ -64,7 +67,7 @@ index 3400a2c9..cc1f43f0 100644
      /// for `view_reserve` / `is_view`; use `buffer_size(k)` for the D3D12 backing buffer size).
      pub fn window(&self, k: usize) -> (usize, usize) {
 diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
-index 2a7d0b38..ee742974 100644
+index 2a7d0b38..95131321 100644
 --- a/crates/xcl/src/hle/kernelx.rs
 +++ b/crates/xcl/src/hle/kernelx.rs
 @@ -143,9 +143,72 @@ pub fn sanitize_protect(p: u32) -> u32 {
@@ -267,7 +270,7 @@ index 2a7d0b38..ee742974 100644
      }
  }
  
-@@ -2856,6 +2950,509 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
+@@ -2856,6 +2950,540 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
      1
  }
  
@@ -280,11 +283,29 @@ index 2a7d0b38..ee742974 100644
 +    pub unreadable: u64,
 +    /// Subset of `committed` whose scanned 64 KiB pages were all zero.
 +    pub zero: u64,
++    /// Bytes where `ReadProcessMemory` returned failure (concurrent unmap/decommit or unsupported).
++    pub read_failed: u64,
 +}
 +
 +impl ScanTotals {
 +    pub fn total_committed(&self) -> u64 {
 +        self.committed.saturating_add(self.unreadable)
++    }
++}
++
++/// Startup self-test for the background zero-page scanner: verify `ReadProcessMemory(GetCurrentProcess(), ...)`
++/// succeeds and returns the exact bytes of a known non-zero buffer. Returns `Err(GetLastError())` on failure.
++pub fn verify_zero_scan_read_process_memory() -> Result<(), u32> {
++    let mut expected = [0u8; 64];
++    for (i, b) in expected.iter_mut().enumerate() {
++        *b = (i as u8).wrapping_mul(37).wrapping_add(0xA5);
++    }
++    let mut got = [0u8; 64];
++    let ok = unsafe { safe_read_bytes(thr::GetCurrentProcess(), expected.as_ptr() as usize, &mut got) };
++    if ok && got == expected {
++        Ok(())
++    } else {
++        Err(unsafe { fnd::GetLastError() })
 +    }
 +}
 +
@@ -389,10 +410,20 @@ index 2a7d0b38..ee742974 100644
 +        self.va_census.total_readable().saturating_sub(self.tracked_readable())
 +    }
 +
++    pub fn total_read_failed(&self) -> u64 {
++        self.coherent_title
++            .read_failed
++            .saturating_add(self.coherent_xcl_free.read_failed)
++            .saturating_add(self.sparse_cpu.read_failed)
++            .saturating_add(self.gpu_fallback.read_failed)
++            .saturating_add(self.cpu_plain.read_failed)
++            .saturating_add(self.phys_plain_home.read_failed)
++    }
++
 +    pub fn format_line(&self, scan_num: u32) -> String {
 +        let mb = |b: u64| b >> 20;
 +        format!(
-+            "memory zero-scan (#{scan_num}, {} ms): gpu-visible: coherent_title {}/{} MB zero (noaccess {} MB), coherent_xcl_free {}/{} MB zero, sparse_cpu {}/{} MB zero, gpu_fallback {}/{} MB zero (res {} MB); cpu-only: title_plain {}/{} MB zero (res {} MB), phys_plain_home {}/{} MB zero (phys_alloc {} MB, mapped_away {} MB, lazy_uncommitted {} MB); va-census: committed {} MB (readable {} MB, unreadable {} MB; priv {} MB, mapped {} MB, image {} MB), tracked {} MB (readable {} MB), untracked {} MB (readable {} MB)",
++            "memory zero-scan (#{scan_num}, {} ms): gpu-visible: coherent_title {}/{} MB zero (noaccess {} MB), coherent_xcl_free {}/{} MB zero, sparse_cpu {}/{} MB zero, gpu_fallback {}/{} MB zero (res {} MB); cpu-only: title_plain {}/{} MB zero (res {} MB), phys_plain_home {}/{} MB zero (phys_alloc {} MB, mapped_away {} MB, lazy_uncommitted {} MB); read_failed {} MB; va-census: committed {} MB (readable {} MB, unreadable {} MB; priv {} MB, mapped {} MB, image {} MB), tracked {} MB (readable {} MB), untracked {} MB (readable {} MB)",
 +            self.elapsed_ms,
 +            mb(self.coherent_title.zero),
 +            mb(self.coherent_title.committed),
@@ -412,6 +443,7 @@ index 2a7d0b38..ee742974 100644
 +            mb(self.phys_alloc),
 +            mb(self.phys_mapped_away),
 +            mb(self.phys_lazy_uncommitted),
++            mb(self.total_read_failed()),
 +            mb(self.va_census.total_committed()),
 +            mb(self.va_census.total_readable()),
 +            mb(self.va_census.total_unreadable()),
@@ -585,7 +617,9 @@ index 2a7d0b38..ee742974 100644
 +                                Some(false) => {
 +                                    totals.committed = totals.committed.saturating_add(step as u64);
 +                                }
-+                                None => {}
++                                None => {
++                                    totals.read_failed = totals.read_failed.saturating_add(step as u64);
++                                }
 +                            }
 +                        }
 +                        p += step;
@@ -777,7 +811,7 @@ index 2a7d0b38..ee742974 100644
  pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
      let _cost = super::api_cost::time(super::api_cost::Call::PhysicalPages);
      let mut g = AWAY.lock().unwrap();
-@@ -5938,4 +6535,160 @@ mod tests {
+@@ -5938,4 +6566,163 @@ mod tests {
          }
          PHYS_BLOCKS.lock().unwrap().remove(&first_idx);
      }
@@ -869,17 +903,18 @@ index 2a7d0b38..ee742974 100644
 +
 +            assert_ne!(mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE), 0);
 +        }
++        assert!(verify_zero_scan_read_process_memory().is_ok());
 +        let r = ZeroScanReport {
 +            elapsed_ms: 17,
-+            coherent_title: ScanTotals { committed: 2896 << 20, unreadable: 0, zero: 400 << 20 },
++            coherent_title: ScanTotals { committed: 2896 << 20, unreadable: 0, zero: 400 << 20, read_failed: 0 },
 +            coherent_title_noaccess: 128 << 20,
-+            coherent_xcl_free: ScanTotals { committed: 255 << 20, unreadable: 0, zero: 150 << 20 },
-+            sparse_cpu: ScanTotals { committed: 676 << 20, unreadable: 0, zero: 200 << 20 },
-+            gpu_fallback: ScanTotals { committed: 500 << 20, unreadable: 10 << 20, zero: 100 << 20 },
++            coherent_xcl_free: ScanTotals { committed: 255 << 20, unreadable: 0, zero: 150 << 20, read_failed: 0 },
++            sparse_cpu: ScanTotals { committed: 676 << 20, unreadable: 0, zero: 200 << 20, read_failed: 2 << 20 },
++            gpu_fallback: ScanTotals { committed: 500 << 20, unreadable: 10 << 20, zero: 100 << 20, read_failed: 1 << 20 },
 +            gpu_fallback_reserved: 24000 << 20,
-+            cpu_plain: ScanTotals { committed: 2000 << 20, unreadable: 5 << 20, zero: 900 << 20 },
++            cpu_plain: ScanTotals { committed: 2000 << 20, unreadable: 5 << 20, zero: 900 << 20, read_failed: 0 },
 +            cpu_plain_reserved: 4000 << 20,
-+            phys_plain_home: ScanTotals { committed: 100 << 20, unreadable: 0, zero: 40 << 20 },
++            phys_plain_home: ScanTotals { committed: 100 << 20, unreadable: 0, zero: 40 << 20, read_failed: 0 },
 +            phys_alloc: 1500 << 20,
 +            phys_mapped_away: 1200 << 20,
 +            phys_lazy_uncommitted: 600 << 20,
@@ -897,6 +932,7 @@ index 2a7d0b38..ee742974 100644
 +        assert_eq!(r.tracked_readable(), 6427 << 20);
 +        assert_eq!(r.tracked_unreadable(), 15 << 20);
 +        assert_eq!(r.tracked_committed(), 6442 << 20);
++        assert_eq!(r.total_read_failed(), 3 << 20);
 +        assert_eq!(r.untracked_committed(), (7550 - 6442) << 20);
 +        assert_eq!(r.untracked_readable(), (7500 - 6427) << 20);
 +        let line = r.format_line(2);
@@ -904,6 +940,7 @@ index 2a7d0b38..ee742974 100644
 +        assert!(line.contains("coherent_title 400/2896 MB zero (noaccess 128 MB)"), "{line}");
 +        assert!(line.contains("title_plain 900/2000 MB zero (res 4000 MB)"), "{line}");
 +        assert!(line.contains("phys_alloc 1500 MB, mapped_away 1200 MB, lazy_uncommitted 600 MB"), "{line}");
++        assert!(line.contains("read_failed 3 MB;"), "{line}");
 +        assert!(
 +            line.contains("va-census: committed 7550 MB (readable 7500 MB, unreadable 50 MB; priv 7050 MB, mapped 200 MB, image 300 MB), tracked 6442 MB (readable 6427 MB), untracked 1108 MB (readable 1073 MB)"),
 +            "{line}"
@@ -955,10 +992,10 @@ index e99ccbfe..a07d5b8a 100644
  pub(super) fn coalesce_page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
      let mut runs = Vec::new();
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index e3adf415..b9cae803 100644
+index e3adf415..ee4d0d2b 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -276,6 +276,31 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -276,6 +276,35 @@ pub fn host_main(boot_path: &Path) -> i32 {
          if let Err(e) = sampler {
              crate::xlog_warn!("D3D12.X: could not start the activity/pressure sampler: {e}");
          }
@@ -966,6 +1003,10 @@ index e3adf415..b9cae803 100644
 +            let scanner = std::thread::Builder::new().name("xcl-zero-scan".into()).spawn(|| {
 +                while crate::gpu::uma::get().is_none() {
 +                    std::thread::sleep(std::time::Duration::from_secs(1));
++                }
++                if let Err(err) = crate::hle::kernelx::verify_zero_scan_read_process_memory() {
++                    crate::xlog_warn!("zero-scan disabled: ReadProcessMemory failed ({err:#x})");
++                    return;
 +                }
 +                // Run a handful of low-frequency background zero-page scans (menu, late menu,
 +                // streaming onset, then every 30 s) to measure committed-but-all-zero memory

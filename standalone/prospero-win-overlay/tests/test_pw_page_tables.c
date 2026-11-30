@@ -127,9 +127,44 @@ int main(void)
         assert(t.dmem.radv_bytes == 32 * MIB);
         assert(t.dmem.radv_cpu_bytes == 12 * MIB);
         assert(t.dmem.radv_gpu_only_bytes == 20 * MIB);
+        assert(t.dmem.phys_oom == 0);
+        assert(t.dmem.phys_unique_bytes == 56 * MIB);
+        assert(t.dmem.phys_cpu_only_bytes == 10 * MIB);
+        assert(t.dmem.phys_gpu_bytes == 44 * MIB);
+        assert(t.dmem.phys_radv_bytes == 32 * MIB);
+        assert(t.dmem.phys_noaccess_only_bytes == 2 * MIB);
+    }
+
+    /* Aliased physical direct-memory offsets are deduplicated and classified conservatively (GPU beats CPU-only). */
+    {
+        const uint64_t wine_base = (uint64_t)0x2000000000ULL;
+        const uint64_t m[][5] = {
+            /* Full alias: same physical [0, 16M) mapped twice (CPU-only + CPU_GPU) */
+            { wine_base, wine_base + 16 * MIB, 0, CPU, DIRECT },
+            { wine_base + 32 * MIB, wine_base + 48 * MIB, 0, CPU_GPU, DIRECT },
+            /* Partial alias: Wine CPU-only [16M, 36M) partially overlapped by RADV GPU [20M, 28M) */
+            { wine_base + 64 * MIB, wine_base + 84 * MIB, 16 * MIB, CPU, DIRECT },
+            { BASE, BASE + 8 * MIB, 20 * MIB, GPU, DIRECT },
+            /* Disjoint noaccess-only physical range [40M, 44M) */
+            { wine_base + 96 * MIB, wine_base + 100 * MIB, 40 * MIB, 0, DIRECT },
+        };
+        t = run(m, 5);
+        assert(t.dmem.phys_oom == 0);
+        /* VA sums count aliases once per mapping: 36M cpu_only + 16M cpu_gpu + 8M radv + 4M noaccess = 64M */
+        assert(t.dmem.cpu_only_bytes == 36 * MIB);
+        assert(t.dmem.cpu_gpu_bytes == 16 * MIB);
+        assert(t.dmem.radv_bytes == 8 * MIB);
+        assert(t.dmem.noaccess_bytes == 4 * MIB);
+        /* Physical union is only 16M + 20M + 4M = 40M: 12M genuinely CPU-only, 24M GPU (8M RADV), 4M noaccess-only */
+        assert(t.dmem.phys_unique_bytes == 40 * MIB);
+        assert(t.dmem.phys_cpu_only_bytes == 12 * MIB);
+        assert(t.dmem.phys_gpu_bytes == 24 * MIB);
+        assert(t.dmem.phys_radv_bytes == 8 * MIB);
+        assert(t.dmem.phys_noaccess_only_bytes == 4 * MIB);
+        assert(t.dmem.phys_cpu_only_bytes + t.dmem.phys_gpu_bytes + t.dmem.phys_noaccess_only_bytes == t.dmem.phys_unique_bytes);
     }
 
     printf("page table estimate passed: superpages, offsets off 2 MiB, partial blocks, shared blocks, "
-           "GPU-only and CPU-only mappings, flexible memory, reservations, dmem breakdown\n");
+           "GPU-only and CPU-only mappings, flexible memory, reservations, dmem breakdown & phys union\n");
     return 0;
 }
