@@ -1,0 +1,1023 @@
+From 487e7574bb291f5dfa274a4407f33514f4e4f9e1 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:57:35 +0100
+Subject: [PATCH] Add 0054 zero-page breakdowns for coherent allocations,
+ sparse tiles, and untracked private memory
+
+Extends the XCL_ACTIVITY=1 background zero-page scanner with three diagnostic
+breakdowns without changing any production memory allocation or unmap paths:
+
+1. coherent_title per-allocation breakdown (top 20 by zero MB): records origin
+   (VirtualAlloc PAGE_GRAPHICS_* protect vs XMemAllocDefault attrs) and
+   attributes zero bytes inside each allocation against live placed GPU-owned /
+   not-kept-in-step RT/DS/UAV textures, placed cpu-backed sampled textures, and
+   empty heap tails/other, reusing the single coherent_title scan pass.
+2. Untracked MEM_PRIVATE zero-page scan: collects committed readable
+   MEM_PRIVATE spans during the VirtualQuery VA census, subtracts all 6
+   tracked categories, and scans the remainder via ReadProcessMemory.
+3. sparse_cpu zero breakdown by 0049 tile state: snapshots sparse tile states
+   (cpu-written, unsent gpu-written / pinned-only / aliased-only / untouched,
+   lazy, mirrored, unmapped, plus non-exclusive unsent overlaps) and classifies
+   every 64 KiB sparse_cpu page during the single sparse_cpu scan pass. Also
+   adds an opt-in `tile_telemetry = false` xcl.toml key mirroring
+   XCL_TILE_TELEMETRY=1.
+---
+ crates/xcl/src/config.rs                    |   4 +
+ crates/xcl/src/hle/d3d12x/device_x.rs       |  38 +-
+ crates/xcl/src/hle/d3d12x/sparse.rs         |  58 +++
+ crates/xcl/src/hle/d3d12x/title_textures.rs |  43 ++
+ crates/xcl/src/hle/kernelx.rs               | 548 ++++++++++++++++++--
+ crates/xcl/src/host.rs                      |   7 +
+ 6 files changed, 654 insertions(+), 44 deletions(-)
+
+diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
+index 6f357b05..567a7300 100644
+--- a/crates/xcl/src/config.rs
++++ b/crates/xcl/src/config.rs
+@@ -89,6 +89,9 @@ pub struct Config {
+     pub network: bool,
+     /// Periodic 2 s activity & memory log (`XCL_ACTIVITY=1`).
+     pub activity: bool,
++    /// Heavy per-operation sparse GPU-write & lazy-texture touch telemetry (`XCL_TILE_TELEMETRY=1`).
++    #[serde(default)]
++    pub tile_telemetry: bool,
+     /// Verbose GameInput / XUser / XTaskQueue diagnostic tracing.
+     pub trace_input: bool,
+     /// Log up to 128 unique blocked network targets under `network = false`.
+@@ -220,6 +223,7 @@ impl Default for Config {
+             vkd3d_feature_level: String::new(),
+             network: true,
+             activity: false,
++            tile_telemetry: false,
+             trace_input: false,
+             trace_net: false,
+             trace_vfs: String::new(),
+diff --git a/crates/xcl/src/hle/d3d12x/device_x.rs b/crates/xcl/src/hle/d3d12x/device_x.rs
+index 3118f208..62738554 100644
+--- a/crates/xcl/src/hle/d3d12x/device_x.rs
++++ b/crates/xcl/src/hle/d3d12x/device_x.rs
+@@ -1207,8 +1207,12 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
+             if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
+                 if hr >= 0 && !(*ppv).is_null() {
+                     if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
+-                        if let Some(bytes) = console_bytes {
++                        let fallback_bytes = console_bytes.or_else(|| {
++                            ID3D12Device::from_raw_borrowed(&this).map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
++                        });
++                        if let Some(bytes) = fallback_bytes.filter(|&s| s != u64::MAX && s != 0) {
+                             super::title_textures::retire_overlapping(va as usize, bytes as usize);
++                            super::title_textures::note_not_kept_in_step(*ppv as usize, va as usize, bytes as usize);
+                         }
+                     }
+                     real::note_title_address(*ppv as usize, va as usize);
+@@ -1256,15 +1260,31 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
+                 super::lut3d::created(if placed_hr.is_some() { "CreatePlacedResourceX (sampled: on shared pages)" } else if small_hr.is_some() { "CreatePlacedResourceX (sampled: 4 KiB placement)" } else { "CreatePlacedResourceX (sampled: committed)" }, *ppv, Some(&x), Some(va as usize), true, state);
+                 return hr;
+             }
+-            Err(e) if once(&M, 4) => {
+-                let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
+-                crate::xlog_warn!(
+-                    "D3D12.X: CreatePlacedResourceX texture at {va:#x} (dimension {} {}x{}x{}, {} mips, format {}, {} samples, layout {:#x}, flags {:#x}): not kept in step with the memory ({e})",
+-                    u(0), u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()), u(0x18), u16::from_le_bytes(x[0x1C..0x1E].try_into().unwrap()),
+-                    u16::from_le_bytes(x[0x1E..0x20].try_into().unwrap()), u(0x20), u(0x24), u(0x2C), u(0x30)
+-                )
++            Err(e) => {
++                if super::memory_report::enabled() {
++                    let bytes = crate::hle::xg::Texture::new(&x)
++                        .ok()
++                        .map(|t| t.size())
++                        .filter(|&s| s != u64::MAX && s != 0)
++                        .or_else(|| {
++                            let pc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
++                            ID3D12Device::from_raw_borrowed(&this)
++                                .map(|dev| dev.GetResourceAllocationInfo(0, &[pc]).SizeInBytes)
++                                .filter(|&s| s != u64::MAX && s != 0)
++                        });
++                    if let Some(bytes) = bytes {
++                        super::title_textures::note_not_kept_in_step(*ppv as usize, va as usize, bytes as usize);
++                    }
++                }
++                if once(&M, 4) {
++                    let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
++                    crate::xlog_warn!(
++                        "D3D12.X: CreatePlacedResourceX texture at {va:#x} (dimension {} {}x{}x{}, {} mips, format {}, {} samples, layout {:#x}, flags {:#x}): not kept in step with the memory ({e})",
++                        u(0), u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()), u(0x18), u16::from_le_bytes(x[0x1C..0x1E].try_into().unwrap()),
++                        u16::from_le_bytes(x[0x1E..0x20].try_into().unwrap()), u(0x20), u(0x24), u(0x2C), u(0x30)
++                    )
++                }
+             }
+-            Err(_) => {}
+         }
+     }
+     if hr >= 0 && !(*ppv).is_null() {
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index d56d8e20..0925f6dd 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -8649,6 +8649,64 @@ fn drain_gpu_write_telem(mapped: &mut FxHashMap<usize, TileEntry>) {
+     mark_gpu_written_ranges(mapped, &ranges);
+ }
+ 
++/// Bitflags describing the `0049` tile state of a 64 KiB sparse-window tile VA for zero-page
++/// breakdown telemetry (`XCL_ACTIVITY=1`).
++pub(crate) const TILE_FLAG_CPU_WRITTEN: u8 = 1 << 0;
++pub(crate) const TILE_FLAG_GPU_WRITTEN: u8 = 1 << 1;
++pub(crate) const TILE_FLAG_PINNED: u8 = 1 << 2;
++pub(crate) const TILE_FLAG_ALIASED: u8 = 1 << 3;
++pub(crate) const TILE_FLAG_LAZY: u8 = 1 << 4;
++pub(crate) const TILE_FLAG_MIRRORED: u8 = 1 << 5;
++
++/// Read-only snapshot of sparse-window tile states keyed by 64 KiB tile VA.
++pub(crate) struct SparseTileStatesSnapshot {
++    pub gpu_telem_enabled: bool,
++    tiles: FxHashMap<usize, u8>,
++}
++
++impl SparseTileStatesSnapshot {
++    pub(crate) fn get(&self, tile: usize) -> Option<u8> {
++        self.tiles.get(&tile).copied()
++    }
++}
++
++/// Snapshot sparse-window tile states (`cpu-written`, `gpu-written`, `pinned`, `aliased`, `lazy`,
++/// `mirrored`) without holding `STATE` across any memory scanning.
++pub(crate) fn tile_states_snapshot() -> SparseTileStatesSnapshot {
++    let gpu_telem_enabled = super::memory_report::tile_telemetry_enabled();
++    let mut tiles = FxHashMap::default();
++    let mut g = STATE.lock().unwrap();
++    if let Some(s) = g.as_mut() {
++        if gpu_telem_enabled {
++            drain_gpu_write_telem(&mut s.mapped);
++        }
++        tiles.reserve(s.mapped.len());
++        for (&va, e) in &s.mapped {
++            let mut flags = 0u8;
++            if e.src != 0 {
++                flags |= TILE_FLAG_MIRRORED;
++            } else if e.pool == LAZY {
++                flags |= TILE_FLAG_LAZY;
++            } else {
++                if e.sent.iter().any(|p| p.is_some()) {
++                    flags |= TILE_FLAG_CPU_WRITTEN;
++                }
++                if e.gpu_written {
++                    flags |= TILE_FLAG_GPU_WRITTEN;
++                }
++                if s.pinned.contains_key(&e.pool) {
++                    flags |= TILE_FLAG_PINNED;
++                }
++                if s.aliased_tiles.contains_key(&e.pool) {
++                    flags |= TILE_FLAG_ALIASED;
++                }
++            }
++            tiles.insert(va, flags);
++        }
++    }
++    SparseTileStatesSnapshot { gpu_telem_enabled, tiles }
++}
++
+ /// Periodic `XCL_TILE_TELEMETRY=1` breakdown of sparse window own tiles (CPU-written vs unsent
+ /// split into untouched, pinned, GPU-written, and aliased) plus lazy, mirrored, and dropped counts.
+ pub fn tile_activity_breakdown() -> Option<String> {
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index 8558802f..af307c05 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -750,6 +750,48 @@ static CPU_TEXTURES_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
+ /// the queue uploads go to, per device
+ static QUEUES: Mutex<BTreeMap<usize, ID3D12CommandQueue>> = Mutex::new(BTreeMap::new());
+ static UPLOADS: AtomicU64 = AtomicU64::new(0);
++/// `XCL_ACTIVITY=1` diagnostic: live placed textures that could not be kept in step with CPU memory
++/// (`res -> (va, byte_size)`), used to attribute zero pages in `coherent_title` allocations.
++static NOT_KEPT_IN_STEP: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
++
++pub(super) fn note_not_kept_in_step(res: usize, va: usize, size: usize) {
++    if res == 0 || va == 0 || size == 0 || !super::memory_report::enabled() {
++        return;
++    }
++    NOT_KEPT_IN_STEP.lock().unwrap().insert(res, (va, size));
++}
++
++/// Snapshot of live placed texture title-VA spans `(gpu_owned_or_not_kept, cpu_backed_sampled)`
++/// for background zero-page attribution. Takes `TEXTURES` and `NOT_KEPT_IN_STEP` separately.
++pub(crate) fn placed_texture_ranges_snapshot() -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
++    let (mut gpu_owned, sampled) = {
++        let t = TEXTURES.lock().unwrap();
++        let mut gpu = Vec::new();
++        let mut cpu = Vec::new();
++        for e in t.by_res.values().chain(t.shadowed.values()) {
++            let len = usize::try_from(e.tex.size()).unwrap_or(0);
++            if e.va == 0 || len == 0 {
++                continue;
++            }
++            if !e.cpu_backed {
++                gpu.push((e.va, len));
++            } else {
++                cpu.push((e.va, len));
++            }
++        }
++        (gpu, cpu)
++    };
++    {
++        let nk = NOT_KEPT_IN_STEP.lock().unwrap();
++        gpu_owned.reserve(nk.len());
++        for &(va, len) in nk.values() {
++            if va != 0 && len != 0 {
++                gpu_owned.push((va, len));
++            }
++        }
++    }
++    (gpu_owned, sampled)
++}
+ 
+ /// Number of textures kept in title memory and uploads done so far.
+ pub fn counts() -> (usize, u64) {
+@@ -1361,6 +1403,7 @@ pub(super) unsafe fn retire_overlapping(va: usize, len: usize) {
+ /// when all subresources shared a single state (used by `vram` to recycle reserved textures safely).
+ pub fn forget(res: usize) -> Option<D3D12_RESOURCE_STATES> {
+     STREAM_RECHECK.lock().unwrap().remove(&res);
++    NOT_KEPT_IN_STEP.lock().unwrap().remove(&res);
+     let (removed, to_remap, state) = {
+         let mut t = TEXTURES.lock().unwrap();
+         let (removed, delta, remap_ptrs, state) = t.remove(res);
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index fa5ec6ae..fb79e6d3 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -159,11 +159,20 @@ struct TitleRegion {
+     kind: TitleRegionKind,
+ }
+ 
++#[derive(Clone, Copy, Debug)]
++struct CoherentAllocMeta {
++    size: usize,
++    noaccess_only: bool,
++    from_xmem: bool,
++    /// Raw `PAGE_GRAPHICS_*` / Win32 protect flags (`VirtualAlloc`) or `XALLOC_ATTRIBUTES` (`XMemAllocDefault`).
++    flags_or_attrs: u64,
++}
++
+ /// Title `VirtualAlloc` reservations outside UMA/sparse windows (`base -> TitleRegion`).
+ static TITLE_REGIONS: std::sync::Mutex<std::collections::BTreeMap<usize, TitleRegion>> =
+     std::sync::Mutex::new(std::collections::BTreeMap::new());
+-/// Title allocations inside the UMA coherent window (`base -> (size, page_graphics_noaccess_only)`).
+-static TITLE_COHERENT_ALLOCS: std::sync::Mutex<std::collections::BTreeMap<usize, (usize, bool)>> =
++/// Title allocations inside the UMA coherent window (`base -> CoherentAllocMeta`).
++static TITLE_COHERENT_ALLOCS: std::sync::Mutex<std::collections::BTreeMap<usize, CoherentAllocMeta>> =
+     std::sync::Mutex::new(std::collections::BTreeMap::new());
+ 
+ const PAGE_GRAPHICS_NOACCESS: u32 = 0x800;
+@@ -181,12 +190,20 @@ fn forget_title_region(base: usize) {
+     }
+ }
+ 
+-fn note_title_coherent_alloc(base: usize, size: usize, protect: u32) {
++fn note_title_coherent_alloc(base: usize, size: usize, protect: u32, from_xmem: bool, flags_or_attrs: u64) {
+     if base == 0 || size == 0 {
+         return;
+     }
+-    let noaccess_only = (protect & PAGE_GRAPHICS_ANY) == PAGE_GRAPHICS_NOACCESS;
+-    TITLE_COHERENT_ALLOCS.lock().unwrap().insert(base, (size, noaccess_only));
++    let noaccess_only = !from_xmem && (protect & PAGE_GRAPHICS_ANY) == PAGE_GRAPHICS_NOACCESS;
++    TITLE_COHERENT_ALLOCS.lock().unwrap().insert(
++        base,
++        CoherentAllocMeta {
++            size,
++            noaccess_only,
++            from_xmem,
++            flags_or_attrs,
++        },
++    );
+ }
+ 
+ fn forget_title_coherent_alloc(base: usize) {
+@@ -1032,7 +1049,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t:
+             return q as *mut c_void;
+         }
+         if let Some(q) = uma.and_then(|u| u.alloc(rounded, align)) {
+-            note_title_coherent_alloc(q as usize, rounded, p);
++            note_title_coherent_alloc(q as usize, rounded, p, false, p as u64);
+             trace_mem("VirtualAlloc (graphics, UMA)", 0, rounded, t as u64, p, q as usize);
+             return q as *mut c_void;
+         }
+@@ -1053,7 +1070,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t:
+             return q as *mut c_void;
+         }
+         if let Some(q) = uma.and_then(|u| u.reserve(size, 0x1_0000)) {
+-            note_title_coherent_alloc(q as usize, size, p);
++            note_title_coherent_alloc(q as usize, size, p, false, p as u64);
+             mirrors::reserved(q as usize, size, t, p);
+             trace_mem("VirtualAlloc (graphics reserve, UMA)", 0, size, t as u64, p, q as usize);
+             return q as *mut c_void;
+@@ -1098,7 +1115,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t:
+             const KEEP: usize = 96 << 20;
+             let fits = u.size().saturating_sub(u.used()) >= size + KEEP;
+             if let Some(q) = fits.then(|| u.alloc(size, align)).flatten() {
+-                note_title_coherent_alloc(q as usize, size, p);
++                note_title_coherent_alloc(q as usize, size, p, false, p as u64);
+                 trace_mem("VirtualAlloc (graphics, coherent window)", 0, size, t as u64, p, q as usize);
+                 return q as *mut c_void;
+             }
+@@ -1520,7 +1537,7 @@ pub unsafe extern "system" fn XMemAllocDefault(size: usize, attrs: u64) -> *mut
+         return q as *mut c_void;
+     }
+     if let Some(q) = crate::gpu::uma::get().and_then(|u| u.alloc(rounded, align)) {
+-        note_title_coherent_alloc(q as usize, rounded, 0);
++        note_title_coherent_alloc(q as usize, rounded, 0, true, attrs);
+         trace_mem("XMemAlloc (graphics, UMA)", 0, rounded, attrs, 0, q as usize);
+         return q as *mut c_void;
+     }
+@@ -3031,11 +3048,90 @@ impl VaCensus {
+     }
+ }
+ 
++/// Zero-page breakdown for a single `coherent_title` allocation (`TITLE_COHERENT_ALLOCS`).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct CoherentAllocZero {
++    pub base: usize,
++    pub size: u64,
++    pub from_xmem: bool,
++    pub flags_or_attrs: u64,
++    pub zero_total: u64,
++    pub zero_rt_ds_uav: u64,
++    pub zero_sampled: u64,
++    pub zero_tail: u64,
++}
++
++/// Zero-page breakdown of committed `sparse_cpu` pages grouped by `0049` tile state.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct SparseCpuZeroBreakdown {
++    pub gpu_telem_enabled: bool,
++    pub cpu_written: ScanTotals,
++    pub unsent_gpu_written: ScanTotals,
++    pub unsent_pinned_only: ScanTotals,
++    pub unsent_aliased_only: ScanTotals,
++    pub unsent_untouched: ScanTotals,
++    pub lazy: ScanTotals,
++    pub mirrored: ScanTotals,
++    pub unmapped: ScanTotals,
++    /// Non-exclusive unsent overlaps (matching `0049` `sparse tile activity`).
++    pub unsent_gpu_any: ScanTotals,
++    pub unsent_pinned_any: ScanTotals,
++    pub unsent_aliased_any: ScanTotals,
++}
++
++impl SparseCpuZeroBreakdown {
++    fn record(&mut self, flags: Option<u8>, bytes: u64, is_zero: bool) {
++        use crate::hle::d3d12x::sparse::{
++            TILE_FLAG_ALIASED, TILE_FLAG_CPU_WRITTEN, TILE_FLAG_GPU_WRITTEN, TILE_FLAG_LAZY,
++            TILE_FLAG_MIRRORED, TILE_FLAG_PINNED,
++        };
++        let add = |t: &mut ScanTotals| {
++            t.committed = t.committed.saturating_add(bytes);
++            if is_zero {
++                t.zero = t.zero.saturating_add(bytes);
++            }
++        };
++        let Some(f) = flags else {
++            add(&mut self.unmapped);
++            return;
++        };
++        if f & TILE_FLAG_MIRRORED != 0 {
++            add(&mut self.mirrored);
++        } else if f & TILE_FLAG_LAZY != 0 {
++            add(&mut self.lazy);
++        } else if f & TILE_FLAG_CPU_WRITTEN != 0 {
++            add(&mut self.cpu_written);
++        } else {
++            let gpu = f & TILE_FLAG_GPU_WRITTEN != 0;
++            let pinned = f & TILE_FLAG_PINNED != 0;
++            let aliased = f & TILE_FLAG_ALIASED != 0;
++            if gpu {
++                add(&mut self.unsent_gpu_any);
++            }
++            if pinned {
++                add(&mut self.unsent_pinned_any);
++            }
++            if aliased {
++                add(&mut self.unsent_aliased_any);
++            }
++            if gpu {
++                add(&mut self.unsent_gpu_written);
++            } else if pinned {
++                add(&mut self.unsent_pinned_only);
++            } else if aliased {
++                add(&mut self.unsent_aliased_only);
++            } else {
++                add(&mut self.unsent_untouched);
++            }
++        }
++    }
++}
++
+ /// Snapshot produced by the low-frequency background zero-page scanner (`XCL_ACTIVITY=1`).
+ /// Separates GPU-visible memory (hard to demand-commit without GPU page faults) from CPU-only
+ /// title memory (candidate for first-write demand commit in the host runner), and cross-checks
+-/// tracked totals against a full read-free `VirtualQuery` address-space census.
+-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++/// tracked totals against a full `VirtualQuery` address-space census and untracked private zero scan.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct ZeroScanReport {
+     pub elapsed_ms: u64,
+     pub coherent_title: ScanTotals,
+@@ -3051,6 +3147,13 @@ pub struct ZeroScanReport {
+     pub phys_mapped_away: u64,
+     pub phys_lazy_uncommitted: u64,
+     pub va_census: VaCensus,
++    pub untracked_private: ScanTotals,
++    pub sparse_by_tile: SparseCpuZeroBreakdown,
++    pub coherent_alloc_count: usize,
++    pub coherent_zero_rt_ds_uav: u64,
++    pub coherent_zero_sampled: u64,
++    pub coherent_zero_tail: u64,
++    pub coherent_top_allocs: Vec<CoherentAllocZero>,
+ }
+ 
+ impl ZeroScanReport {
+@@ -3094,12 +3197,13 @@ impl ZeroScanReport {
+             .saturating_add(self.gpu_fallback.read_failed)
+             .saturating_add(self.cpu_plain.read_failed)
+             .saturating_add(self.phys_plain_home.read_failed)
++            .saturating_add(self.untracked_private.read_failed)
+     }
+ 
+     pub fn format_line(&self, scan_num: u32) -> String {
+         let mb = |b: u64| b >> 20;
+         format!(
+-            "memory zero-scan (#{scan_num}, {} ms): gpu-visible: coherent_title {}/{} MB zero (noaccess {} MB), coherent_xcl_free {}/{} MB zero, sparse_cpu {}/{} MB zero, gpu_fallback {}/{} MB zero (res {} MB); cpu-only: title_plain {}/{} MB zero (res {} MB), phys_plain_home {}/{} MB zero (phys_alloc {} MB, mapped_away {} MB, lazy_uncommitted {} MB); read_failed {} MB; va-census: committed {} MB (readable {} MB, unreadable {} MB; priv {} MB, mapped {} MB, image {} MB), tracked {} MB (readable {} MB), untracked {} MB (readable {} MB)",
++            "memory zero-scan (#{scan_num}, {} ms): gpu-visible: coherent_title {}/{} MB zero (noaccess {} MB), coherent_xcl_free {}/{} MB zero, sparse_cpu {}/{} MB zero, gpu_fallback {}/{} MB zero (res {} MB); cpu-only: title_plain {}/{} MB zero (res {} MB), phys_plain_home {}/{} MB zero (phys_alloc {} MB, mapped_away {} MB, lazy_uncommitted {} MB); read_failed {} MB; va-census: committed {} MB (readable {} MB, unreadable {} MB; priv {} MB, mapped {} MB, image {} MB), tracked {} MB (readable {} MB), untracked {} MB (readable {} MB, priv_zero {}/{} MB)",
+             self.elapsed_ms,
+             mb(self.coherent_title.zero),
+             mb(self.coherent_title.committed),
+@@ -3130,8 +3234,74 @@ impl ZeroScanReport {
+             mb(self.tracked_readable()),
+             mb(self.untracked_committed()),
+             mb(self.untracked_readable()),
++            mb(self.untracked_private.zero),
++            mb(self.untracked_private.committed),
+         )
+     }
++
++    pub fn format_sparse_tile_line(&self, scan_num: u32) -> String {
++        let mb = |b: u64| b >> 20;
++        let s = &self.sparse_by_tile;
++        format!(
++            "memory zero-scan (#{scan_num}) sparse_cpu by tile (gpu_telem={}): cpu-written {}/{} MB, gpu-written {}/{} MB, pinned-only {}/{} MB, aliased-only {}/{} MB, untouched {}/{} MB, lazy {}/{} MB, mirrored {}/{} MB, unmapped {}/{} MB; unsent-overlaps: gpu_any {}/{} MB, pinned_any {}/{} MB, aliased_any {}/{} MB",
++            if s.gpu_telem_enabled { "on" } else { "off" },
++            mb(s.cpu_written.zero),
++            mb(s.cpu_written.committed),
++            mb(s.unsent_gpu_written.zero),
++            mb(s.unsent_gpu_written.committed),
++            mb(s.unsent_pinned_only.zero),
++            mb(s.unsent_pinned_only.committed),
++            mb(s.unsent_aliased_only.zero),
++            mb(s.unsent_aliased_only.committed),
++            mb(s.unsent_untouched.zero),
++            mb(s.unsent_untouched.committed),
++            mb(s.lazy.zero),
++            mb(s.lazy.committed),
++            mb(s.mirrored.zero),
++            mb(s.mirrored.committed),
++            mb(s.unmapped.zero),
++            mb(s.unmapped.committed),
++            mb(s.unsent_gpu_any.zero),
++            mb(s.unsent_gpu_any.committed),
++            mb(s.unsent_pinned_any.zero),
++            mb(s.unsent_pinned_any.committed),
++            mb(s.unsent_aliased_any.zero),
++            mb(s.unsent_aliased_any.committed),
++        )
++    }
++
++    pub fn format_coherent_alloc_lines(&self, scan_num: u32) -> Vec<String> {
++        let mb = |b: u64| b >> 20;
++        let mut lines = Vec::with_capacity(1 + self.coherent_top_allocs.len());
++        lines.push(format!(
++            "memory zero-scan (#{scan_num}) coherent_title breakdown ({} allocs): zero {}/{} MB [not-kept-rt/ds/uav {} MB, sampled-tex {} MB, tail/other {} MB]",
++            self.coherent_alloc_count,
++            mb(self.coherent_title.zero),
++            mb(self.coherent_title.committed),
++            mb(self.coherent_zero_rt_ds_uav),
++            mb(self.coherent_zero_sampled),
++            mb(self.coherent_zero_tail),
++        ));
++        for (idx, a) in self.coherent_top_allocs.iter().enumerate() {
++            let origin = if a.from_xmem {
++                format!("XMem attrs={:#x}", a.flags_or_attrs)
++            } else {
++                format!("VA prot={:#x}", a.flags_or_attrs)
++            };
++            lines.push(format!(
++                "memory zero-scan (#{scan_num}) coherent top #{}: va={:#x} size={} MB zero={} MB [rt/ds/uav={} MB, sampled={} MB, tail={} MB] {}",
++                idx + 1,
++                a.base,
++                mb(a.size),
++                mb(a.zero_total),
++                mb(a.zero_rt_ds_uav),
++                mb(a.zero_sampled),
++                mb(a.zero_tail),
++                origin,
++            ));
++        }
++        lines
++    }
+ }
+ 
+ fn slice_is_all_zero(bytes: &[u8]) -> bool {
+@@ -3252,10 +3422,76 @@ fn subtract_ranges(base_ranges: &[(usize, usize)], sub: &[(usize, usize)]) -> Ve
+     out
+ }
+ 
++/// Intersect two half-open `(base, len)` range sets, returning sorted, non-overlapping ranges.
++fn intersect_ranges(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
++    let ma = merge_ranges(a);
++    let mb = merge_ranges(b);
++    let (mut i, mut j) = (0usize, 0usize);
++    let mut out = Vec::new();
++    while i < ma.len() && j < mb.len() {
++        let (a0, al) = ma[i];
++        let (b0, bl) = mb[j];
++        let a1 = a0.saturating_add(al);
++        let b1 = b0.saturating_add(bl);
++        let s = a0.max(b0);
++        let e = a1.min(b1);
++        if s < e {
++            out.push((s, e - s));
++        }
++        if a1 <= b1 {
++            i += 1;
++        } else {
++            j += 1;
++        }
++    }
++    out
++}
++
++/// Total overlapping bytes between a sorted, non-overlapping slice `merged` and `[base, base + len)`.
++fn ranges_overlap_bytes(merged: &[(usize, usize)], base: usize, len: usize) -> u64 {
++    if merged.is_empty() || len == 0 {
++        return 0;
++    }
++    let end = base.saturating_add(len);
++    let mut idx = merged.partition_point(|&(s, l)| s.saturating_add(l) <= base);
++    let mut total = 0u64;
++    while idx < merged.len() {
++        let (s, l) = merged[idx];
++        if s >= end {
++            break;
++        }
++        let e = s.saturating_add(l);
++        let os = s.max(base);
++        let oe = e.min(end);
++        if os < oe {
++            total = total.saturating_add((oe - os) as u64);
++        }
++        idx += 1;
++    }
++    total
++}
++
++fn push_coalesced_range(out: &mut Vec<(usize, usize)>, start: usize, len: usize) {
++    if len == 0 {
++        return;
++    }
++    if let Some(last) = out.last_mut() {
++        if last.0.saturating_add(last.1) == start {
++            last.1 = last.1.saturating_add(len);
++            return;
++        }
++    }
++    out.push((start, len));
++}
++
+ /// Scan committed, readable 64 KiB pages across `ranges` using fault-safe
+ /// `ReadProcessMemory(GetCurrentProcess(), ...)` after `VirtualQuery` filtering (skipping
+ /// `MEM_RESERVE`, `PAGE_NOACCESS`, `PAGE_GUARD`, and `kernelx::lazy` pages without touching them).
+-unsafe fn scan_ranges(ranges: &[(usize, usize)]) -> ScanTotals {
++/// Invokes `on_page(page_va, bytes, is_zero)` for every successfully read page.
++unsafe fn scan_ranges_with(
++    ranges: &[(usize, usize)],
++    mut on_page: impl FnMut(usize, usize, bool),
++) -> ScanTotals {
+     const STEP: usize = 64 << 10;
+     const YIELD_BYTES: usize = 1 << 20;
+     let merged = merge_ranges(ranges);
+@@ -3289,9 +3525,11 @@ unsafe fn scan_ranges(ranges: &[(usize, usize)]) -> ScanTotals {
+                                 Some(true) => {
+                                     totals.committed = totals.committed.saturating_add(step as u64);
+                                     totals.zero = totals.zero.saturating_add(step as u64);
++                                    on_page(p, step, true);
+                                 }
+                                 Some(false) => {
+                                     totals.committed = totals.committed.saturating_add(step as u64);
++                                    on_page(p, step, false);
+                                 }
+                                 None => {
+                                     totals.read_failed = totals.read_failed.saturating_add(step as u64);
+@@ -3315,10 +3553,45 @@ unsafe fn scan_ranges(ranges: &[(usize, usize)]) -> ScanTotals {
+     totals
+ }
+ 
++unsafe fn scan_ranges(ranges: &[(usize, usize)]) -> ScanTotals {
++    scan_ranges_with(ranges, |_, _, _| {})
++}
++
++unsafe fn scan_ranges_collecting_zeros(ranges: &[(usize, usize)]) -> (ScanTotals, Vec<(usize, usize)>) {
++    let mut zeros = Vec::new();
++    let totals = scan_ranges_with(ranges, |va, len, is_zero| {
++        if is_zero {
++            push_coalesced_range(&mut zeros, va, len);
++        }
++    });
++    (totals, zeros)
++}
++
++unsafe fn scan_sparse_ranges_by_tile(
++    ranges: &[(usize, usize)],
++    states: &crate::hle::d3d12x::sparse::SparseTileStatesSnapshot,
++) -> (ScanTotals, SparseCpuZeroBreakdown) {
++    let mut breakdown = SparseCpuZeroBreakdown {
++        gpu_telem_enabled: states.gpu_telem_enabled,
++        ..Default::default()
++    };
++    let totals = scan_ranges_with(ranges, |va, len, is_zero| {
++        let tile = va & !(PHYS_PAGE - 1);
++        breakdown.record(states.get(tile), len as u64, is_zero);
++    });
++    (totals, breakdown)
++}
++
+ /// Walk `[start, end)` with `VirtualQuery` (metadata only, zero memory reads) to account for
+-/// committed bytes by `MEM_PRIVATE` / `MEM_MAPPED` / `MEM_IMAGE` and read accessibility.
+-unsafe fn virtual_query_va_census_range(start: usize, end: usize) -> VaCensus {
++/// committed bytes by `MEM_PRIVATE` / `MEM_MAPPED` / `MEM_IMAGE` and read accessibility, optionally
++/// collecting committed readable `MEM_PRIVATE` spans.
++unsafe fn virtual_query_va_census_range_with_private(
++    start: usize,
++    end: usize,
++    collect_private_readable: bool,
++) -> (VaCensus, Vec<(usize, usize)>) {
+     let mut census = VaCensus::default();
++    let mut priv_readable = Vec::new();
+     let mut addr = start;
+     while addr < end {
+         let mut mbi: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+@@ -3331,10 +3604,16 @@ unsafe fn virtual_query_va_census_range(start: usize, end: usize) -> VaCensus {
+             break;
+         }
+         if mbi.State == mem::MEM_COMMIT {
+-            let bytes = (reg_end.min(end) - addr) as u64;
++            let span_len = reg_end.min(end) - addr;
++            let bytes = span_len as u64;
+             let readable = is_readable_protect(mbi.Protect);
+             match (mbi.Type, readable) {
+-                (mem::MEM_PRIVATE, true) => census.private_readable = census.private_readable.saturating_add(bytes),
++                (mem::MEM_PRIVATE, true) => {
++                    census.private_readable = census.private_readable.saturating_add(bytes);
++                    if collect_private_readable && span_len > 0 {
++                        push_coalesced_range(&mut priv_readable, addr, span_len);
++                    }
++                }
+                 (mem::MEM_PRIVATE, false) => census.private_unreadable = census.private_unreadable.saturating_add(bytes),
+                 (mem::MEM_MAPPED, true) => census.mapped_readable = census.mapped_readable.saturating_add(bytes),
+                 (mem::MEM_MAPPED, false) => census.mapped_unreadable = census.mapped_unreadable.saturating_add(bytes),
+@@ -3346,12 +3625,18 @@ unsafe fn virtual_query_va_census_range(start: usize, end: usize) -> VaCensus {
+         }
+         addr = reg_end;
+     }
+-    census
++    (census, priv_readable)
++}
++
++#[cfg(test)]
++unsafe fn virtual_query_va_census_range(start: usize, end: usize) -> VaCensus {
++    virtual_query_va_census_range_with_private(start, end, false).0
+ }
+ 
+ /// Walk the entire user-mode address space with `VirtualQuery` (metadata only, zero memory reads)
+-/// to account for all committed bytes by `MEM_PRIVATE` / `MEM_MAPPED` / `MEM_IMAGE` and readability.
+-unsafe fn virtual_query_va_census() -> VaCensus {
++/// to account for all committed bytes by `MEM_PRIVATE` / `MEM_MAPPED` / `MEM_IMAGE` and readability,
++/// returning committed readable `MEM_PRIVATE` ranges for untracked zero-page scanning.
++unsafe fn virtual_query_va_census_with_private() -> (VaCensus, Vec<(usize, usize)>) {
+     use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+     let mut si: SYSTEM_INFO = std::mem::zeroed();
+     GetSystemInfo(&mut si);
+@@ -3360,29 +3645,80 @@ unsafe fn virtual_query_va_census() -> VaCensus {
+         0 => 0x0000_7FFF_FFFF_FFFFusize,
+         v => v,
+     };
+-    virtual_query_va_census_range(min_addr, max_addr)
++    virtual_query_va_census_range_with_private(min_addr, max_addr, true)
++}
++
++/// Attribute `coherent_zero_runs` against live placed GPU-owned/not-kept RT/DS/UAV textures and
++/// sampled textures, returning global `(rt_ds_uav, sampled, tail)` zero bytes and top 20
++/// `coherent_title` allocations sorted by zero bytes descending.
++fn attribute_coherent_zeros(
++    allocs: &[(usize, CoherentAllocMeta)],
++    coherent_zero_runs: &[(usize, usize)],
++    placed_gpu_owned_raw: &[(usize, usize)],
++    placed_sampled_raw: &[(usize, usize)],
++) -> (u64, u64, u64, Vec<CoherentAllocZero>) {
++    let zeros_merged = merge_ranges(coherent_zero_runs);
++    let gpu_owned_merged = merge_ranges(placed_gpu_owned_raw);
++    let sampled_merged = merge_ranges(placed_sampled_raw);
++
++    let zero_in_gpu_owned = intersect_ranges(&zeros_merged, &gpu_owned_merged);
++    let zero_not_gpu_owned = subtract_ranges(&zeros_merged, &gpu_owned_merged);
++    let zero_in_sampled = intersect_ranges(&zero_not_gpu_owned, &sampled_merged);
++
++    let total_zero = ranges_total_bytes(&zeros_merged);
++    let global_rt_ds_uav = ranges_total_bytes(&zero_in_gpu_owned);
++    let global_sampled = ranges_total_bytes(&zero_in_sampled);
++    let global_tail = total_zero.saturating_sub(global_rt_ds_uav.saturating_add(global_sampled));
++
++    let mut per_alloc: Vec<CoherentAllocZero> = allocs
++        .iter()
++        .filter_map(|&(base, meta)| {
++            let zero_total = ranges_overlap_bytes(&zeros_merged, base, meta.size);
++            if zero_total == 0 {
++                return None;
++            }
++            let zero_rt_ds_uav = ranges_overlap_bytes(&zero_in_gpu_owned, base, meta.size);
++            let zero_sampled = ranges_overlap_bytes(&zero_in_sampled, base, meta.size);
++            let zero_tail = zero_total.saturating_sub(zero_rt_ds_uav.saturating_add(zero_sampled));
++            Some(CoherentAllocZero {
++                base,
++                size: meta.size as u64,
++                from_xmem: meta.from_xmem,
++                flags_or_attrs: meta.flags_or_attrs,
++                zero_total,
++                zero_rt_ds_uav,
++                zero_sampled,
++                zero_tail,
++            })
++        })
++        .collect();
++    per_alloc.sort_unstable_by(|a, b| b.zero_total.cmp(&a.zero_total).then_with(|| b.size.cmp(&a.size)));
++    per_alloc.truncate(20);
++    (global_rt_ds_uav, global_sampled, global_tail, per_alloc)
+ }
+ 
+ /// Run one background zero-page diagnostic scan over XCL-owned and title-allocated memory regions,
+ /// merging and making all tracked categories pairwise disjoint before scanning, followed by a
+-/// read-free full-VA `VirtualQuery` census.
++/// full-VA `VirtualQuery` census and an untracked `MEM_PRIVATE` zero scan.
+ pub fn scan_zero_memory_snapshot() -> ZeroScanReport {
+     let t0 = std::time::Instant::now();
+     let uma = crate::gpu::uma::get();
+     let committed_win_ranges = merge_ranges(&uma.map_or_else(Vec::new, |u| u.committed_ranges()));
+     let raw_sparse_ranges = uma.map_or_else(Vec::new, |u| u.sparse_window_ranges());
+ 
+-    let (mut raw_coherent_title, raw_coherent_noaccess) = {
++    let (coherent_allocs, mut raw_coherent_title, raw_coherent_noaccess) = {
+         let g = TITLE_COHERENT_ALLOCS.lock().unwrap();
++        let mut allocs = Vec::with_capacity(g.len());
+         let mut ranges = Vec::with_capacity(g.len());
+         let mut noaccess = Vec::new();
+-        for (&base, &(size, is_noaccess)) in g.iter() {
+-            ranges.push((base, size));
+-            if is_noaccess {
+-                noaccess.push((base, size));
++        for (&base, &meta) in g.iter() {
++            allocs.push((base, meta));
++            ranges.push((base, meta.size));
++            if meta.noaccess_only {
++                noaccess.push((base, meta.size));
+             }
+         }
+-        (ranges, noaccess)
++        (allocs, ranges, noaccess)
+     };
+ 
+     let (raw_gpu_fb, raw_cpu_plain) = {
+@@ -3460,18 +3796,41 @@ pub fn scan_zero_memory_snapshot() -> ZeroScanReport {
+     raw_phys_plain.extend_from_slice(&away_ranges);
+     let phys_plain_ranges = subtract_ranges(&raw_phys_plain, &covered_all);
+ 
+-    let (coherent_title, coherent_xcl_free, sparse_cpu, gpu_fallback, cpu_plain, phys_plain_home, va_census) = unsafe {
++    let mut covered_tracked = Vec::with_capacity(covered_all.len() + phys_plain_ranges.len());
++    covered_tracked.extend_from_slice(&covered_all);
++    covered_tracked.extend_from_slice(&phys_plain_ranges);
++    let covered_tracked = merge_ranges(&covered_tracked);
++
++    // Snapshot sparse tile states and placed texture ranges before scanning (zero locks held during reads).
++    let sparse_tile_states = crate::hle::d3d12x::sparse::tile_states_snapshot();
++    let (placed_gpu_owned, placed_sampled) = crate::hle::d3d12x::title_textures::placed_texture_ranges_snapshot();
++
++    let (
++        (coherent_title, coherent_zero_runs),
++        coherent_xcl_free,
++        (sparse_cpu, sparse_by_tile),
++        gpu_fallback,
++        cpu_plain,
++        phys_plain_home,
++        (va_census, private_readable_ranges),
++    ) = unsafe {
+         (
+-            scan_ranges(&coherent_title_ranges),
++            scan_ranges_collecting_zeros(&coherent_title_ranges),
+             scan_ranges(&coherent_xcl_free_ranges),
+-            scan_ranges(&sparse_win_ranges),
++            scan_sparse_ranges_by_tile(&sparse_win_ranges, &sparse_tile_states),
+             scan_ranges(&gpu_fb_ranges),
+             scan_ranges(&cpu_plain_ranges),
+             scan_ranges(&phys_plain_ranges),
+-            virtual_query_va_census(),
++            virtual_query_va_census_with_private(),
+         )
+     };
+ 
++    let untracked_priv_ranges = subtract_ranges(&private_readable_ranges, &covered_tracked);
++    let untracked_private = unsafe { scan_ranges(&untracked_priv_ranges) };
++
++    let (coherent_zero_rt_ds_uav, coherent_zero_sampled, coherent_zero_tail, coherent_top_allocs) =
++        attribute_coherent_zeros(&coherent_allocs, &coherent_zero_runs, &placed_gpu_owned, &placed_sampled);
++
+     ZeroScanReport {
+         elapsed_ms: t0.elapsed().as_millis() as u64,
+         coherent_title,
+@@ -3487,6 +3846,13 @@ pub fn scan_zero_memory_snapshot() -> ZeroScanReport {
+         phys_mapped_away,
+         phys_lazy_uncommitted,
+         va_census,
++        untracked_private,
++        sparse_by_tile,
++        coherent_alloc_count: coherent_allocs.len(),
++        coherent_zero_rt_ds_uav,
++        coherent_zero_sampled,
++        coherent_zero_tail,
++        coherent_top_allocs,
+     }
+ }
+ 
+@@ -6685,11 +7051,13 @@ mod tests {
+                 other_readable: 0,
+                 other_unreadable: 0,
+             },
++            untracked_private: ScanTotals { committed: 1000 << 20, unreadable: 0, zero: 250 << 20, read_failed: 1 << 20 },
++            ..Default::default()
+         };
+         assert_eq!(r.tracked_readable(), 6427 << 20);
+         assert_eq!(r.tracked_unreadable(), 15 << 20);
+         assert_eq!(r.tracked_committed(), 6442 << 20);
+-        assert_eq!(r.total_read_failed(), 3 << 20);
++        assert_eq!(r.total_read_failed(), 4 << 20);
+         assert_eq!(r.untracked_committed(), (7550 - 6442) << 20);
+         assert_eq!(r.untracked_readable(), (7500 - 6427) << 20);
+         let line = r.format_line(2);
+@@ -6697,13 +7065,123 @@ mod tests {
+         assert!(line.contains("coherent_title 400/2896 MB zero (noaccess 128 MB)"), "{line}");
+         assert!(line.contains("title_plain 900/2000 MB zero (res 4000 MB)"), "{line}");
+         assert!(line.contains("phys_alloc 1500 MB, mapped_away 1200 MB, lazy_uncommitted 600 MB"), "{line}");
+-        assert!(line.contains("read_failed 3 MB;"), "{line}");
++        assert!(line.contains("read_failed 4 MB;"), "{line}");
+         assert!(
+-            line.contains("va-census: committed 7550 MB (readable 7500 MB, unreadable 50 MB; priv 7050 MB, mapped 200 MB, image 300 MB), tracked 6442 MB (readable 6427 MB), untracked 1108 MB (readable 1073 MB)"),
++            line.contains("va-census: committed 7550 MB (readable 7500 MB, unreadable 50 MB; priv 7050 MB, mapped 200 MB, image 300 MB), tracked 6442 MB (readable 6427 MB), untracked 1108 MB (readable 1073 MB, priv_zero 250/1000 MB)"),
+             "{line}"
+         );
+     }
+ 
++    #[test]
++    fn intersect_ranges_and_coherent_zero_attribution_splits_rt_sampled_and_tail() {
++        assert_eq!(
++            intersect_ranges(&[(0x1000, 0x5000), (0x8000, 0x3000)], &[(0x2000, 0x2000), (0x5000, 0x4000)]),
++            vec![(0x2000, 0x2000), (0x5000, 0x1000), (0x8000, 0x1000)]
++        );
++        let mb = 1usize << 20;
++        let allocs = [
++            (
++                0x23_0000_0000,
++                CoherentAllocMeta { size: 100 * mb, noaccess_only: false, from_xmem: false, flags_or_attrs: 0x2004 },
++            ),
++            (
++                0x23_1000_0000,
++                CoherentAllocMeta { size: 50 * mb, noaccess_only: false, from_xmem: true, flags_or_attrs: 0x0041_0004 },
++            ),
++        ];
++        // First alloc has 80 MB zero (30 MB RT/DS/UAV, 10 MB sampled, 40 MB tail).
++        // Second alloc has 40 MB zero (all tail).
++        let zeros = [(0x23_0000_0000, 80 * mb), (0x23_1000_0000, 40 * mb)];
++        let rt_ds_uav = [(0x23_0000_0000, 30 * mb)];
++        // Deliberately overlap sampled with rt_ds_uav by 5 MB to verify no double-counting.
++        let sampled = [(0x23_0000_0000 + 25 * mb, 15 * mb)];
++
++        let (g_rt, g_sm, g_tail, top) = attribute_coherent_zeros(&allocs, &zeros, &rt_ds_uav, &sampled);
++        assert_eq!(g_rt, (30 * mb) as u64);
++        assert_eq!(g_sm, (10 * mb) as u64);
++        assert_eq!(g_tail, (80 * mb) as u64);
++        assert_eq!(top.len(), 2);
++        assert_eq!(top[0].base, 0x23_0000_0000);
++        assert_eq!(top[0].zero_total, (80 * mb) as u64);
++        assert_eq!(top[0].zero_rt_ds_uav, (30 * mb) as u64);
++        assert_eq!(top[0].zero_sampled, (10 * mb) as u64);
++        assert_eq!(top[0].zero_tail, (40 * mb) as u64);
++        assert_eq!(top[1].base, 0x23_1000_0000);
++        assert_eq!(top[1].zero_tail, (40 * mb) as u64);
++
++        let report = ZeroScanReport {
++            coherent_title: ScanTotals { committed: (150 * mb) as u64, unreadable: 0, zero: (120 * mb) as u64, read_failed: 0 },
++            coherent_alloc_count: 2,
++            coherent_zero_rt_ds_uav: g_rt,
++            coherent_zero_sampled: g_sm,
++            coherent_zero_tail: g_tail,
++            coherent_top_allocs: top,
++            ..Default::default()
++        };
++        let lines = report.format_coherent_alloc_lines(1);
++        assert_eq!(lines.len(), 3);
++        assert!(lines[0].contains("zero 120/150 MB [not-kept-rt/ds/uav 30 MB, sampled-tex 10 MB, tail/other 80 MB]"), "{}", lines[0]);
++        assert!(lines[1].contains("coherent top #1: va=0x2300000000 size=100 MB zero=80 MB [rt/ds/uav=30 MB, sampled=10 MB, tail=40 MB] VA prot=0x2004"), "{}", lines[1]);
++        assert!(lines[2].contains("coherent top #2: va=0x2310000000 size=50 MB zero=40 MB [rt/ds/uav=0 MB, sampled=0 MB, tail=40 MB] XMem attrs=0x410004"), "{}", lines[2]);
++    }
++
++    #[test]
++    fn sparse_cpu_zero_breakdown_classifies_0049_tile_states_and_overlaps() {
++        use crate::hle::d3d12x::sparse::{
++            TILE_FLAG_ALIASED, TILE_FLAG_CPU_WRITTEN, TILE_FLAG_GPU_WRITTEN, TILE_FLAG_LAZY,
++            TILE_FLAG_MIRRORED, TILE_FLAG_PINNED,
++        };
++        let mb = 1u64 << 20;
++        let mut b = SparseCpuZeroBreakdown { gpu_telem_enabled: true, ..Default::default() };
++        b.record(Some(TILE_FLAG_CPU_WRITTEN | TILE_FLAG_PINNED), 2 * mb, false);
++        b.record(Some(TILE_FLAG_GPU_WRITTEN | TILE_FLAG_PINNED), 3 * mb, true);
++        b.record(Some(TILE_FLAG_PINNED), 4 * mb, true);
++        b.record(Some(TILE_FLAG_ALIASED), 1 * mb, true);
++        b.record(Some(0), 5 * mb, true);
++        b.record(Some(TILE_FLAG_LAZY), 6 * mb, true);
++        b.record(Some(TILE_FLAG_MIRRORED), 7 * mb, false);
++        b.record(None, 8 * mb, true);
++
++        assert_eq!(b.cpu_written.committed, 2 * mb);
++        assert_eq!(b.cpu_written.zero, 0);
++        assert_eq!(b.unsent_gpu_written.zero, 3 * mb);
++        assert_eq!(b.unsent_pinned_only.zero, 4 * mb);
++        assert_eq!(b.unsent_aliased_only.zero, 1 * mb);
++        assert_eq!(b.unsent_untouched.zero, 5 * mb);
++        assert_eq!(b.lazy.zero, 6 * mb);
++        assert_eq!(b.mirrored.committed, 7 * mb);
++        assert_eq!(b.unmapped.zero, 8 * mb);
++        assert_eq!(b.unsent_gpu_any.zero, 3 * mb);
++        assert_eq!(b.unsent_pinned_any.zero, 7 * mb);
++        assert_eq!(b.unsent_aliased_any.zero, 1 * mb);
++
++        let r = ZeroScanReport { sparse_by_tile: b, ..Default::default() };
++        let line = r.format_sparse_tile_line(3);
++        assert!(line.contains("gpu_telem=on"), "{line}");
++        assert!(line.contains("cpu-written 0/2 MB, gpu-written 3/3 MB, pinned-only 4/4 MB, aliased-only 1/1 MB, untouched 5/5 MB, lazy 6/6 MB, mirrored 0/7 MB, unmapped 8/8 MB"), "{line}");
++        assert!(line.contains("unsent-overlaps: gpu_any 3/3 MB, pinned_any 7/7 MB, aliased_any 1/1 MB"), "{line}");
++    }
++
++    #[test]
++    fn va_census_with_private_ranges_captures_untracked_private_zeros() {
++        unsafe {
++            let total = 4 * PHYS_PAGE;
++            // Direct OS VirtualAlloc (untracked by kernelx::TITLE_REGIONS): 3 pages committed (2 zero, 1 non-zero).
++            let base = mem::VirtualAlloc(std::ptr::null(), total, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
++            assert_ne!(base, 0);
++            assert!(!mem::VirtualAlloc(base as *const c_void, 3 * PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
++            *((base + 2 * PHYS_PAGE + 99) as *mut u8) = 0xCC;
++
++            let (census, priv_ranges) = virtual_query_va_census_range_with_private(base, base + total, true);
++            assert_eq!(census.private_readable, (3 * PHYS_PAGE) as u64);
++            let scanned = scan_ranges(&priv_ranges);
++            assert_eq!(scanned.committed, (3 * PHYS_PAGE) as u64);
++            assert_eq!(scanned.zero, (2 * PHYS_PAGE) as u64);
++
++            assert_ne!(mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE), 0);
++        }
++    }
++
+     #[test]
+     fn virtual_alloc_and_free_track_cpu_plain_regions_and_va_census_in_zero_scan() {
+         unsafe {
+diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
+index 693ae011..e6c56287 100644
+--- a/crates/xcl/src/host.rs
++++ b/crates/xcl/src/host.rs
+@@ -115,6 +115,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
+     if std::env::var_os("XCL_ACTIVITY").is_none() && boot.config.activity {
+         std::env::set_var("XCL_ACTIVITY", "1");
+     }
++    if std::env::var_os("XCL_TILE_TELEMETRY").is_none() && boot.config.tile_telemetry {
++        std::env::set_var("XCL_TILE_TELEMETRY", "1");
++    }
+     let mut boot = boot;
+     let console_imports = crate::inspect::console_imports(&boot.exe_path);
+     let has_console_imports = console_imports.as_ref().is_some_and(|imports| !imports.is_empty());
+@@ -329,6 +332,10 @@ pub fn host_main(boot_path: &Path) -> i32 {
+                     scan_num = scan_num.saturating_add(1);
+                     let report = crate::hle::kernelx::scan_zero_memory_snapshot();
+                     crate::xlog_info!("{}", report.format_line(scan_num));
++                    crate::xlog_info!("{}", report.format_sparse_tile_line(scan_num));
++                    for line in report.format_coherent_alloc_lines(scan_num) {
++                        crate::xlog_info!("{line}");
++                    }
+                 }
+             });
+             if let Err(e) = scanner {
+-- 
+2.48.1.windows.1
+
