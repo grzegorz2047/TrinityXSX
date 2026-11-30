@@ -1,4 +1,4 @@
-From 52544bc745ab89c6ef9a2a3b8788cd1823934885 Mon Sep 17 00:00:00 2001
+From 98b308fa28127f3fc158d56ab1f2119004f510b9 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 17:56:41 +0100
 Subject: [PATCH 55/56] kernelx/sparse: harden lazy read guards and OOM failure
@@ -11,38 +11,50 @@ Preparation patch with zero behavior change on sparse allocations:
   distinguish `PhysAway` vs `Backing` lazy entries and detach on
   `FreeTitlePhysicalPages` so normal commits clear stale marks while
   backing decommits never unmark `AWAY` pages.
+- Unconditionally clear lazy marks on every VA release path before reuse
+  (`VirtualFree(MEM_RELEASE)` via pre-release `VirtualQuery` span sizing,
+  `VirtualFreeEx`, `XMemFreeDefault`, `FreeTitlePhysicalPages`,
+  `placeholders::free`, `sparse::free`, and `uma::{sparse_release,
+  view_release, free}`).
 - Harden all physical-page and sparse OOM failure paths: 3-state `UnmapAway`
   with clean `ERROR_NOT_ENOUGH_MEMORY` and intact `away` in `map_pages`
   (non-home and scatter), `resolve_physical_pages`, `home_again`,
   `commit_homes_ahead`, `commit_homes_with_aliases`, `commit_sparse`,
   `move_away`, and 2-pass `write_physical_pages`.
 - Harden deferred GPU readback OOM handling in `sparse.rs`: unified monotonic
-  sequence ordering across sync/imm/rb queues, newer copies invalidating
-  older deferred copies of the same tile/range, bounded retained readback
+  sequence ordering across sync/imm/rb queues, per-range `landed_rb_seqs`
+  subrange filtering so newer readbacks at one offset never drop older
+  deferred readbacks at disjoint offsets (while trimming partial overlaps),
+  non-zero window tile generations (`next_gen()` on create and decommit) so
+  stale readbacks never match after re-commit, bounded retained readback
   buffers blocking instead of dropping GPU bytes, exponential backoff with
-  rate-limited warnings instead of 500 us polling, and page-fault-first
-  landing in `lazy::handler` before exposing zeros.
+  rate-limited warnings, and deferred readback landing in `lazy::ensure`,
+  `commit_tracked`, `commit_tracked_prot`, and VEH `lazy::handler` before
+  exposing zeros.
 - Keep `gpu::shader::readable` strict (committed-only) for crash/C++
   exception loggers and add explicit `readable_or_lazy` for valid lazy
-  ranges; ensure `cpu_writes` commits lazy destinations; return
-  `E_OUTOFMEMORY` for DirectStorage virtual destinations (plain, sparse,
-  and parallel pipeline); guard `ReadFile`/`ReadFileEx` and `eh` CLZERO;
-  log page-fault commit failures.
+  ranges; ensure `cpu_writes` and `frame::writable` commit lazy destinations;
+  return `E_OUTOFMEMORY` for DirectStorage virtual destinations (plain,
+  sparse, and parallel pipeline); guard `ReadFile`/`ReadFileEx` and `eh`
+  CLZERO; log page-fault commit failures.
 ---
  crates/xcl/src/eh.rs                        |  109 +-
  crates/xcl/src/gpu/shader.rs                |   59 +-
+ crates/xcl/src/gpu/uma.rs                   |   13 +-
  crates/xcl/src/hle/d3d12x/console_heap.rs   |    2 +-
  crates/xcl/src/hle/d3d12x/cpu_writes.rs     |   56 +-
+ crates/xcl/src/hle/d3d12x/frame.rs          |   26 +-
  crates/xcl/src/hle/d3d12x/list_x.rs         |    5 +
- crates/xcl/src/hle/d3d12x/sparse.rs         | 1995 +++++++++++++++++--
+ crates/xcl/src/hle/d3d12x/sparse.rs         | 2281 +++++++++++++++++--
  crates/xcl/src/hle/d3d12x/title_textures.rs |    8 +-
  crates/xcl/src/hle/dstorage.rs              |  126 +-
  crates/xcl/src/hle/dstorage/parallel.rs     |   31 +-
- crates/xcl/src/hle/kernelx.rs               |  501 +++--
- crates/xcl/src/hle/kernelx/lazy.rs          |  564 +++++-
+ crates/xcl/src/hle/kernelx.rs               |  619 +++--
+ crates/xcl/src/hle/kernelx/lazy.rs          |  602 ++++-
+ crates/xcl/src/hle/kernelx/placeholders.rs  |    3 +
  crates/xcl/src/util.rs                      |   34 +-
  crates/xcl/src/vfs_hooks.rs                 |  115 +-
- 13 files changed, 3174 insertions(+), 431 deletions(-)
+ 16 files changed, 3630 insertions(+), 459 deletions(-)
 
 diff --git a/crates/xcl/src/eh.rs b/crates/xcl/src/eh.rs
 index 4f777df2..ee521f74 100644
@@ -275,6 +287,44 @@ index 9bdf1764..8a794040 100644
 +        }
 +    }
  }
+diff --git a/crates/xcl/src/gpu/uma.rs b/crates/xcl/src/gpu/uma.rs
+index 6e5a4f42..02b7b018 100644
+--- a/crates/xcl/src/gpu/uma.rs
++++ b/crates/xcl/src/gpu/uma.rs
+@@ -654,7 +654,11 @@ impl Uma {
+ 
+     /// The bytes of the view reservation starting at `p` (it is gone after this).
+     pub fn view_release(&self, p: usize) -> Option<usize> {
+-        give_back(&mut self.views.lock().unwrap(), p)
++        let mut g = self.views.lock().unwrap();
++        if let Some((_, len)) = reservation_at(&g, p).filter(|&(start, _)| start == p) {
++            crate::hle::kernelx::lazy::unmark_overlapping(p, len);
++        }
++        give_back(&mut g, p)
+     }
+ 
+     /// The view reservation holding `p`: (start, bytes).
+@@ -844,7 +848,11 @@ impl Uma {
+ 
+     /// The bytes of the sparse reservation starting at `p` (it is gone after this).
+     pub fn sparse_release(&self, p: usize) -> Option<usize> {
+-        give_back(&mut self.sparse_free.lock().unwrap(), p)
++        let mut g = self.sparse_free.lock().unwrap();
++        if let Some((_, len)) = reservation_at(&g, p).filter(|&(start, _)| start == p) {
++            crate::hle::kernelx::lazy::unmark_overlapping(p, len);
++        }
++        give_back(&mut g, p)
+     }
+ 
+     /// The sparse reservation holding `p`: (start, bytes).
+@@ -1140,6 +1148,7 @@ impl Uma {
+         let mut g = self.inner.lock().unwrap();
+         let off = p - self.base;
+         let Some(orig) = g.used.remove(&off) else { return false };
++        crate::hle::kernelx::lazy::unmark_overlapping(p, orig);
+         let (mut start, mut len) = (off, orig);
+         // merge with the free neighbours
+         if let Some((&o, &l)) = g.free.range(..off).next_back() {
 diff --git a/crates/xcl/src/hle/d3d12x/console_heap.rs b/crates/xcl/src/hle/d3d12x/console_heap.rs
 index 09cf1cc4..27841853 100644
 --- a/crates/xcl/src/hle/d3d12x/console_heap.rs
@@ -374,6 +424,55 @@ index f672e42f..fb43566e 100644
 +        }
 +    }
  }
+diff --git a/crates/xcl/src/hle/d3d12x/frame.rs b/crates/xcl/src/hle/d3d12x/frame.rs
+index f8d8f884..7ffcdc84 100644
+--- a/crates/xcl/src/hle/d3d12x/frame.rs
++++ b/crates/xcl/src/hle/d3d12x/frame.rs
+@@ -300,13 +300,16 @@ fn resident_and_writable(p: usize, end: usize) -> Option<bool> {
+     all_resident.then_some(true)
+ }
+ 
+-/// Whether `[p, p + len)` is committed, unguarded and writable without touching any page.
++/// Whether `[p, p + len)` is committed, unguarded and writable (committing lazy pages first).
+ fn writable(p: usize, len: usize) -> bool {
+     use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD};
+     if p == 0 || len == 0 || len > 256 << 20 {
+         return false;
+     }
+     let Some(end) = p.checked_add(len) else { return false };
++    if !crate::hle::kernelx::lazy::ensure(p, len) {
++        return false;
++    }
+     if let Some(ok) = resident_and_writable(p, end) {
+         return ok;
+     }
+@@ -883,5 +886,26 @@ mod tests {
+             assert_eq!(set_frame_interval_x(dev, std::ptr::null_mut(), 0, 0, 0), S_FALSE, "stops the clock");
+         }
+     }
++
++    #[test]
++    fn writable_commits_lazy_signal_page_and_preserves_mark_on_oom() {
++        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
++        unsafe {
++            let page = VirtualAlloc(std::ptr::null(), 0x1_0000, MEM_RESERVE, PAGE_READWRITE) as usize;
++            assert_ne!(page, 0);
++            crate::hle::kernelx::lazy::mark(page);
++
++            let oom = crate::hle::kernelx::lazy::with_fail_commit(move |pg| pg == page, || writable(page + 0x10, 4));
++            assert!(!oom, "writable must fail cleanly on lazy commit OOM");
++            assert!(crate::hle::kernelx::lazy::is_marked(page), "lazy mark must survive OOM");
++
++            assert!(writable(page + 0x10, 4), "writable must commit lazy signal page");
++            assert!(!crate::hle::kernelx::lazy::is_marked(page));
++            std::ptr::write_volatile((page + 0x10) as *mut i32, 7);
++            assert_eq!(std::ptr::read_volatile((page + 0x10) as *const i32), 7);
++
++            assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
++        }
++    }
+ }
+ 
 diff --git a/crates/xcl/src/hle/d3d12x/list_x.rs b/crates/xcl/src/hle/d3d12x/list_x.rs
 index 753feb64..e5a76948 100644
 --- a/crates/xcl/src/hle/d3d12x/list_x.rs
@@ -391,29 +490,113 @@ index 753feb64..e5a76948 100644
          if !crate::hle::dstorage::read_own(va, bytes.as_mut_ptr(), width) {
              return None;
 diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
-index 0925f6dd..aed5bfac 100644
+index 0925f6dd..548ef3d4 100644
 --- a/crates/xcl/src/hle/d3d12x/sparse.rs
 +++ b/crates/xcl/src/hle/d3d12x/sparse.rs
-@@ -122,6 +122,9 @@ struct TileEntry {
+@@ -114,14 +114,18 @@ struct TileEntry {
+     /// uncommitted pages there. The tile's own address is no CPU memory: the title reserved it
+     /// with no access, as the console's GPU-only view of the same pages
+     src: usize,
+-    /// what the CPU memory of a tile over a CPU view is: new for each such entry (`next_gen`), and
+-    /// again whenever a page of it becomes a hole. A copy back or an immediate recorded with
+-    /// another lands nowhere: the memory it was for is gone (decommitted and committed again, or
+-    /// another CPU view shown). 0: a tile of the window's own, whose memory is its address's
++    /// what the CPU memory of a tile is: unique non-zero generation (`next_gen`) assigned when the
++    /// tile is created, and bumped whenever any 4 KiB page of it becomes a hole. A copy back or an
++    /// immediate recorded with an older generation lands nowhere (the memory it was for was
++    /// decommitted and re-committed, or another CPU view was shown).
+     gen: u32,
      /// `XCL_ACTIVITY=1` telemetry: whether any tracked GPU write operation or write-capable view
      /// (UAV/RTV/DSV/copy-dest/memory-op/immediate/root UAV) targeted this tile.
      gpu_written: bool,
-+    /// Highest readback sequence number (`ReadbackQueue::job_seq`) that has already landed on this
-+    /// tile; older deferred readback copies (`seq < last_rb_seq`) are stale and invalidated.
-+    last_rb_seq: u64,
++    /// Per-byte-range `(off_lo, off_hi, seq)` watermarks inside `[0, TILE]` populated only while
++    /// OOM-deferred readbacks exist (`None` on the common path). Prevents older deferred readbacks
++    /// from overwriting newer landed ranges without invalidating disjoint offsets in the same tile.
++    landed_rb_seqs: Option<Box<Vec<(u32, u32, u64)>>>,
  }
  
  /// The mapped tiles of the windows' own (not GPU views), and how many of them hold video memory
-@@ -385,7 +388,7 @@ fn next_gen() -> u32 {
+@@ -378,14 +382,77 @@ fn runs_where(runs: &[(usize, usize)], mut keep: impl FnMut(usize) -> bool) -> V
+ /// the last `TileEntry::gen` given out
+ static TILE_GEN: AtomicU32 = AtomicU32::new(0);
+ 
+-/// A `TileEntry::gen` for a tile over a CPU view (never 0)
++/// A `TileEntry::gen` for a tile (never 0)
+ fn next_gen() -> u32 {
+     TILE_GEN.fetch_add(1, Ordering::Relaxed) % u32::MAX + 1
+ }
  
  impl TileEntry {
      fn with_holes(pool: (u32, u32), holes: u16) -> Self {
 -        Self { pool, holes, not_rw: 0, sent: std::array::from_fn(|_| None), src: 0, gen: 0, gpu_written: false }
-+        Self { pool, holes, not_rw: 0, sent: std::array::from_fn(|_| None), src: 0, gen: 0, gpu_written: false, last_rb_seq: 0 }
++        Self {
++            pool,
++            holes,
++            not_rw: 0,
++            sent: std::array::from_fn(|_| None),
++            src: 0,
++            gen: next_gen(),
++            gpu_written: false,
++            landed_rb_seqs: None,
++        }
++    }
++
++    /// Record that tile byte offsets `[off_lo, off_hi)` have landed at readback sequence `seq`.
++    /// Allocates/retains watermarks only when `track` is true (or deferred readbacks are pending),
++    /// releasing the allocation once no deferred readbacks remain.
++    fn record_landed_rb_seq(&mut self, off_lo: usize, off_hi: usize, seq: u64, track: bool) {
++        if seq == 0 || off_lo >= off_hi {
++            return;
++        }
++        if !track && !has_deferred_readbacks() {
++            self.landed_rb_seqs = None;
++            return;
++        }
++        let lo = off_lo as u32;
++        let hi = off_hi as u32;
++        let v = self.landed_rb_seqs.get_or_insert_with(|| Box::new(Vec::new()));
++        v.retain(|&(r_lo, r_hi, r_seq)| !(r_seq <= seq && lo <= r_lo && r_hi <= hi));
++        v.push((lo, hi, seq));
++    }
++
++    /// Return the sorted disjoint subranges of `[req_lo, req_hi)` NOT covered by any recorded
++    /// landed range with `r_seq > seq`.
++    fn uncovered_rb_subranges(&self, req_lo: usize, req_hi: usize, seq: u64) -> Vec<(usize, usize)> {
++        if req_lo >= req_hi {
++            return Vec::new();
++        }
++        let Some(v) = self.landed_rb_seqs.as_deref() else {
++            return vec![(req_lo, req_hi)];
++        };
++        let mut pieces = vec![(req_lo, req_hi)];
++        for &(r_lo, r_hi, r_seq) in v {
++            if r_seq <= seq {
++                continue;
++            }
++            let (cov_lo, cov_hi) = (r_lo as usize, r_hi as usize);
++            let mut next = Vec::with_capacity(pieces.len());
++            for (a, b) in pieces {
++                if cov_hi <= a || cov_lo >= b {
++                    next.push((a, b));
++                } else {
++                    if a < cov_lo {
++                        next.push((a, cov_lo));
++                    }
++                    if cov_hi < b {
++                        next.push((cov_hi, b));
++                    }
++                }
++            }
++            pieces = next;
++            if pieces.is_empty() {
++                break;
++            }
++        }
++        pieces
      }
  
      /// The CPU address of the tile at `t` (this entry's tile)
-@@ -456,6 +459,9 @@ unsafe fn source_holes(tiles: &[usize]) -> Vec<u16> {
+@@ -456,6 +523,9 @@ unsafe fn source_holes(tiles: &[usize]) -> Vec<u16> {
  /// Bit `i` in the returned mask is set whenever 4 KiB page `tile + i * PAGE` is not committed
  /// and accessible (`MEM_RESERVE`, `MEM_FREE`, `PAGE_NOACCESS`, `PAGE_GUARD`, etc.).
  unsafe fn query_tile_holes(tile: usize) -> u16 {
@@ -423,7 +606,7 @@ index 0925f6dd..aed5bfac 100644
      let mut holes = 0xFFFFu16;
      let end = tile.saturating_add(TILE);
      let mut cur = tile;
-@@ -483,6 +489,264 @@ unsafe fn query_tile_holes(tile: usize) -> u16 {
+@@ -483,6 +553,283 @@ unsafe fn query_tile_holes(tile: usize) -> u16 {
      holes
  }
  
@@ -572,8 +755,8 @@ index 0925f6dd..aed5bfac 100644
 +}
 +
 +/// `State::copy_back` for one 4 KiB page slice inside mapped 64 KiB tile `entry`.
-+/// When `is_deferred && seq != 0`, older deferred copies (`seq < entry.last_rb_seq`) are skipped
-+/// as superseded by a newer copy of this tile; a successful land advances `entry.last_rb_seq`.
++/// When `is_deferred && seq != 0`, only byte subranges not already superseded by a newer landed
++/// readback (`r_seq > seq`) are written (disjoint offsets in the same tile are preserved).
 +unsafe fn copy_back_page_entry(
 +    entry: &mut TileEntry,
 +    t: usize,
@@ -584,26 +767,39 @@ index 0925f6dd..aed5bfac 100644
 +    gpu_written: bool,
 +    seq: u64,
 +    is_deferred: bool,
++    track_seq: bool,
 +) -> LandOutcome {
 +    let idx = (pg - t) / PAGE;
 +    if entry.holes & (1u16 << idx) != 0 || entry.gen != gen {
 +        return LandOutcome::Skipped;
 +    }
-+    if is_deferred && seq != 0 && seq < entry.last_rb_seq {
++    let req_lo = at - t;
++    let req_hi = req_lo + source.len();
++    let subranges = if is_deferred && seq != 0 {
++        entry.uncovered_rb_subranges(req_lo, req_hi, seq)
++    } else {
++        vec![(req_lo, req_hi)]
++    };
++    if subranges.is_empty() {
 +        return LandOutcome::Skipped;
 +    }
 +    let here = entry.cpu(t);
 +    if crate::hle::kernelx::lazy::is_marked(here) {
-+        if source.iter().all(|&b| b == 0) {
++        let all_zero = subranges
++            .iter()
++            .all(|&(lo, hi)| source[lo - req_lo..hi - req_lo].iter().all(|&b| b == 0));
++        if all_zero {
 +            if let Some(sent) = entry.sent[idx].as_deref_mut() {
-+                let lo = (at - pg) / CHUNK;
-+                let hi = (at - pg + source.len()).div_ceil(CHUNK).min(CHUNKS);
-+                for k in lo..hi {
-+                    sent[k] = ZERO_HASH;
++                for &(lo, hi) in &subranges {
++                    let s_lo = (lo - (pg - t)) / CHUNK;
++                    let s_hi = (hi - (pg - t)).div_ceil(CHUNK).min(CHUNKS);
++                    for k in s_lo..s_hi {
++                        sent[k] = ZERO_HASH;
++                    }
 +                }
 +            }
-+            if seq != 0 {
-+                entry.last_rb_seq = entry.last_rb_seq.max(seq);
++            for &(lo, hi) in &subranges {
++                entry.record_landed_rb_seq(lo, hi, seq, track_seq);
 +            }
 +            return LandOutcome::Skipped;
 +        }
@@ -612,9 +808,13 @@ index 0925f6dd..aed5bfac 100644
 +        }
 +    }
 +    let page = std::slice::from_raw_parts_mut((here + (pg - t)) as *mut u8, PAGE);
-+    let wrote = land_page(&mut entry.sent[idx], page, at - pg, source, gpu_written);
-+    if seq != 0 {
-+        entry.last_rb_seq = entry.last_rb_seq.max(seq);
++    let mut wrote = false;
++    for &(lo, hi) in &subranges {
++        let slice = &source[lo - req_lo..hi - req_lo];
++        if land_page(&mut entry.sent[idx], page, lo - (pg - t), slice, gpu_written) {
++            wrote = true;
++        }
++        entry.record_landed_rb_seq(lo, hi, seq, track_seq);
 +    }
 +    if wrote {
 +        LandOutcome::Wrote(here + (pg - t))
@@ -633,14 +833,21 @@ index 0925f6dd..aed5bfac 100644
 +    gen: u32,
 +    seq: u64,
 +    is_deferred: bool,
++    track_seq: bool,
 +) -> LandOutcome {
 +    let pg = va & !(PAGE - 1);
 +    let idx = (pg - t) / PAGE;
 +    if entry.holes & (1u16 << idx) != 0 || entry.gen != gen {
 +        return LandOutcome::Skipped;
 +    }
-+    if is_deferred && seq != 0 && seq < entry.last_rb_seq {
-+        return LandOutcome::Skipped;
++    let width = (bytes & 0x7f) as usize;
++    let req_lo = va - t;
++    let req_hi = req_lo.saturating_add(width);
++    if is_deferred && seq != 0 {
++        let uncovered = entry.uncovered_rb_subranges(req_lo, req_hi, seq);
++        if uncovered.len() != 1 || uncovered[0] != (req_lo, req_hi) {
++            return LandOutcome::Skipped;
++        }
 +    }
 +    let tile_cpu = entry.cpu(t);
 +    let cpu = tile_cpu + (va - t);
@@ -650,9 +857,7 @@ index 0925f6dd..aed5bfac 100644
 +                let k = (va - pg) / CHUNK;
 +                sent[k] = ZERO_HASH;
 +            }
-+            if seq != 0 {
-+                entry.last_rb_seq = entry.last_rb_seq.max(seq);
-+            }
++            entry.record_landed_rb_seq(req_lo, req_hi, seq, track_seq);
 +            return LandOutcome::Skipped;
 +        }
 +        if !crate::hle::kernelx::lazy::ensure(tile_cpu, TILE) {
@@ -660,7 +865,6 @@ index 0925f6dd..aed5bfac 100644
 +        }
 +    }
 +    let clean = entry.pool != LAZY && chunk_clean_entry(entry, t, va);
-+    let width = (bytes & 0x7f) as usize;
 +    match bytes & 0x7f {
 +        4 => (*(cpu as *const std::sync::atomic::AtomicU32)).store(value as u32, Ordering::Release),
 +        8 if bytes & IMM_KEEP_MAX != 0 => {
@@ -679,16 +883,25 @@ index 0925f6dd..aed5bfac 100644
 +    if clean {
 +        sync_sent_tile_range(entry, t, pg, (t + TILE).min(va + width), va, va + width);
 +    }
-+    if seq != 0 {
-+        entry.last_rb_seq = entry.last_rb_seq.max(seq);
-+    }
++    entry.record_landed_rb_seq(req_lo, req_hi, seq, track_seq);
 +    LandOutcome::Wrote(cpu & !(PAGE - 1))
 +}
 +
  /// Update `mapped`, `free`, and `to_zero` for a decommit of `[a, a + n)`.
  /// Returns the base addresses of tiles that became completely uncommitted (`holes == 0xFFFF`)
  /// and were removed from `mapped` (ready to be unmapped from their sparse window buffers).
-@@ -730,6 +994,10 @@ struct RbJob {
+@@ -516,8 +863,9 @@ fn decommit_tiles(
+                 }
+                 p += PAGE;
+             }
+-            if newly_holed != 0 && entry.src != 0 {
++            if newly_holed != 0 {
+                 entry.gen = next_gen();
++                entry.landed_rb_seqs = None;
+             }
+             if entry.holes == 0xFFFF {
+                 unmapped.push(t);
+@@ -730,6 +1078,10 @@ struct RbJob {
      fences: Option<(ID3D12Fence, ID3D12Fence)>,
      /// place among the submissions' jobs (`ReadbackQueue::job_seq`): copies and immediates land in it
      seq: u64,
@@ -699,7 +912,7 @@ index 0925f6dd..aed5bfac 100644
  }
  
  // D3D12 objects and mapped readback staging pointers are free-threaded; mutated under mutexes.
-@@ -751,6 +1019,10 @@ struct ImmJob {
+@@ -751,6 +1103,10 @@ struct ImmJob {
      value: u64,
      /// (address, value, bytes, `TileEntry::gen` of the address's tile then)
      writes: Vec<(usize, u64, u8, u32)>,
@@ -710,7 +923,7 @@ index 0925f6dd..aed5bfac 100644
  }
  
  unsafe impl Send for ImmJob {}
-@@ -768,12 +1040,27 @@ struct ReadbackQueue {
+@@ -768,12 +1124,27 @@ struct ReadbackQueue {
      rb_fence: ID3D12Fence,
      /// fallback readback queue fence (when a job has `fences: None`)
      rbq_done: Option<ID3D12Fence>,
@@ -741,7 +954,7 @@ index 0925f6dd..aed5bfac 100644
      job_seq: u64,
      /// count of async readback plans prepared under `STATE` whose jobs have not yet been
      /// published (or cancelled on error) into `rb_jobs`/`imm_jobs`
-@@ -787,16 +1074,269 @@ unsafe impl Send for ReadbackQueue {}
+@@ -787,16 +1158,269 @@ unsafe impl Send for ReadbackQueue {}
  
  impl ReadbackQueue {
      fn new(rb_fence: ID3D12Fence, rbq_done: Option<ID3D12Fence>) -> Self {
@@ -1013,7 +1226,7 @@ index 0925f6dd..aed5bfac 100644
      }
  }
  
-@@ -880,6 +1420,7 @@ impl RbSubmit {
+@@ -880,6 +1504,7 @@ impl RbSubmit {
  }
  
  enum ReadyJob {
@@ -1021,7 +1234,7 @@ index 0925f6dd..aed5bfac 100644
      Imm(ImmJob),
      Rb(RbJob),
  }
-@@ -3378,7 +3919,10 @@ pub(super) fn memory_bytes_for(device: usize) -> (usize, usize, usize, usize) {
+@@ -3378,7 +4003,10 @@ pub(super) fn memory_bytes_for(device: usize) -> (usize, usize, usize, usize) {
          s.pools.iter().filter(|p| p.is_some()).count(),
          s.free.len(),
          s.retired.len(),
@@ -1033,7 +1246,7 @@ index 0925f6dd..aed5bfac 100644
      )
  }
  
-@@ -3996,7 +4540,7 @@ impl State {
+@@ -3996,7 +4624,7 @@ impl State {
          if index >= PAGES_PER_TILE { return None }
          let hole = entry.holes & (1u16 << index) != 0;
          let sent = entry.sent[index].as_deref().copied();
@@ -1042,7 +1255,7 @@ index 0925f6dd..aed5bfac 100644
              ZERO_HASHES
          } else {
              let mut bytes = [0u8; PAGE];
-@@ -4804,38 +5348,6 @@ impl State {
+@@ -4804,38 +5432,6 @@ impl State {
          }
      }
  
@@ -1081,7 +1294,7 @@ index 0925f6dd..aed5bfac 100644
      fn publish_hashes(&mut self, updates: &[HashUpdate]) {
          publish_hash_updates(&mut self.mapped, updates);
      }
-@@ -4866,18 +5378,12 @@ impl State {
+@@ -4866,18 +5462,12 @@ impl State {
  
      /// Whether nobody wrote the 64-byte chunk holding `va` since it was last sent to the GPU (its
      /// page has video memory and its hash is the one known).
@@ -1102,7 +1315,7 @@ index 0925f6dd..aed5bfac 100644
      }
  
      /// `len` bytes from readback memory `p + off` into the title's `dst` (committed pages only, in
-@@ -4887,62 +5393,63 @@ impl State {
+@@ -4887,62 +5477,66 @@ impl State {
      /// the GPU had there before is not that memory's. (A tile of the window's own lands as before.)
      /// `gpu_written`: the bytes are what the GPU's commands wrote (`land_page`): they land in a
      /// chunk the CPU changed too.
@@ -1121,7 +1334,9 @@ index 0925f6dd..aed5bfac 100644
 +        gpu_written: bool,
 +        seq: u64,
 +        is_deferred: bool,
++        track_seq: bool,
 +    ) -> Vec<(usize, usize, usize, u32, usize)> {
++        let _in_state = enter_state_lock();
          let mut at = dst;
          let mut src_off = off;
          let end = dst + len;
@@ -1141,7 +1356,7 @@ index 0925f6dd..aed5bfac 100644
 -                    if wrote && self.own_pages.len() < OWN_PAGES_MAX && super::look_stats::deep() {
 -                        self.own_pages.push(here + (pg - t));
 +                let source = std::slice::from_raw_parts(p.add(src_off), step);
-+                match copy_back_page_entry(entry, t, pg, at, source, gen, gpu_written, seq, is_deferred) {
++                match copy_back_page_entry(entry, t, pg, at, source, gen, gpu_written, seq, is_deferred, track_seq) {
 +                    LandOutcome::Wrote(page_cpu) => {
 +                        if self.own_pages.len() < OWN_PAGES_MAX && super::look_stats::deep() {
 +                            self.own_pages.push(page_cpu);
@@ -1178,10 +1393,11 @@ index 0925f6dd..aed5bfac 100644
 -                    }
 -                    return;
 +    /// in `copy_back`). Returns `Some(cpu_tile)` iff the write was deferred due to `lazy::ensure` OOM.
-+    unsafe fn store_imm(&mut self, va: usize, value: u64, bytes: u8, gen: u32, seq: u64, is_deferred: bool) -> Option<usize> {
++    unsafe fn store_imm(&mut self, va: usize, value: u64, bytes: u8, gen: u32, seq: u64, is_deferred: bool, track_seq: bool) -> Option<usize> {
++        let _in_state = enter_state_lock();
 +        let t = va & !(TILE - 1);
 +        let Some(entry) = self.mapped.get_mut(&t) else { return None };
-+        match store_imm_entry(entry, t, va, value, bytes, gen, seq, is_deferred) {
++        match store_imm_entry(entry, t, va, value, bytes, gen, seq, is_deferred, track_seq) {
 +            LandOutcome::Wrote(page_cpu) => {
 +                if self.own_pages.len() < OWN_PAGES_MAX && super::look_stats::deep() {
 +                    self.own_pages.push(page_cpu);
@@ -1201,7 +1417,7 @@ index 0925f6dd..aed5bfac 100644
          }
      }
  
-@@ -4952,88 +5459,437 @@ impl State {
+@@ -4952,88 +5546,441 @@ impl State {
          take_or_alloc_rb_job(&self.dev, &self.readbacks, need, ty)
      }
  
@@ -1221,6 +1437,7 @@ index 0925f6dd..aed5bfac 100644
 +    /// Core readback landing routine. When `force_deferred` is `false` (background thread),
 +    /// OOM-deferred jobs are retried only once `deferred_retry_at` has elapsed (exponential backoff).
 +    unsafe fn land_finished_readbacks_inner(&mut self, force_deferred: bool) -> Vec<RbJob> {
++        let _in_state = enter_state_lock();
 +        struct PoppedDeferredMeta {
 +            sync_bytes: usize,
 +            rb_jobs: usize,
@@ -1440,7 +1657,8 @@ index 0925f6dd..aed5bfac 100644
 +                        requeue_sync.push(item);
 +                        continue;
 +                    }
-+                    let still = self.copy_back(item.data.as_mut_ptr(), item.dst, 0, item.data.len(), item.gen, item.gpu_written, item.seq, true);
++                    let track_seq = !requeue_sync.is_empty() || !requeue_imm.is_empty() || !requeue_rb.is_empty() || has_deferred_readbacks();
++                    let still = self.copy_back(item.data.as_mut_ptr(), item.dst, 0, item.data.len(), item.gen, item.gpu_written, item.seq, true, track_seq);
 +                    if still.is_empty() {
 +                        RB_PENDING.fetch_sub(1, Ordering::Release);
 +                        landed_ranges.push((tile, item.dst, end, item.seq));
@@ -1492,7 +1710,8 @@ index 0925f6dd..aed5bfac 100644
 +                            }
 +                            continue;
 +                        }
-+                        if let Some(cpu_tile) = self.store_imm(va, value, bytes, gen, job.seq, was_deferred) {
++                        let track_seq = !requeue_sync.is_empty() || !requeue_imm.is_empty() || !requeue_rb.is_empty() || has_deferred_readbacks();
++                        if let Some(cpu_tile) = self.store_imm(va, value, bytes, gen, job.seq, was_deferred, track_seq) {
 +                            blocked_tiles.insert(tile);
 +                            remaining.push((va, value, bytes, gen));
 +                            remaining_cpus.push(cpu_tile);
@@ -1552,7 +1771,8 @@ index 0925f6dd..aed5bfac 100644
 +                        }
                          // (the lists' own GPU writes, `readback_after_execute`)
 -                        self.copy_back(job.ptr, dst, off, len, gen, true);
-+                        let deferred = self.copy_back(job.ptr, dst, off, len, gen, true, job.seq, was_deferred);
++                        let track_seq = !requeue_sync.is_empty() || !requeue_imm.is_empty() || !requeue_rb.is_empty() || has_deferred_readbacks();
++                        let deferred = self.copy_back(job.ptr, dst, off, len, gen, true, job.seq, was_deferred, track_seq);
 +                        let deferred_bytes: usize = deferred.iter().map(|c| c.2).sum();
 +                        landed_bytes = landed_bytes.saturating_add(len.saturating_sub(deferred_bytes) as u64);
 +                        if deferred.is_empty() && single_tile {
@@ -1685,7 +1905,7 @@ index 0925f6dd..aed5bfac 100644
              }
          }
          excess
-@@ -5057,16 +5913,25 @@ impl State {
+@@ -5057,16 +6004,25 @@ impl State {
      /// Copy `ranges` (address, bytes) from sparse VRAM back into the CPU view and refresh
      /// `sent` hashes. Caller has already ordered `self.queue` after any GPU writes if needed.
      /// `gpu_written`: the ranges are bytes the GPU's commands wrote (`land_page`).
@@ -1716,7 +1936,7 @@ index 0925f6dd..aed5bfac 100644
              if *open {
                  *open = false;
                  let Ok(()) = s.rb_list.Close() else { return false };
-@@ -5083,8 +5948,62 @@ impl State {
+@@ -5083,8 +6039,62 @@ impl State {
                  }
                  s.reclaim_ring();
              }
@@ -1730,7 +1950,7 @@ index 0925f6dd..aed5bfac 100644
 +            let mut landed_ranges: Vec<(usize, usize, usize)> = Vec::new();
              for &(dst, off, len, gen) in pending.iter() {
 -                s.copy_back(p, dst, off, len, gen, gpu_written);
-+                let deferred = s.copy_back(p, dst, off, len, gen, gpu_written, seq, false);
++                let deferred = s.copy_back(p, dst, off, len, gen, gpu_written, seq, false, has_deferred_readbacks() || !overflow_sync.is_empty());
 +                let tile = dst & !(TILE - 1);
 +                if deferred.is_empty() {
 +                    if len > 0 && ((dst + len - 1) & !(TILE - 1)) == tile {
@@ -1780,7 +2000,7 @@ index 0925f6dd..aed5bfac 100644
              }
              pending.clear();
              *used = 0;
-@@ -5108,15 +6027,15 @@ impl State {
+@@ -5108,15 +6118,15 @@ impl State {
                      continue;
                  };
                  if used == READBACK_STAGING {
@@ -1799,7 +2019,7 @@ index 0925f6dd..aed5bfac 100644
                      }
                      open = true;
                  }
-@@ -5127,9 +6046,9 @@ impl State {
+@@ -5127,9 +6137,9 @@ impl State {
              }
          }
          if open {
@@ -1811,7 +2031,15 @@ index 0925f6dd..aed5bfac 100644
      }
  
      /// Asynchronously zero `runs` (address, bytes) in sparse VRAM using the pre-zeroed `zero_buf`
-@@ -5594,15 +6513,39 @@ unsafe fn take_or_alloc_rb_job(dev: &ID3D12Device, readbacks: &SharedReadbacks,
+@@ -5560,6 +6570,7 @@ pub unsafe fn free(p: usize) -> bool {
+     // commit it and write there
+     let Some((start, len)) = u.sparse_reservation(p).filter(|&(start, _)| start == p) else { return false };
+     decommitted(start, len);
++    crate::hle::kernelx::lazy::unmark_overlapping(start, len);
+     VirtualFree(p as *mut c_void, len, MEM_DECOMMIT);
+     u.sparse_release(p).is_some()
+ }
+@@ -5594,15 +6605,39 @@ unsafe fn take_or_alloc_rb_job(dev: &ID3D12Device, readbacks: &SharedReadbacks,
      let buf = r?;
      let mut p: *mut c_void = std::ptr::null_mut();
      buf.Map(0, None, Some(&mut p)).ok()?;
@@ -1855,7 +2083,7 @@ index 0925f6dd..aed5bfac 100644
          let done_f = match (&j.fences, &rq.rbq_done) {
              (Some((_, b)), _) => b,
              (None, Some(d)) => d,
-@@ -5612,11 +6555,18 @@ unsafe fn rq_has_unpopped_finished(rq: &ReadbackQueue) -> bool {
+@@ -5612,11 +6647,18 @@ unsafe fn rq_has_unpopped_finished(rq: &ReadbackQueue) -> bool {
      })
  }
  
@@ -1877,7 +2105,7 @@ index 0925f6dd..aed5bfac 100644
  }
  
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -5697,7 +6647,7 @@ unsafe fn wait_and_check_ready(rb: &SharedReadbacks, how: Drain, spin_us: u128,
+@@ -5697,7 +6739,7 @@ unsafe fn wait_and_check_ready(rb: &SharedReadbacks, how: Drain, spin_us: u128,
          }
      }
      let rq = rb.lock().unwrap();
@@ -1886,7 +2114,7 @@ index 0925f6dd..aed5bfac 100644
          ReadyCheck::LandNow
      } else {
          ReadyCheck::NothingReady
-@@ -5790,12 +6740,21 @@ unsafe fn submit_async_readback_inner(
+@@ -5790,21 +6832,196 @@ unsafe fn submit_async_readback_inner(
      if !imm.is_empty() {
          rq.job_seq += 1;
          let seq = rq.job_seq;
@@ -1909,10 +2137,17 @@ index 0925f6dd..aed5bfac 100644
          rq.rb_jobs.push_back(job);
          added += 1;
      }
-@@ -5807,11 +6766,188 @@ unsafe fn submit_async_readback_inner(
-     readbacks.published.notify_all();
- }
- 
+-    submitting.finish(&mut rq, added);
+-    if added > 0 {
+-        RB_ASYNC.store(true, Ordering::Relaxed);
++    submitting.finish(&mut rq, added);
++    if added > 0 {
++        RB_ASYNC.store(true, Ordering::Relaxed);
++    }
++    drop(rq);
++    readbacks.published.notify_all();
++}
++
 +/// Wait outside `STATE` and `UploadGate` while OOM-deferred `RbJob` buffers are at cap, retrying
 +/// landing with exponential backoff so we never drop GPU readback data and never allocate
 +/// unbounded staging buffers under OOM.
@@ -1967,7 +2202,7 @@ index 0925f6dd..aed5bfac 100644
 +            let mut excess = s.land_finished_readbacks();
 +            let sync_cap = deferred_sync_cap_bytes();
 +            for mut item in overflow {
-+                let rem = s.copy_back(item.data.as_mut_ptr(), item.dst, 0, item.data.len(), item.gen, item.gpu_written, item.seq, true);
++                let rem = s.copy_back(item.data.as_mut_ptr(), item.dst, 0, item.data.len(), item.gen, item.gpu_written, item.seq, true, true);
 +                if rem.is_empty() {
 +                    let tile = item.dst & !(TILE - 1);
 +                    let mut rq = s.readbacks.lock().unwrap();
@@ -2059,6 +2294,7 @@ index 0925f6dd..aed5bfac 100644
 +    }
 +    let excess = {
 +        let mut g = state_lock.lock().unwrap();
++        let _in_state = enter_state_lock();
 +        let is_global = std::ptr::eq(state_lock, &STATE);
 +        let _held = is_global.then(|| holding(Holder::Settle));
 +        if let Some(s) = g.as_mut().filter(|s| Arc::ptr_eq(&s.readbacks, rb)) {
@@ -2075,11 +2311,13 @@ index 0925f6dd..aed5bfac 100644
 +        LandDeferredFault::Landed
 +    } else {
 +        LandDeferredFault::NoDeferred
-+    }
-+}
-+
+     }
+-    drop(rq);
+-    readbacks.published.notify_all();
+ }
+ 
  unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State>>, queue: &ID3D12CommandQueue, ranges: &[(usize, usize)], imms: &[(usize, u64, u8)]) {
-     if ranges.is_empty() && imms.is_empty() {
+@@ -5812,6 +7029,18 @@ unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State>>, queue:
          return;
      }
      let is_global = std::ptr::eq(state_lock, &STATE);
@@ -2098,7 +2336,7 @@ index 0925f6dd..aed5bfac 100644
      // (the `STATE` stage takes the upload gate first, as every uploader does: its rare synchronous
      // copy back uses the upload ring; the recording of an async copy back goes on outside both)
      let measure = is_global && super::memory_report::enabled();
-@@ -5821,7 +6957,7 @@ unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State>>, queue:
+@@ -5821,7 +7050,7 @@ unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State>>, queue:
      } else {
          (None, None)
      };
@@ -2107,7 +2345,7 @@ index 0925f6dd..aed5bfac 100644
          let t0 = (is_global && super::look_stats::deep()).then(std::time::Instant::now);
          let mut g = if is_global { lock_for_submit() } else { state_lock.lock().unwrap() };
          let _held = is_global.then(|| holding(Holder::After));
-@@ -5829,7 +6965,9 @@ unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State>>, queue:
+@@ -5829,7 +7058,9 @@ unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State>>, queue:
              HELD.add(HELD_AFTER_WAIT, t0.elapsed().as_micros() as u64);
          }
          let Some(s) = g.as_mut() else { return };
@@ -2118,7 +2356,7 @@ index 0925f6dd..aed5bfac 100644
      };
      let times = timing.map(UploadGateTiming::finish);
      drop(uploads.take());
-@@ -5837,6 +6975,9 @@ unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State>>, queue:
+@@ -5837,6 +7068,9 @@ unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State>>, queue:
          note_readback_gate(times);
      }
      drop(excess);
@@ -2128,7 +2366,7 @@ index 0925f6dd..aed5bfac 100644
      if let Some(plan) = plan {
          submit_async_readback(queue, plan);
          if is_global {
-@@ -5949,7 +7090,7 @@ fn start_readback_thread() {
+@@ -5949,7 +7183,7 @@ fn start_readback_thread() {
                  continue;
              }
              let Some(rb) = readbacks_arc() else { continue };
@@ -2137,7 +2375,7 @@ index 0925f6dd..aed5bfac 100644
                  continue;
              }
              if submit_lock_first() && SUBMITS_WAITING.load(Ordering::Acquire) > 0 {
-@@ -5959,7 +7100,7 @@ fn start_readback_thread() {
+@@ -5959,7 +7193,7 @@ fn start_readback_thread() {
                  if let Ok(mut g) = STATE.try_lock() {
                      let _held = holding(Holder::ReadbackThread);
                      if let Some(s) = g.as_mut().filter(|s| Arc::ptr_eq(&s.readbacks, &rb)) {
@@ -2146,7 +2384,7 @@ index 0925f6dd..aed5bfac 100644
                      } else {
                          Vec::new()
                      }
-@@ -5975,7 +7116,12 @@ fn start_readback_thread() {
+@@ -5975,7 +7209,12 @@ fn start_readback_thread() {
  impl State {
      /// Snapshot mapped tiles and immediates under `&mut self` (`STATE`) for async readback, or
      /// execute the rare synchronous `rbq.is_none()` fallback inline.
@@ -2160,7 +2398,7 @@ index 0925f6dd..aed5bfac 100644
          let s = self;
          let mut filtered: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, n)| n > 0 && s.window_index(a).is_some()).collect();
          // immediates: stored by XCL when the lists are done. One that another write of these
-@@ -5996,7 +7142,7 @@ impl State {
+@@ -5996,7 +7235,7 @@ impl State {
              }
          }
          if filtered.is_empty() && imm.is_empty() {
@@ -2169,7 +2407,7 @@ index 0925f6dd..aed5bfac 100644
          }
          filtered.sort_unstable();
          let mut merged: Vec<(usize, usize)> = Vec::with_capacity(filtered.len());
-@@ -6046,7 +7192,7 @@ impl State {
+@@ -6046,7 +7285,7 @@ impl State {
                  }
              }
              if imm.is_empty() && batches.is_empty() {
@@ -2178,7 +2416,7 @@ index 0925f6dd..aed5bfac 100644
              }
              let submitting = SubmittingGuard::begin(&s.readbacks);
              return (
-@@ -6059,6 +7205,7 @@ impl State {
+@@ -6059,6 +7298,7 @@ impl State {
                      submitting,
                  }),
                  Vec::new(),
@@ -2186,7 +2424,7 @@ index 0925f6dd..aed5bfac 100644
              );
          }
          s.rb_value += 1;
-@@ -6068,13 +7215,14 @@ impl State {
+@@ -6068,13 +7308,14 @@ impl State {
              super::list_x::note_internal_wait(s.queue.as_raw() as usize, "sparse readback behind a title queue", &s.rb_fence, v);
          }
          // (the ranges are the lists' own GPU writes)
@@ -2203,7 +2441,7 @@ index 0925f6dd..aed5bfac 100644
          drop(excess);
          if let Some(plan) = plan {
              submit_async_readback(queue, plan);
-@@ -6099,28 +7247,33 @@ pub unsafe fn readback_now(va: usize, len: usize) {
+@@ -6099,28 +7340,33 @@ pub unsafe fn readback_now(va: usize, len: usize) {
      let measure = super::memory_report::enabled();
      let _upload_lifetime = UPLOAD_STATE_LIFETIME.read().unwrap();
      let (mut uploads, mut timing) = UploadGateTiming::acquire(measure);
@@ -2243,7 +2481,7 @@ index 0925f6dd..aed5bfac 100644
      }
      let zeroed = zero_runs(std::mem::take(&mut s.to_zero));
      if !zeroed.is_empty() {
-@@ -6135,12 +7288,12 @@ unsafe fn readback_now_locked(
+@@ -6135,12 +7381,12 @@ unsafe fn readback_now_locked(
                  rejournal_zeros(&mut s.to_zero, zeroed);
                  drop(held);
                  drop(g);
@@ -2258,7 +2496,7 @@ index 0925f6dd..aed5bfac 100644
              }
          }
      }
-@@ -6154,14 +7307,16 @@ unsafe fn readback_now_locked(
+@@ -6154,14 +7400,16 @@ unsafe fn readback_now_locked(
          let tile_end = (t + TILE).min(end);
          if let Some(entry) = s.mapped.get_mut(&t) {
              let cpu = entry.cpu(t);
@@ -2282,7 +2520,7 @@ index 0925f6dd..aed5bfac 100644
              }
          }
          pg = tile_end;
-@@ -6174,14 +7329,16 @@ unsafe fn readback_now_locked(
+@@ -6174,14 +7422,16 @@ unsafe fn readback_now_locked(
                  // may send them while this thread waits; restart and rescan current hashes.
                  drop(held);
                  drop(g);
@@ -2302,7 +2540,7 @@ index 0925f6dd..aed5bfac 100644
      }
  }
  
-@@ -6397,18 +7554,21 @@ pub unsafe fn decommitted_with_home(a: usize, n: usize, home: Option<usize>) {
+@@ -6397,18 +7647,21 @@ pub unsafe fn decommitted_with_home(a: usize, n: usize, home: Option<usize>) {
      if n == 0 {
          return;
      }
@@ -2335,7 +2573,7 @@ index 0925f6dd..aed5bfac 100644
  }
  
  /// `decommitted` around the caller's decommit `os` of `[a, a + n)` in a sparse window (its
-@@ -6554,8 +7714,8 @@ impl State {
+@@ -6554,8 +7807,8 @@ impl State {
      }
  
      /// `decommitted` with the state locked: the tiles that go are parked (`flush_parked` unmaps
@@ -2346,7 +2584,7 @@ index 0925f6dd..aed5bfac 100644
          let mut pools: Vec<(usize, (u32, u32))> = Vec::new();
          let end = a.saturating_add(n);
          // tiles over a CPU view go as a whole (their holes are the CPU view's pages, not these)
-@@ -6591,8 +7751,18 @@ impl State {
+@@ -6591,8 +7844,18 @@ impl State {
          }
          let tiles = decommit_tiles(&mut self.mapped, &self.pinned, &mut Vec::new(), &mut self.to_zero, a, n);
          self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
@@ -2366,7 +2604,7 @@ index 0925f6dd..aed5bfac 100644
          }
          for &t in &tiles {
              early_remove(&mut self.runs, t, t + TILE);
-@@ -6607,6 +7777,7 @@ impl State {
+@@ -6607,6 +7870,7 @@ impl State {
              self.drain_quarantined();
              self.retire_free_pools();
          }
@@ -2374,7 +2612,7 @@ index 0925f6dd..aed5bfac 100644
      }
  
      /// Look up the non-lazy, non-shadow, non-mirror pool tile currently attached to sparse VA `va`
-@@ -7096,6 +8267,9 @@ pub fn known_writable(p: usize, n: usize) -> bool {
+@@ -7096,6 +8360,9 @@ pub fn known_writable(p: usize, n: usize) -> bool {
      if n == 0 || !crate::gpu::uma::get().is_some_and(|u| u.is_sparse(p) && u.is_sparse(end - 1)) {
          return false;
      }
@@ -2384,7 +2622,7 @@ index 0925f6dd..aed5bfac 100644
      {
          let state = lock_in_turn(&STATE, &SUBMITS_WAITING);
          let _held = holding(Holder::Other);
-@@ -8955,6 +10129,9 @@ impl State {
+@@ -8955,6 +10222,9 @@ impl State {
          for &w in &fill {
              let Some(entry) = s.mapped.get_mut(&w).filter(|e| e.src != 0) else { continue };
              s.counts.fills += 1;
@@ -2394,7 +2632,7 @@ index 0925f6dd..aed5bfac 100644
              for idx in 0..PAGES_PER_TILE {
                  if entry.holes & (1u16 << idx) == 0 {
                      pages.push(PageSlot { cpu: entry.src + idx * PAGE, win: w + idx * PAGE, slot: &mut entry.sent[idx] });
-@@ -8971,6 +10148,9 @@ impl State {
+@@ -8971,6 +10241,9 @@ impl State {
              starved.dedup();
              for &t in &starved {
                  let Some(entry) = s.mapped.get_mut(&t).filter(|e| e.src == 0) else { continue };
@@ -2404,7 +2642,7 @@ index 0925f6dd..aed5bfac 100644
                  again = true;
                  for idx in 0..PAGES_PER_TILE {
                      if entry.holes & (1u16 << idx) == 0 {
-@@ -8995,28 +10175,32 @@ impl State {
+@@ -8995,28 +10268,32 @@ impl State {
                  let t = x & !(TILE - 1);
                  let end = (t + TILE).min(a + n);
                  if let Some(entry) = s.mapped.get_mut(&t).filter(|e| e.src == 0) {
@@ -2450,7 +2688,7 @@ index 0925f6dd..aed5bfac 100644
                  x = end;
              }
          }
-@@ -9027,8 +10211,12 @@ impl State {
+@@ -9027,8 +10304,12 @@ impl State {
                  deferred.push(pg);
                  continue;
              };
@@ -2464,7 +2702,7 @@ index 0925f6dd..aed5bfac 100644
          }
          if !s.mirrors.is_empty() || again || !retry_pages.is_empty() {
              // (in window order, for the runs; a page filled, written or retried is one slot,
-@@ -9576,16 +10764,28 @@ static HELD: super::look_stats::Sums<{ 2 * HOLDERS + 2 }> = super::look_stats::S
+@@ -9576,16 +10857,44 @@ static HELD: super::look_stats::Sums<{ 2 * HOLDERS + 2 }> = super::look_stats::S
  const HELD_AFTER_WAIT: usize = 2 * HOLDERS;
  const HELD_RANGES_WAIT: usize = 2 * HOLDERS + 1;
  
@@ -2476,6 +2714,22 @@ index 0925f6dd..aed5bfac 100644
 +
 +fn in_state_lock() -> bool {
 +    IN_STATE_LOCK.with(|c| c.get() > 0)
++}
++
++/// Re-entrancy scope guard for any lock of `STATE` (global or isolated test `State`), ensuring
++/// `lazy::ensure` / `lazy::commit_tracked` invoked while landing readbacks never re-enters
++/// `land_deferred_for_cpu_page`.
++struct StateLockGuard;
++
++fn enter_state_lock() -> StateLockGuard {
++    IN_STATE_LOCK.with(|c| c.set(c.get() + 1));
++    StateLockGuard
++}
++
++impl Drop for StateLockGuard {
++    fn drop(&mut self) {
++        IN_STATE_LOCK.with(|c| c.set(c.get().saturating_sub(1)));
++    }
 +}
 +
  /// `STATE` is held by its holder until this is dropped (declared after the guard: it goes first).
@@ -2493,48 +2747,48 @@ index 0925f6dd..aed5bfac 100644
          HOLDER.store(Holder::Nobody as u8, Ordering::Relaxed);
          if let Some(t) = self.1 {
              HELD.add(self.0 as usize, t.elapsed().as_micros() as u64);
-@@ -13106,14 +14306,14 @@ mod tests {
+@@ -13106,14 +14415,14 @@ mod tests {
              assert!(v.s.mapped[&w].sent.iter().all(|p| p.is_some()), "every page written went up");
              // an immediate of the GPU lands in the CPU view, and stays sent
              let gen = |s: &State, t: usize| s.mapped[&t].gen;
 -            v.s.store_imm(w + 2 * TILE + 0x40, 0x1122_3344_5566_7788, 8, gen(&v.s, w + 2 * TILE));
-+            v.s.store_imm(w + 2 * TILE + 0x40, 0x1122_3344_5566_7788, 8, gen(&v.s, w + 2 * TILE), 0, false);
++            v.s.store_imm(w + 2 * TILE + 0x40, 0x1122_3344_5566_7788, 8, gen(&v.s, w + 2 * TILE), 0, false, false);
              assert_eq!(*((c + 2 * TILE + 0x40) as *const u64), 0x1122_3344_5566_7788);
 -            v.s.store_imm(w + 2 * TILE + 0x48, 0xAABB_CCDD, 4, gen(&v.s, w + 2 * TILE));
-+            v.s.store_imm(w + 2 * TILE + 0x48, 0xAABB_CCDD, 4, gen(&v.s, w + 2 * TILE), 0, false);
++            v.s.store_imm(w + 2 * TILE + 0x48, 0xAABB_CCDD, 4, gen(&v.s, w + 2 * TILE), 0, false, false);
              assert_eq!(*((c + 2 * TILE + 0x48) as *const u32), 0xAABB_CCDD);
              assert!(v.s.chunk_clean(w + 2 * TILE + 0x40), "what landed is what the GPU has: not sent again");
              // so does a copy back …
              let back: Vec<u8> = (0..256u32).map(|i| i as u8 ^ 0x5A).collect();
 -            v.s.copy_back(back.as_ptr() as *mut u8, w + 3 * TILE + 0x200, 0, 256, gen(&v.s, w + 3 * TILE), true);
-+            v.s.copy_back(back.as_ptr() as *mut u8, w + 3 * TILE + 0x200, 0, 256, gen(&v.s, w + 3 * TILE), true, 0, false);
++            v.s.copy_back(back.as_ptr() as *mut u8, w + 3 * TILE + 0x200, 0, 256, gen(&v.s, w + 3 * TILE), true, 0, false, false);
              assert_eq!(std::slice::from_raw_parts((c + 3 * TILE + 0x200) as *const u8, 256), &back[..]);
              // … but one recorded while the tile showed another part of the CPU view
              let before = gen(&v.s, w + TILE);
-@@ -13121,7 +14321,7 @@ mod tests {
+@@ -13121,7 +14430,7 @@ mod tests {
              v.s.link_mirror(w + TILE, c + 4 * TILE);
              assert!(v.s.new_mirror(w + TILE, c + 4 * TILE, 0, false));
              let tile = v.cpu_tile(4);
 -            v.s.copy_back(back.as_ptr() as *mut u8, w + TILE, 0, 256, before, true);
-+            v.s.copy_back(back.as_ptr() as *mut u8, w + TILE, 0, 256, before, true, 0, false);
++            v.s.copy_back(back.as_ptr() as *mut u8, w + TILE, 0, 256, before, true, 0, false, false);
              assert_eq!(v.cpu_tile(4), tile, "a copy back of what the tile showed before is left out");
          }
      }
-@@ -13679,7 +14879,7 @@ mod tests {
+@@ -13679,7 +14988,7 @@ mod tests {
              assert!(v.gpu_bytes(&buf, 0, TILE) == std::slice::from_raw_parts(r as *const u8, TILE), "the chunk written");
              // a copy back recorded before the move lands at the new place
              let back = [0x5Au8; 256];
 -            v.s.copy_back(back.as_ptr() as *mut u8, w + 0x200, 0, 256, gen, true);
-+            v.s.copy_back(back.as_ptr() as *mut u8, w + 0x200, 0, 256, gen, true, 0, false);
++            v.s.copy_back(back.as_ptr() as *mut u8, w + 0x200, 0, 256, gen, true, 0, false, false);
              assert_eq!(std::slice::from_raw_parts((r + 0x200) as *const u8, 256), &back[..]);
  
              // a page never used: not committed at its new place, no video memory for it
-@@ -13874,17 +15074,17 @@ mod tests {
+@@ -13874,17 +15183,17 @@ mod tests {
              v.submit(&[p]);
              assert_eq!(v.s.mapped[&w].holes, 0);
              let back = vec![0xABu8; 256];
 -            v.s.copy_back(back.as_ptr() as *mut u8, w + 3 * PAGE, 0, 256, g0, true);
-+            v.s.copy_back(back.as_ptr() as *mut u8, w + 3 * PAGE, 0, 256, g0, true, 0, false);
++            v.s.copy_back(back.as_ptr() as *mut u8, w + 3 * PAGE, 0, 256, g0, true, 0, false, false);
              assert_eq!(*(p as *const u64), 0x600D);
              assert!(std::slice::from_raw_parts((p + 8) as *const u8, 248).iter().all(|&b| b == 0), "the GPU's old bytes do not land in the new memory");
              // the second tile shown over the first CPU tile: an immediate of before lands nowhere …
@@ -2542,15 +2796,15 @@ index 0925f6dd..aed5bfac 100644
              v.s.link_mirror(w + TILE, c);
              assert!(v.s.new_mirror(w + TILE, c, 0, false));
 -            v.s.store_imm(w + TILE + 0x80, 0x1234_5678, 8, g1);
-+            v.s.store_imm(w + TILE + 0x80, 0x1234_5678, 8, g1, 0, false);
++            v.s.store_imm(w + TILE + 0x80, 0x1234_5678, 8, g1, 0, false, false);
              assert_eq!(*((c + 0x80) as *const u64), 0);
              // … one of now does
 -            v.s.store_imm(w + TILE + 0x80, 0x1234_5678, 8, v.s.mapped[&(w + TILE)].gen);
-+            v.s.store_imm(w + TILE + 0x80, 0x1234_5678, 8, v.s.mapped[&(w + TILE)].gen, 0, false);
++            v.s.store_imm(w + TILE + 0x80, 0x1234_5678, 8, v.s.mapped[&(w + TILE)].gen, 0, false, false);
              assert_eq!(*((c + 0x80) as *const u64), 0x1234_5678);
              // (a submission's immediates are recorded with the memory they are for)
              if v.s.rbq.is_some() {
-@@ -14471,7 +15671,7 @@ mod tests {
+@@ -14471,7 +15780,7 @@ mod tests {
                  rq.rb_jobs.push_back(job);
                  rq.job_seq += 1;
                  let seq = rq.job_seq;
@@ -2559,7 +2813,7 @@ index 0925f6dd..aed5bfac 100644
              }
              RB_PENDING.fetch_add(2, Ordering::Release);
  
-@@ -14515,19 +15715,19 @@ mod tests {
+@@ -14515,19 +15824,19 @@ mod tests {
                      let mut rq = iso.rb.lock().unwrap();
                      rq.job_seq += 1;
                      let s1 = rq.job_seq;
@@ -2582,7 +2836,7 @@ index 0925f6dd..aed5bfac 100644
                  }
                  RB_PENDING.fetch_add(5, Ordering::Release);
  
-@@ -14749,7 +15949,7 @@ mod tests {
+@@ -14749,7 +16058,7 @@ mod tests {
              let state_c = Arc::clone(&iso.state);
              let q_send = SendQueue(title_q.clone());
              let submitter = std::thread::spawn(move || {
@@ -2591,7 +2845,7 @@ index 0925f6dd..aed5bfac 100644
                      let mut g = state_c.lock().unwrap();
                      let s = g.as_mut().unwrap();
                      s.note_queue(&q_send.0);
-@@ -14805,7 +16005,7 @@ mod tests {
+@@ -14805,7 +16114,7 @@ mod tests {
  
              // Plan cancellation (e.g. bail on fence allocation failure): dropping `AsyncReadbackPlan`
              // decrements `submitting`, balances `RB_PENDING`, and wakes waiting observers cleanly.
@@ -2600,7 +2854,7 @@ index 0925f6dd..aed5bfac 100644
                  let mut g = iso.state.lock().unwrap();
                  g.as_mut().unwrap().prepare_after_execute(&title_q, &[], &[(dst, 0x5555, 8)])
              };
-@@ -15133,4 +16333,363 @@ mod tests {
+@@ -15133,4 +16442,518 @@ mod tests {
          assert!(line.contains("mirrored 1 (0 MB)"), "{line}");
          assert!(line.contains("dropped 3"), "{line}");
      }
@@ -2631,7 +2885,7 @@ index 0925f6dd..aed5bfac 100644
 +
 +            // All-zero GPU readback into lazy tile `t0` stays uncommitted (`MEM_RESERVE`).
 +            let zeros = vec![0u8; 256];
-+            assert_eq!(copy_back_page_entry(&mut e0, t0, t0, t0 + 0x80, &zeros, g0, true, 1, false), LandOutcome::Skipped);
++            assert_eq!(copy_back_page_entry(&mut e0, t0, t0, t0 + 0x80, &zeros, g0, true, 1, false, false), LandOutcome::Skipped);
 +            assert!(crate::hle::kernelx::lazy::is_marked(t0));
 +            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
 +            assert_ne!(VirtualQuery(t0 as *const c_void, &mut mbi, std::mem::size_of_val(&mbi)), 0);
@@ -2641,31 +2895,31 @@ index 0925f6dd..aed5bfac 100644
 +            // and keep `t0` marked lazy so the caller retains and retries the payload without loss.
 +            let payload: Vec<u8> = (1u8..=128).collect();
 +            let oom_cb = crate::hle::kernelx::lazy::with_fail_commit(move |p| p == t0, || {
-+                copy_back_page_entry(&mut e0, t0, t0, t0 + 0x80, &payload, g0, true, 2, false)
++                copy_back_page_entry(&mut e0, t0, t0, t0 + 0x80, &payload, g0, true, 2, false, false)
 +            });
 +            assert_eq!(oom_cb, LandOutcome::Deferred(t0));
 +            assert!(crate::hle::kernelx::lazy::is_marked(t0));
 +
 +            // Retry after OOM clears: commits `t0` and lands exact GPU bytes.
-+            assert_eq!(copy_back_page_entry(&mut e0, t0, t0, t0 + 0x80, &payload, g0, true, 2, true), LandOutcome::Wrote(t0));
++            assert_eq!(copy_back_page_entry(&mut e0, t0, t0, t0 + 0x80, &payload, g0, true, 2, true, false), LandOutcome::Wrote(t0));
 +            assert!(!crate::hle::kernelx::lazy::is_marked(t0));
 +            assert_eq!(std::slice::from_raw_parts((t0 + 0x80) as *const u8, payload.len()), &payload[..]);
 +            assert!(chunk_clean_entry(&e0, t0, t0 + 0x80));
 +
 +            // Zero immediate into lazy tile `t1` stays uncommitted (`Skipped`).
-+            assert_eq!(store_imm_entry(&mut e1, t1, t1 + 0x100, 0, 8, g1, 3, false), LandOutcome::Skipped);
++            assert_eq!(store_imm_entry(&mut e1, t1, t1 + 0x100, 0, 8, g1, 3, false, false), LandOutcome::Skipped);
 +            assert!(crate::hle::kernelx::lazy::is_marked(t1));
 +
 +            // Forced commit OOM on non-zero immediate MUST return `Deferred(t1)` and keep `t1` lazy.
 +            let oom_imm = crate::hle::kernelx::lazy::with_fail_commit(move |p| p == t1, || {
-+                store_imm_entry(&mut e1, t1, t1 + 0x100, 0xDEAD_BEEF_CAFE_BABE, 8, g1, 4, false)
++                store_imm_entry(&mut e1, t1, t1 + 0x100, 0xDEAD_BEEF_CAFE_BABE, 8, g1, 4, false, false)
 +            });
 +            assert_eq!(oom_imm, LandOutcome::Deferred(t1));
 +            assert!(crate::hle::kernelx::lazy::is_marked(t1));
 +
 +            // Retry after OOM clears: commits `t1`, writes the immediate, and updates sent hash.
 +            assert_eq!(
-+                store_imm_entry(&mut e1, t1, t1 + 0x100, 0xDEAD_BEEF_CAFE_BABE, 8, g1, 4, true),
++                store_imm_entry(&mut e1, t1, t1 + 0x100, 0xDEAD_BEEF_CAFE_BABE, 8, g1, 4, true, false),
 +                LandOutcome::Wrote(t1)
 +            );
 +            assert!(!crate::hle::kernelx::lazy::is_marked(t1));
@@ -2963,6 +3217,161 @@ index 0925f6dd..aed5bfac 100644
 +            assert!(iso.rb.lock().unwrap().deferred_cpu_pages.is_empty());
 +        }
 +    }
++
++    #[test]
++    fn deferred_readback_per_range_seq_preserves_disjoint_offsets_and_trims_partial_overlap() {
++        unsafe {
++            let (base, mut s) = test_state_with_reserved(1);
++            let t = base;
++            assert!(!VirtualAlloc(t as *const c_void, TILE, MEM_COMMIT, PAGE_READWRITE).is_null());
++            s.commit_range(t, TILE);
++            s.flush_pending();
++            let gen = s.mapped[&t].gen;
++            assert_ne!(gen, 0, "window tile generation must be non-zero");
++
++            // 1) Disjoint offsets inside the same 64 KiB tile:
++            //    `seq=1` on [0x100, 0x180) is deferred; `seq=2` lands on [0x200, 0x280).
++            //    Retrying `seq=1` MUST still land [0x100, 0x180) (never dropped by tile-wide seq!).
++            let b_disjoint = [0x22u8; 0x80];
++            assert!(s.copy_back(b_disjoint.as_ptr() as *mut u8, t + 0x200, 0, 0x80, gen, true, 2, false, true).is_empty());
++            assert_eq!(std::slice::from_raw_parts((t + 0x200) as *const u8, 0x80), &b_disjoint[..]);
++
++            let b_old_disjoint = [0x11u8; 0x80];
++            assert!(s.copy_back(b_old_disjoint.as_ptr() as *mut u8, t + 0x100, 0, 0x80, gen, true, 1, true, true).is_empty());
++            assert_eq!(
++                std::slice::from_raw_parts((t + 0x100) as *const u8, 0x80),
++                &b_old_disjoint[..],
++                "newer readback of disjoint offset must not invalidate older deferred offset in same tile"
++            );
++
++            // 2) Partial overlap inside the same 64 KiB tile:
++            //    `seq=4` lands [0x340, 0x3C0) with 0xCC; then older deferred `seq=3` for
++            //    [0x300, 0x380) with 0xAA retries -> [0x300, 0x340) gets 0xAA, while [0x340, 0x380)
++            //    preserves newer 0xCC!
++            let b_newer = [0xCCu8; 0x80];
++            assert!(s.copy_back(b_newer.as_ptr() as *mut u8, t + 0x340, 0, 0x80, gen, true, 4, false, true).is_empty());
++            let b_older_partial = [0xAAu8; 0x80];
++            assert!(s.copy_back(b_older_partial.as_ptr() as *mut u8, t + 0x300, 0, 0x80, gen, true, 3, true, true).is_empty());
++            assert_eq!(std::slice::from_raw_parts((t + 0x300) as *const u8, 0x40), &[0xAAu8; 0x40]);
++            assert_eq!(std::slice::from_raw_parts((t + 0x340) as *const u8, 0x40), &[0xCCu8; 0x40]);
++            assert_eq!(std::slice::from_raw_parts((t + 0x380) as *const u8, 0x40), &[0xCCu8; 0x40]);
++
++            // 3) Disjoint deferred immediate (`seq=1` at 0x400) survives newer copy_back (`seq=4` at 0x340),
++            //    while overlapping deferred immediate (`seq=1` at 0x350) is skipped.
++            assert_eq!(s.store_imm(t + 0x400, 0xDEAD_BEEF_1234_5678, 8, gen, 1, true, true), None);
++            assert_eq!(std::ptr::read_volatile((t + 0x400) as *const u64), 0xDEAD_BEEF_1234_5678);
++            assert_eq!(s.store_imm(t + 0x350, 0xBAD0_BAD0_BAD0_BAD0, 8, gen, 1, true, true), None);
++            assert_eq!(std::slice::from_raw_parts((t + 0x350) as *const u8, 8), &[0xCCu8; 8]);
++
++            s.wait_for(s.value);
++            drop(s);
++            use windows_sys::Win32::System::Memory::MEM_RELEASE;
++            let _ = VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
++        }
++    }
++
++    #[test]
++    fn ensure_and_commit_tracked_land_deferred_readback_before_exposing_zeros() {
++        unsafe {
++            let iso = IsolatedAsyncState::new();
++            let push_deferred = |offset: usize, bytes: &[u8; 4]| {
++                assert_ne!(VirtualFree(iso.base as *mut c_void, TILE, MEM_DECOMMIT), 0);
++                crate::hle::kernelx::lazy::mark(iso.base);
++                let done: ID3D12Fence = iso.dev.CreateFence(1, D3D12_FENCE_FLAG_NONE).expect("done fence");
++                let mut job = take_or_alloc_rb_job(&iso.dev, &iso.rb, 4, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("rb job");
++                std::ptr::copy_nonoverlapping(bytes.as_ptr(), job.ptr, 4);
++                job.copies.push((iso.base + offset, 0, 4, iso.gen));
++                job.rb_v = 1;
++                job.done_v = 1;
++                job.fences = Some((done.clone(), done));
++                {
++                    let mut rq = iso.rb.lock().unwrap();
++                    job.seq = rq.next_seq();
++                    rq.rb_jobs.push_back(job);
++                }
++                RB_PENDING.fetch_add(1, Ordering::Release);
++                let target = iso.base;
++                let excess = crate::hle::kernelx::lazy::with_fail_commit(move |p| p == target, || {
++                    iso.state.lock().unwrap().as_mut().unwrap().land_finished_readbacks()
++                });
++                drop(excess);
++                assert!(crate::hle::kernelx::lazy::is_marked(iso.base));
++                assert!(has_deferred_readbacks());
++            };
++
++            with_fault_state_for_test(&iso.state, &iso.rb, || {
++                // 1) lazy::ensure: OOM returns false without exposing zeros; once OOM clears,
++                //    ensure lands GPU bytes immediately so caller observes GPU data and later CPU
++                //    writes are never clobbered by stale deferred data.
++                let pat1 = [0x12u8, 0x34, 0x56, 0x78];
++                push_deferred(0x100, &pat1);
++                let target = iso.base;
++                assert!(!crate::hle::kernelx::lazy::with_fail_commit(move |p| p == target, || {
++                    crate::hle::kernelx::lazy::ensure(target + 0x100, 4)
++                }));
++                assert!(crate::hle::kernelx::lazy::is_marked(target));
++                assert!(crate::hle::kernelx::lazy::ensure(target + 0x100, 4));
++                assert!(!crate::hle::kernelx::lazy::is_marked(target));
++                assert_eq!(std::ptr::read_volatile((target + 0x100) as *const [u8; 4]), pat1);
++                assert!(iso.rb.lock().unwrap().deferred_cpu_pages.is_empty());
++
++                // 2) lazy::commit_tracked: lands deferred GPU bytes before returning Ok(()).
++                let pat2 = [0x9Au8, 0xBC, 0xDE, 0xF0];
++                push_deferred(0x200, &pat2);
++                assert!(crate::hle::kernelx::lazy::with_fail_commit(move |p| p == target, || {
++                    crate::hle::kernelx::lazy::commit_tracked(target, TILE)
++                })
++                .is_err());
++                assert!(crate::hle::kernelx::lazy::commit_tracked(target, TILE).is_ok());
++                assert!(!crate::hle::kernelx::lazy::is_marked(target));
++                assert_eq!(std::ptr::read_volatile((target + 0x200) as *const [u8; 4]), pat2);
++                assert!(iso.rb.lock().unwrap().deferred_cpu_pages.is_empty());
++
++                // 3) lazy::commit_tracked_prot (sub-64K): lands deferred GPU bytes first.
++                let pat3 = [0xAAu8, 0xBB, 0xCC, 0xDD];
++                push_deferred(0x300, &pat3);
++                assert!(crate::hle::kernelx::lazy::commit_tracked_prot(target, PAGE, PAGE_READWRITE).is_ok());
++                assert!(!crate::hle::kernelx::lazy::is_marked(target));
++                assert_eq!(std::ptr::read_volatile((target + 0x300) as *const [u8; 4]), pat3);
++                assert!(iso.rb.lock().unwrap().deferred_cpu_pages.is_empty());
++            });
++        }
++    }
++
++    #[test]
++    fn window_tile_generation_is_nonzero_and_rejects_stale_readback_after_recommit() {
++        unsafe {
++            let (base, mut s) = test_state_with_reserved(1);
++            let t = base;
++            assert!(!VirtualAlloc(t as *const c_void, TILE, MEM_COMMIT, PAGE_READWRITE).is_null());
++            s.commit_range(t, TILE);
++            s.flush_pending();
++            let gen1 = s.mapped[&t].gen;
++            assert_ne!(gen1, 0, "window own tile must start with non-zero generation");
++
++            let excess = s.decommit_range(t, TILE);
++            drop(excess);
++            s.commit_range(t, TILE);
++            s.flush_pending();
++            let gen2 = s.mapped[&t].gen;
++            assert_ne!(gen2, 0);
++            assert_ne!(gen2, gen1, "re-committed window tile must receive a fresh generation");
++
++            std::ptr::write_bytes(t as *mut u8, 0, 64);
++            let stale = [0xEEu8; 64];
++            assert!(s.copy_back(stale.as_ptr() as *mut u8, t, 0, 64, gen1, true, 1, false, false).is_empty());
++            assert_eq!(
++                std::slice::from_raw_parts(t as *const u8, 64),
++                &[0u8; 64],
++                "stale readback from previous window tile generation must be rejected"
++            );
++
++            s.wait_for(s.value);
++            drop(s);
++            use windows_sys::Win32::System::Memory::MEM_RELEASE;
++            let _ = VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
++        }
++    }
  }
 diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
 index af307c05..9d5a1dc8 100644
@@ -3258,7 +3667,7 @@ index ddc64fb7..1baddeff 100644
  
  #[cfg(test)]
 diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
-index fb79e6d3..7072f2c7 100644
+index fb79e6d3..f0559e7d 100644
 --- a/crates/xcl/src/hle/kernelx.rs
 +++ b/crates/xcl/src/hle/kernelx.rs
 @@ -964,10 +964,10 @@ const MEM_64K_PAGES: u32 = 0x2040_0000;
@@ -3291,9 +3700,89 @@ index fb79e6d3..7072f2c7 100644
      if !q.is_null() && (t & mem::MEM_RESERVE != 0 || addr.is_null()) {
          let tracked = if addr.is_null() {
              size
-@@ -1380,16 +1386,25 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
+@@ -1291,6 +1297,34 @@ unsafe fn source_part_going<R>(part: Option<(usize, usize)>, release: bool, os:
+     }
+ }
+ 
++/// Total byte span of the OS reservation rooted at `base` (summing contiguous regions whose
++/// `AllocationBase == base`), queried BEFORE `MEM_RELEASE` so stale `kernelx::lazy` marks are
++/// always cleared unconditionally before Windows can hand the same VA to a later allocation.
++unsafe fn reservation_size_at(base: usize) -> usize {
++    if base == 0 {
++        return 0;
++    }
++    let mut total = 0usize;
++    let mut cur = base;
++    for _ in 0..4096 {
++        let mut m: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++        if mem::VirtualQuery(cur as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0
++            || m.State == mem::MEM_FREE
++            || m.AllocationBase as usize != base
++            || m.RegionSize == 0
++        {
++            break;
++        }
++        let next = (m.BaseAddress as usize).saturating_add(m.RegionSize);
++        if next <= cur {
++            break;
++        }
++        total = next - base;
++        cur = next;
++    }
++    total
++}
++
+ /// Blocks of the unified memory region go back to it (MEM_RELEASE) or stay (MEM_DECOMMIT
+ /// zeroes them); others to Windows.
+ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32) -> BOOL {
+@@ -1307,6 +1341,9 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
+             // sparse first: under its lock, so no copy of CPU writes to video memory reads the
+             // pages while they go (the submit thread's copy faulted on them)
+             crate::hle::d3d12x::sparse::decommitted(a, n);
++            if release {
++                lazy::unmark_overlapping(a, n);
++            }
+             // (the CPU view of a pair may lie here too: tiles of its GPU view show these pages)
+             if source_going(a, n, false, || mem::VirtualFree(addr, n, mem::MEM_DECOMMIT)) == 0 {
+                 return 0;
+@@ -1335,6 +1372,9 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
+         let Some((n, release)) = reservation_part(a, size, t, u.view_reservation(a)) else { return 0 };
+         if n > 0 {
+             crate::hle::d3d12x::sparse::decommitted(a, n);
++            if release {
++                lazy::unmark_overlapping(a, n);
++            }
+             if mem::VirtualFree(addr, n, mem::MEM_DECOMMIT) == 0 {
+                 return 0;
+             }
+@@ -1354,6 +1394,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
+             // be handed out again)
+             let a = addr as usize;
+             let n = u.block_len(a).unwrap_or(0);
++            lazy::unmark_overlapping(a, n);
+             forget_title_mappings(a, n);
+             let gone = mirrors::place_gone(a, n);
+             source_going(a, n, true, || ());
+@@ -1373,23 +1414,42 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
+     // (looked up before the pair goes: a graphics reservation is unpaired below, before Windows;
+     // size 0 is the whole of a graphics reservation, which may hold places of shown pages)
+     let whole = if size == 0 { GRAPHICS_RESERVATIONS.lock().unwrap().get(&(addr as usize)).copied().unwrap_or(0) } else { size };
++    let release_len = if t == mem::MEM_RELEASE && size == 0 {
++        reservation_size_at(addr as usize).max(whole)
++    } else {
++        0
++    };
+     let part = if release != (t & mem::MEM_DECOMMIT != 0) && !(release && size != 0) { source_part(addr as usize, whole) } else { None };
+     // a graphics reservation is unpaired before Windows can hand its address out again
+     let graphics = t & 0x8000 != 0 && size == 0 && GRAPHICS_RESERVATIONS.lock().unwrap().contains_key(&(addr as usize));
+     if graphics {
          mirrors::released(addr as usize);
      }
++    // Clear lazy marks BEFORE returning the VA to Windows on a valid MEM_RELEASE so no concurrent
++    // allocation reusing the same VA can observe stale lazy marks.
++    if release_len > 0 {
++        lazy::unmark_overlapping(addr as usize, release_len);
++    }
      let ok = source_part_going(part, release, || mem::VirtualFree(addr, size, t));
 -    if ok != 0 && t & 0x8000 != 0 {
 -        forget_title_region(addr as usize);
@@ -3314,8 +3803,8 @@ index fb79e6d3..7072f2c7 100644
 +                forget_title_mappings(addr as usize, len);
 +                lazy::unmark_overlapping(addr as usize, len);
 +                crate::hle::d3d12x::sparse::remapped(&mirrors::place_gone(addr as usize, len));
-+            } else if whole > 0 {
-+                lazy::unmark_overlapping(addr as usize, whole);
++            } else if release_len > 0 {
++                lazy::unmark_overlapping(addr as usize, release_len);
              }
 -            forget_title_mappings(addr as usize, len);
 -            crate::hle::d3d12x::sparse::remapped(&mirrors::place_gone(addr as usize, len));
@@ -3326,7 +3815,30 @@ index fb79e6d3..7072f2c7 100644
          }
      }
      ok
-@@ -1437,6 +1452,10 @@ pub unsafe extern "system" fn VirtualAllocEx(proc_: HANDLE, addr: *const c_void,
+@@ -1414,19 +1474,10 @@ unsafe fn reservation_part(a: usize, size: usize, t: u32, res: Option<(usize, us
+ }
+ 
+ pub unsafe extern "system" fn VirtualFreeEx(proc_: HANDLE, addr: *mut c_void, size: usize, t: u32) -> BOOL {
+-    let own = own_process(proc_);
+-    if own {
+-        let a = addr as usize;
+-        // (a graphics reservation's decommits too: one may be a paired CPU view, `source_going`)
+-        if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(a) || u.contains(a) || u.is_view(a)) || in_graphics_reservation(a) {
+-            return VirtualFree(addr, size, t);
+-        }
+-    }
+-    let ok = mem::VirtualFreeEx(proc_, addr, size, t);
+-    if ok != 0 && own && t & mem::MEM_RELEASE != 0 {
+-        forget_title_region(addr as usize);
++    if own_process(proc_) {
++        return VirtualFree(addr, size, t);
+     }
+-    ok
++    mem::VirtualFreeEx(proc_, addr, size, t)
+ }
+ 
+ pub unsafe extern "system" fn VirtualAllocEx(proc_: HANDLE, addr: *const c_void, size: usize, t: u32, p: u32) -> *mut c_void {
+@@ -1437,6 +1488,10 @@ pub unsafe extern "system" fn VirtualAllocEx(proc_: HANDLE, addr: *const c_void,
  }
  
  pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p: u32, old: *mut u32) -> BOOL {
@@ -3337,7 +3849,7 @@ index fb79e6d3..7072f2c7 100644
      let protection = sanitize_protect(p);
      let writable = read_write(protection);
      if !writable {
-@@ -1452,6 +1471,10 @@ pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p
+@@ -1452,6 +1507,10 @@ pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p
  pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_void, size: usize, p: u32, old: *mut u32) -> BOOL {
      let protection = sanitize_protect(p);
      let own = own_process(proc_);
@@ -3348,7 +3860,18 @@ index fb79e6d3..7072f2c7 100644
      let writable = read_write(protection);
      if own && !writable {
          note_protection(addr, size, protection);
-@@ -1732,7 +1755,8 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const
+@@ -1558,6 +1617,10 @@ pub unsafe extern "system" fn XMemFreeDefault(p: *mut c_void, attrs: u64) {
+         if crate::gpu::uma::get().is_some_and(|u| u.free(p as usize)) {
+             forget_title_coherent_alloc(p as usize);
+         } else {
++            let release_len = reservation_size_at(p as usize);
++            if release_len > 0 {
++                lazy::unmark_overlapping(p as usize, release_len);
++            }
+             if mem::VirtualFree(p, 0, mem::MEM_RELEASE) != 0 {
+                 forget_title_region(p as usize);
+             }
+@@ -1732,7 +1795,8 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const
          | mem::PAGE_EXECUTE_READWRITE
          | mem::PAGE_EXECUTE_WRITECOPY;
      let protect = (*mbi).Protect;
@@ -3358,7 +3881,7 @@ index fb79e6d3..7072f2c7 100644
      let gpu = xmem_gpu_visible(address);
      write_xmem_flags(info, (cpu as u32) | ((gpu as u32) << 1));
      1
-@@ -2407,30 +2431,51 @@ fn lazy_home(home: usize) -> bool {
+@@ -2407,30 +2471,51 @@ fn lazy_home(home: usize) -> bool {
      crate::gpu::uma::get().is_none_or(|u| u.is_sparse(home) || !u.contains(home))
  }
  
@@ -3419,7 +3942,7 @@ index fb79e6d3..7072f2c7 100644
      }
      if !to_commit_homes.is_empty() {
          to_commit_homes.sort_unstable_by_key(|&(h, _)| h);
-@@ -2442,6 +2487,23 @@ unsafe fn resolve_physical_pages(away: Option<&Away>, pages: &[usize], offset: u
+@@ -2442,6 +2527,23 @@ unsafe fn resolve_physical_pages(away: Option<&Away>, pages: &[usize], offset: u
                  false
              }
          });
@@ -3443,7 +3966,7 @@ index fb79e6d3..7072f2c7 100644
          let mut sparse_runs: Vec<(usize, usize)> = Vec::new();
          let mut i = 0;
          while i < to_commit_homes.len() {
-@@ -2453,38 +2515,23 @@ unsafe fn resolve_physical_pages(away: Option<&Away>, pages: &[usize], offset: u
+@@ -2453,38 +2555,23 @@ unsafe fn resolve_physical_pages(away: Option<&Away>, pages: &[usize], offset: u
                  j += 1;
              }
              let run_len = end - start;
@@ -3454,8 +3977,15 @@ index fb79e6d3..7072f2c7 100644
 -                        crate::xlog_warn!("physical page: its home {h:#x} could not be committed again");
 -                        return None;
 -                    }
--                }
--            }
++            if let Err(failed_h) = lazy::commit_tracked(start, run_len) {
++                let committed_prefix = (failed_h.saturating_sub(start)) / PHYS_PAGE;
++                collect_sparse_runs(&to_commit_homes[i..i + committed_prefix.min(j - i)], &mut sparse_runs);
++                for (s_start, s_len) in sparse_runs {
++                    crate::hle::d3d12x::sparse::committed(s_start, s_len);
+                 }
++                crate::xlog_warn!("physical page: its home {failed_h:#x} could not be committed again");
++                return Err(WritePagesResult::OutOfMemory);
+             }
 -            // Collect contiguous GPU-visible sparse sub-runs for batched `sparse::committed`.
 -            let mut k = i;
 -            while k < j {
@@ -3469,16 +3999,9 @@ index fb79e6d3..7072f2c7 100644
 -                while k < j && to_commit_homes[k].1 && to_commit_homes[k].0 == s_end && crate::gpu::uma::get().is_some_and(|u| u.is_sparse(s_end)) {
 -                    s_end += PHYS_PAGE;
 -                    k += 1;
-+            if let Err(failed_h) = lazy::commit_tracked(start, run_len) {
-+                let committed_prefix = (failed_h.saturating_sub(start)) / PHYS_PAGE;
-+                collect_sparse_runs(&to_commit_homes[i..i + committed_prefix.min(j - i)], &mut sparse_runs);
-+                for (s_start, s_len) in sparse_runs {
-+                    crate::hle::d3d12x::sparse::committed(s_start, s_len);
-                 }
+-                }
 -                sparse_runs.push((s_start, s_end - s_start));
-+                crate::xlog_warn!("physical page: its home {failed_h:#x} could not be committed again");
-+                return Err(WritePagesResult::OutOfMemory);
-             }
+-            }
 +            collect_sparse_runs(&to_commit_homes[i..j], &mut sparse_runs);
              i = j;
          }
@@ -3491,7 +4014,7 @@ index fb79e6d3..7072f2c7 100644
  }
  
  /// Copy `dst.len()` bytes starting at `offset` within `pages` (each a 64 KiB physical page
-@@ -2495,29 +2542,44 @@ pub unsafe fn read_physical_pages(pages: &[usize], offset: usize, dst: &mut [u8]
+@@ -2495,29 +2582,44 @@ pub unsafe fn read_physical_pages(pages: &[usize], offset: usize, dst: &mut [u8]
          return offset < PHYS_PAGE;
      }
      let g = AWAY.lock().unwrap();
@@ -3545,7 +4068,7 @@ index fb79e6d3..7072f2c7 100644
          let chunk = (PHYS_PAGE - page_off).min(src.len() - done);
          pagelog::note("DirectStorage write by page number", addr + page_off, 0, chunk);
          std::ptr::copy_nonoverlapping(src.as_ptr().add(done), (addr + page_off) as *mut u8, chunk);
-@@ -2525,7 +2587,7 @@ pub unsafe fn write_physical_pages(pages: &[usize], offset: usize, src: &[u8]) -
+@@ -2525,7 +2627,7 @@ pub unsafe fn write_physical_pages(pages: &[usize], offset: usize, src: &[u8]) -
          done += chunk;
          page_off = 0;
      }
@@ -3554,7 +4077,7 @@ index fb79e6d3..7072f2c7 100644
  }
  
  /// Homes `move_home_away` collects before it gives them back (`give_back_homes`).
-@@ -2602,6 +2664,7 @@ unsafe fn give_back_homes(away: &mut Away) {
+@@ -2602,6 +2704,7 @@ unsafe fn give_back_homes(away: &mut Away) {
          if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(start)) {
              crate::hle::d3d12x::sparse::decommitted(start, end - start);
          }
@@ -3562,7 +4085,7 @@ index fb79e6d3..7072f2c7 100644
          // (a tile may show a page kept at its home: `source_part`)
          source_going(start, end - start, false, || mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT));
      }
-@@ -2611,13 +2674,17 @@ unsafe fn give_back_homes(away: &mut Away) {
+@@ -2611,13 +2714,17 @@ unsafe fn give_back_homes(away: &mut Away) {
  /// When `gpu_visible` is false (cold backup storage for an unmapped physical page), only CPU
  /// memory is committed: no sparse GPU tile is allocated until the title maps the page at `home`.
  unsafe fn home_again(home: usize, gpu_visible: bool) -> Option<usize> {
@@ -3587,7 +4110,7 @@ index fb79e6d3..7072f2c7 100644
          }
      }
      Some(home)
-@@ -2660,7 +2727,7 @@ unsafe fn commit_homes_ahead(away: &mut Away, ats: impl Iterator<Item = usize>)
+@@ -2660,7 +2767,7 @@ unsafe fn commit_homes_ahead(away: &mut Away, ats: impl Iterator<Item = usize>)
              let (first, last) = (a.next_multiple_of(PHYS_PAGE), to & !(PHYS_PAGE - 1));
              if m.State == mem::MEM_RESERVE
                  && first < last
@@ -3596,7 +4119,7 @@ index fb79e6d3..7072f2c7 100644
              {
                  #[cfg(test)]
                  tests::HOME_RUNS.with(|c| c.set(c.get() + 1));
-@@ -2682,10 +2749,13 @@ unsafe fn commit_homes_with_aliases(home: usize, n: usize, aliases: &[(usize, Op
+@@ -2682,10 +2789,13 @@ unsafe fn commit_homes_with_aliases(home: usize, n: usize, aliases: &[(usize, Op
          return true;
      }
      let len = n * PHYS_PAGE;
@@ -3614,7 +4137,7 @@ index fb79e6d3..7072f2c7 100644
      }
      if u.is_sparse(home) {
          for &(home_i, old_at) in aliases {
-@@ -2770,42 +2840,63 @@ thread_local! {
+@@ -2770,42 +2880,63 @@ thread_local! {
      static VIRTUAL_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
  }
  
@@ -3692,10 +4215,10 @@ index fb79e6d3..7072f2c7 100644
 +    away.page.remove(&page);
 +    if in_gone {
 +        away.gone.retain(|&h| h != home);
-     }
++    }
 +    if in_ready {
 +        away.ready.remove(&home);
-+    }
+     }
 +    pagelog::note("page unmapped (copied home)", at, 0, page);
 +    std::ptr::copy_nonoverlapping(at as *const u8, home as *mut u8, PHYS_PAGE);
 +    #[cfg(test)]
@@ -3709,7 +4232,7 @@ index fb79e6d3..7072f2c7 100644
  }
  
  /// The memory at `at`, which a page mapped away from home left, decommitted (UMA memory that is
-@@ -2836,7 +2927,7 @@ unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma:
+@@ -2836,7 +2967,7 @@ unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma:
      }
      pagelog::note("page moved here from its other mapping (that one is given up)", at, old, page);
      // (a destination that cannot be committed leaves the page where it was, mapped as before)
@@ -3718,7 +4241,7 @@ index fb79e6d3..7072f2c7 100644
          return Err(());
      }
      away.at.remove(&old);
-@@ -2927,6 +3018,7 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
+@@ -2927,6 +3058,7 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
          for i in 0..n {
              if let Some(at) = away.page.remove(&*arr.add(i)) {
                  away.at.remove(&at);
@@ -3726,7 +4249,21 @@ index fb79e6d3..7072f2c7 100644
                  note_mapping_at(at);
                  pagelog::note("page freed while mapped (the address keeps its bytes)", at, 0, *arr.add(i));
              }
-@@ -3861,7 +3953,11 @@ pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _
+@@ -2951,9 +3083,11 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
+         e.1 = e.1.saturating_sub(1);
+         if e.1 == 0 {
+             g.remove(&first);
+-            crate::hle::d3d12x::sparse::forget_physical_homes(home, count * PHYS_PAGE);
++            let bytes = count * PHYS_PAGE;
++            crate::hle::d3d12x::sparse::forget_physical_homes(home, bytes);
+             // (a tile may show a page kept in the block: `source_part`)
+-            source_going(home, count * PHYS_PAGE, true, || {
++            source_going(home, bytes, true, || {
++                lazy::unmark_overlapping(home, bytes);
+                 if u.is_sparse(home) {
+                     crate::hle::d3d12x::sparse::free(home);
+                 } else if u.contains(home) {
+@@ -3861,7 +3995,11 @@ pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _
      let mut g = AWAY.lock().unwrap();
      let away = g.get_or_insert_with(Away::default);
      let r = map_pages(away, va, n, arr);
@@ -3739,7 +4276,7 @@ index fb79e6d3..7072f2c7 100644
      r
  }
  
-@@ -3908,12 +4004,13 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+@@ -3908,12 +4046,13 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
          // (pages this call moved away and back are home again, not given back)
          away.gone.retain(|&h| h < home || h >= home + n * PHYS_PAGE);
          for (i, &p) in pages.iter().enumerate() {
@@ -3757,7 +4294,7 @@ index fb79e6d3..7072f2c7 100644
          }
          return home as *mut c_void;
      }
-@@ -3944,7 +4041,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+@@ -3944,7 +4083,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
              }
              let run_base = base + start * PHYS_PAGE;
              let run_len = (end - start) * PHYS_PAGE;
@@ -3766,7 +4303,7 @@ index fb79e6d3..7072f2c7 100644
                  pre_committed[start..end].fill(true);
              }
          };
-@@ -3989,12 +4086,24 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+@@ -3989,12 +4128,24 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
      for (i, &p) in pages.iter().enumerate() {
          let at = base + i * PHYS_PAGE;
          let is_pre = pre_committed.get(i).copied().unwrap_or(false);
@@ -3796,7 +4333,7 @@ index fb79e6d3..7072f2c7 100644
          if p == 0 {
              continue;
          }
-@@ -4040,7 +4149,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+@@ -4040,7 +4191,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
              continue;
          }
          pagelog::note("page mapped (its bytes copied from home, or zeros)", at, 0, p);
@@ -3805,7 +4342,7 @@ index fb79e6d3..7072f2c7 100644
              sparse_run.flush();
              if used_homes_ahead {
                  away.gone.extend(away.ready.drain());
-@@ -4128,7 +4237,11 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
+@@ -4128,7 +4279,11 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
      });
      // (a call that failed part way: homes no page went back to)
      away.gone.extend(away.ready.drain());
@@ -3818,7 +4355,7 @@ index fb79e6d3..7072f2c7 100644
      ok as BOOL
  }
  
-@@ -7223,4 +7336,162 @@ mod tests {
+@@ -7223,4 +7378,210 @@ mod tests {
              assert!(!TITLE_REGIONS.lock().unwrap().contains_key(&base));
          }
      }
@@ -3980,9 +4517,57 @@ index fb79e6d3..7072f2c7 100644
 +            assert_ne!(mem::VirtualFree(res as *mut c_void, 0, mem::MEM_RELEASE), 0);
 +        }
 +    }
++
++    #[test]
++    fn release_paths_unmark_lazy_pages_before_va_reuse() {
++        unsafe {
++            // 1) Plain VirtualAlloc reservation (NOT in GRAPHICS_RESERVATIONS) with lazy marks:
++            //    VirtualFree(addr, 0, MEM_RELEASE) MUST unmark all lazy pages across the whole span.
++            let p1 = VirtualAlloc(std::ptr::null(), 3 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE);
++            assert!(!p1.is_null());
++            let b1 = p1 as usize;
++            lazy::mark(b1);
++            lazy::mark(b1 + 2 * PHYS_PAGE);
++            assert!(lazy::is_marked(b1) && lazy::is_marked(b1 + 2 * PHYS_PAGE));
++            // Invalid flag combo (MEM_RELEASE with non-zero size) must fail and NOT drop marks.
++            assert_eq!(VirtualFree(p1, PHYS_PAGE, mem::MEM_RELEASE), 0);
++            assert!(lazy::is_marked(b1) && lazy::is_marked(b1 + 2 * PHYS_PAGE));
++            assert_eq!(VirtualFree(p1, 0, mem::MEM_RELEASE), 1);
++            assert!(!lazy::any_marked(b1, b1 + 3 * PHYS_PAGE), "plain VirtualFree(MEM_RELEASE) must clear lazy marks");
++
++            // 2) VirtualFreeEx(GetCurrentProcess(), addr, 0, MEM_RELEASE) on plain reservation.
++            let p2 = VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE);
++            assert!(!p2.is_null());
++            let b2 = p2 as usize;
++            lazy::mark(b2);
++            lazy::mark(b2 + PHYS_PAGE);
++            assert_eq!(VirtualFreeEx(thr::GetCurrentProcess(), p2, 0, mem::MEM_RELEASE), 1);
++            assert!(!lazy::any_marked(b2, b2 + 2 * PHYS_PAGE), "VirtualFreeEx(MEM_RELEASE) must clear lazy marks");
++
++            // 3) XMemFreeDefault on a graphics allocation (sparse, coherent, or fallback VirtualAlloc).
++            let gfx_attrs = (1u64 << 29) | (16u64 << 24); // graphics memory_type=1, 64K alignment
++            let x = XMemAllocDefault(2 * PHYS_PAGE, gfx_attrs);
++            assert!(!x.is_null());
++            let bx = x as usize;
++            lazy::mark(bx);
++            lazy::mark(bx + PHYS_PAGE);
++            XMemFreeDefault(x, gfx_attrs);
++            assert!(!lazy::any_marked(bx, bx + 2 * PHYS_PAGE), "XMemFreeDefault must clear lazy marks");
++
++            // 4) Direct uma::sparse_release must also clear lazy marks before returning VA to pool.
++            if let Some(u) = crate::gpu::uma::get() {
++                if let Some(sp) = u.sparse_reserve(2 * PHYS_PAGE) {
++                    lazy::mark(sp);
++                    lazy::mark(sp + PHYS_PAGE);
++                    assert_eq!(u.sparse_release(sp), Some(2 * PHYS_PAGE));
++                    assert!(!lazy::any_marked(sp, sp + 2 * PHYS_PAGE), "sparse_release must clear lazy marks");
++                }
++            }
++        }
++    }
  }
 diff --git a/crates/xcl/src/hle/kernelx/lazy.rs b/crates/xcl/src/hle/kernelx/lazy.rs
-index a07d5b8a..cdaea460 100644
+index a07d5b8a..bb9ba696 100644
 --- a/crates/xcl/src/hle/kernelx/lazy.rs
 +++ b/crates/xcl/src/hle/kernelx/lazy.rs
 @@ -10,12 +10,12 @@
@@ -4072,12 +4657,12 @@ index a07d5b8a..cdaea460 100644
 -        return false;
 +    if !g.contains_key(&page) {
 +        return Ok(false);
-+    }
+     }
+-    !VirtualAlloc(page as *const c_void, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null()
 +    #[cfg(test)]
 +    if test_should_fail_commit(page) {
 +        return Err(ERROR_NOT_ENOUGH_MEMORY);
-     }
--    !VirtualAlloc(page as *const c_void, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null()
++    }
 +    if VirtualAlloc(page as *const c_void, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null() {
 +        return Err(GetLastError());
 +    }
@@ -4128,7 +4713,7 @@ index a07d5b8a..cdaea460 100644
          EXCEPTION_CONTINUE_EXECUTION
      } else {
          EXCEPTION_CONTINUE_SEARCH
-@@ -73,20 +159,269 @@ unsafe fn allows(access: usize, at: usize) -> bool {
+@@ -73,20 +159,299 @@ unsafe fn allows(access: usize, at: usize) -> bool {
      }
  }
  
@@ -4229,11 +4814,8 @@ index a07d5b8a..cdaea460 100644
 +        g.remove(&page);
 +    }
 +    pages.len()
- }
- 
--/// Whether `page` is mapped and still not committed.
--pub(super) fn is_marked(page: usize) -> bool {
--    LAZY.read().unwrap_or_else(|e| e.into_inner()).contains(&page)
++}
++
 +/// Whether `page` (64 KiB aligned) is mapped and still not committed.
 +pub(crate) fn is_marked(page: usize) -> bool {
 +    LAZY.read().unwrap_or_else(|e| e.into_inner()).contains_key(&page)
@@ -4277,6 +4859,34 @@ index a07d5b8a..cdaea460 100644
 +    cur >= end
 +}
 +
++/// Land any OOM-deferred GPU readbacks targeting 64 KiB pages in `[first_page, last_page]`
++/// BEFORE committing or exposing zeros via `ensure` / `commit_tracked` / `commit_tracked_prot`.
++/// Must be called WITHOUT holding `LAZY` (lock order: `STATE -> ReadbackQueue -> LAZY`).
++unsafe fn land_deferred_before_commit(first_page: usize, last_page: usize) -> Result<(), usize> {
++    if !crate::hle::d3d12x::sparse::has_deferred_readbacks() {
++        return Ok(());
++    }
++    let mut page = first_page;
++    loop {
++        match crate::hle::d3d12x::sparse::land_deferred_for_cpu_page(page) {
++            crate::hle::d3d12x::sparse::LandDeferredFault::NoDeferred
++            | crate::hle::d3d12x::sparse::LandDeferredFault::Landed => {}
++            crate::hle::d3d12x::sparse::LandDeferredFault::StillOom => {
++                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
++                return Err(page);
++            }
++        }
++        if page >= last_page {
++            break;
++        }
++        match page.checked_add(PAGE) {
++            Some(next) => page = next,
++            None => break,
++        }
++    }
++    Ok(())
++}
++
 +/// Commit every 64 KiB page in `[start, start + len)` with `PAGE_READWRITE` BEFORE removing its
 +/// lazy mark. Only pages whose commit actually succeeds are removed from `LAZY`; on failure,
 +/// returns `Err(failed_page)` with `failed_page` and all subsequent pages still tracked in `LAZY`.
@@ -4290,6 +4900,7 @@ index a07d5b8a..cdaea460 100644
 +        SetLastError(ERROR_INVALID_PARAMETER);
 +        return Err(start);
 +    };
++    land_deferred_before_commit(start, end.saturating_sub(1) & !(PAGE - 1))?;
 +    let mut g = LAZY.write().unwrap_or_else(|e| e.into_inner());
 +    #[cfg(test)]
 +    {
@@ -4334,8 +4945,11 @@ index a07d5b8a..cdaea460 100644
 +        page += PAGE;
 +    }
 +    Ok(())
-+}
-+
+ }
+ 
+-/// Whether `page` is mapped and still not committed.
+-pub(super) fn is_marked(page: usize) -> bool {
+-    LAZY.read().unwrap_or_else(|e| e.into_inner()).contains(&page)
 +/// Commit `[start, start + len)` with `protection` and update `LAZY` strictly AFTER commit
 +/// succeeds, clearing marks ONLY for pages that are actually fully committed:
 +/// - If an edge 64 KiB page is only partially overlapped by `[start, start + len)` AND is
@@ -4361,6 +4975,7 @@ index a07d5b8a..cdaea460 100644
 +    let head_partial = !is_full(head_page);
 +    let tail_partial = tail_page != head_page && !is_full(tail_page);
 +
++    land_deferred_before_commit(head_page, tail_page)?;
 +    let mut g = LAZY.write().unwrap_or_else(|e| e.into_inner());
 +    let mut committed_edges = [None; 2];
 +    for (slot, edge) in [head_partial.then_some(head_page), tail_partial.then_some(tail_page)].into_iter().enumerate() {
@@ -4405,7 +5020,7 @@ index a07d5b8a..cdaea460 100644
  }
  
  /// Number of 64 KiB physical pages currently mapped lazily (still uncommitted).
-@@ -113,60 +448,107 @@ pub(super) fn coalesce_page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
+@@ -113,60 +478,107 @@ pub(super) fn coalesce_page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
  
  /// Commit a contiguous run `[start, start + len)` of lazy pages in one `VirtualAlloc(MEM_COMMIT)`
  /// call so the host kernel maps a single VM/dmem run instead of one per 64 KiB page. Falls back
@@ -4536,7 +5151,7 @@ index a07d5b8a..cdaea460 100644
          let r_tot = RUNS_TOTAL.fetch_add(runs_count, Ordering::Relaxed) + runs_count;
          let saved = p_tot.saturating_sub(r_tot);
          let mut milestone = SAVED_NEXT.load(Ordering::Relaxed);
-@@ -180,6 +562,17 @@ pub fn ensure(p: usize, len: usize) {
+@@ -180,6 +592,25 @@ pub fn ensure(p: usize, len: usize) {
              milestone = SAVED_NEXT.load(Ordering::Relaxed);
          }
      }
@@ -4550,11 +5165,19 @@ index a07d5b8a..cdaea460 100644
 +/// (leaving failed pages tracked in `LAZY`).
 +#[must_use]
 +pub fn ensure(p: usize, len: usize) -> bool {
++    if len == 0 {
++        return true;
++    }
++    let first = p & !(PAGE - 1);
++    let last = p.saturating_add(len).saturating_sub(1) & !(PAGE - 1);
++    if unsafe { land_deferred_before_commit(first, last) }.is_err() {
++        return false;
++    }
 +    ensure_with(p, len, |run_start, run_len| unsafe { commit_run(run_start, run_len) })
  }
  
  #[cfg(test)]
-@@ -199,8 +592,8 @@ mod tests {
+@@ -199,8 +630,8 @@ mod tests {
              std::ptr::write_volatile((r + 8) as *mut u32, 7);
              assert_eq!(std::ptr::read_volatile((r + 8) as *const u32), 7);
              assert!(!unmark(r), "used: no longer lazy");
@@ -4565,7 +5188,7 @@ index a07d5b8a..cdaea460 100644
              assert!(crate::gpu::shader::readable(r + PAGE, 4));
              VirtualFree(r as *mut c_void, 0, MEM_RELEASE);
          }
-@@ -251,7 +644,7 @@ mod tests {
+@@ -251,7 +682,7 @@ mod tests {
              for i in 0..4 {
                  mark(r + i * PAGE);
              }
@@ -4574,7 +5197,7 @@ index a07d5b8a..cdaea460 100644
              for i in 0..4 {
                  assert!(!is_marked(r + i * PAGE));
                  std::ptr::write_volatile((r + i * PAGE) as *mut u32, (i + 1) as u32);
-@@ -260,4 +653,87 @@ mod tests {
+@@ -260,4 +691,87 @@ mod tests {
              VirtualFree(r as *mut c_void, 0, MEM_RELEASE);
          }
      }
@@ -4662,6 +5285,23 @@ index a07d5b8a..cdaea460 100644
 +        }
 +    }
  }
+diff --git a/crates/xcl/src/hle/kernelx/placeholders.rs b/crates/xcl/src/hle/kernelx/placeholders.rs
+index a489a7f8..c948166a 100644
+--- a/crates/xcl/src/hle/kernelx/placeholders.rs
++++ b/crates/xcl/src/hle/kernelx/placeholders.rs
+@@ -171,9 +171,12 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
+     }
+     if !r.placeholder {
+         super::super::d3d12x::sparse::decommitted(base, r.end - base);
++        super::lazy::unmark_overlapping(base, r.end - base);
+         if super::source_going(base, r.end - base, false, || mem::VirtualFree(addr, r.end - base, mem::MEM_DECOMMIT)) == 0 {
+             return Some(0);
+         }
++    } else {
++        super::lazy::unmark_overlapping(base, r.end - base);
+     }
+     if flags == PRESERVE {
+         regions.get_mut(&base).unwrap().placeholder = true;
 diff --git a/crates/xcl/src/util.rs b/crates/xcl/src/util.rs
 index e3007518..7f6954b4 100644
 --- a/crates/xcl/src/util.rs
