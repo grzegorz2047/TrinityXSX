@@ -1,4 +1,4 @@
-From 9e80b470fb9043eac9014d247bb9e1d86001d223 Mon Sep 17 00:00:00 2001
+From 804974043b69b0e73d5dab878cdf3055f51859e4 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 14:14:48 +0100
 Subject: [PATCH] Add background zero-page memory scan and read-free VA census
@@ -26,10 +26,10 @@ address space (MEM_PRIVATE / MEM_MAPPED / MEM_IMAGE, readable vs unreadable)
 and reports untracked = census - tracked.
 ---
  crates/xcl/src/gpu/uma.rs          |  24 +
- crates/xcl/src/hle/kernelx.rs      | 797 ++++++++++++++++++++++++++++-
+ crates/xcl/src/hle/kernelx.rs      | 817 ++++++++++++++++++++++++++++-
  crates/xcl/src/hle/kernelx/lazy.rs |   5 +
- crates/xcl/src/host.rs             |  29 ++
- 4 files changed, 850 insertions(+), 5 deletions(-)
+ crates/xcl/src/host.rs             |  29 +
+ 4 files changed, 870 insertions(+), 5 deletions(-)
 
 diff --git a/crates/xcl/src/gpu/uma.rs b/crates/xcl/src/gpu/uma.rs
 index 3400a2c9..cc1f43f0 100644
@@ -67,7 +67,7 @@ index 3400a2c9..cc1f43f0 100644
      /// for `view_reserve` / `is_view`; use `buffer_size(k)` for the D3D12 backing buffer size).
      pub fn window(&self, k: usize) -> (usize, usize) {
 diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
-index 2a7d0b38..95131321 100644
+index 2a7d0b38..fa5ec6ae 100644
 --- a/crates/xcl/src/hle/kernelx.rs
 +++ b/crates/xcl/src/hle/kernelx.rs
 @@ -143,9 +143,72 @@ pub fn sanitize_protect(p: u32) -> u32 {
@@ -270,7 +270,7 @@ index 2a7d0b38..95131321 100644
      }
  }
  
-@@ -2856,6 +2950,540 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
+@@ -2856,6 +2950,546 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
      1
  }
  
@@ -639,20 +639,12 @@ index 2a7d0b38..95131321 100644
 +    totals
 +}
 +
-+/// Walk the entire user-mode address space with `VirtualQuery` (metadata only, zero memory reads)
-+/// to account for all committed bytes by `MEM_PRIVATE` / `MEM_MAPPED` / `MEM_IMAGE` and readability.
-+unsafe fn virtual_query_va_census() -> VaCensus {
-+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-+    let mut si: SYSTEM_INFO = std::mem::zeroed();
-+    GetSystemInfo(&mut si);
-+    let min_addr = si.lpMinimumApplicationAddress as usize;
-+    let max_addr = match si.lpMaximumApplicationAddress as usize {
-+        0 => 0x0000_7FFF_FFFF_FFFFusize,
-+        v => v,
-+    };
++/// Walk `[start, end)` with `VirtualQuery` (metadata only, zero memory reads) to account for
++/// committed bytes by `MEM_PRIVATE` / `MEM_MAPPED` / `MEM_IMAGE` and read accessibility.
++unsafe fn virtual_query_va_census_range(start: usize, end: usize) -> VaCensus {
 +    let mut census = VaCensus::default();
-+    let mut addr = min_addr;
-+    while addr < max_addr {
++    let mut addr = start;
++    while addr < end {
 +        let mut mbi: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
 +        let n = mem::VirtualQuery(addr as *const c_void, &mut mbi, std::mem::size_of_val(&mbi));
 +        if n == 0 || mbi.RegionSize == 0 {
@@ -663,7 +655,7 @@ index 2a7d0b38..95131321 100644
 +            break;
 +        }
 +        if mbi.State == mem::MEM_COMMIT {
-+            let bytes = (reg_end.min(max_addr) - addr) as u64;
++            let bytes = (reg_end.min(end) - addr) as u64;
 +            let readable = is_readable_protect(mbi.Protect);
 +            match (mbi.Type, readable) {
 +                (mem::MEM_PRIVATE, true) => census.private_readable = census.private_readable.saturating_add(bytes),
@@ -679,6 +671,20 @@ index 2a7d0b38..95131321 100644
 +        addr = reg_end;
 +    }
 +    census
++}
++
++/// Walk the entire user-mode address space with `VirtualQuery` (metadata only, zero memory reads)
++/// to account for all committed bytes by `MEM_PRIVATE` / `MEM_MAPPED` / `MEM_IMAGE` and readability.
++unsafe fn virtual_query_va_census() -> VaCensus {
++    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
++    let mut si: SYSTEM_INFO = std::mem::zeroed();
++    GetSystemInfo(&mut si);
++    let min_addr = si.lpMinimumApplicationAddress as usize;
++    let max_addr = match si.lpMaximumApplicationAddress as usize {
++        0 => 0x0000_7FFF_FFFF_FFFFusize,
++        v => v,
++    };
++    virtual_query_va_census_range(min_addr, max_addr)
 +}
 +
 +/// Run one background zero-page diagnostic scan over XCL-owned and title-allocated memory regions,
@@ -811,7 +817,7 @@ index 2a7d0b38..95131321 100644
  pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
      let _cost = super::api_cost::time(super::api_cost::Call::PhysicalPages);
      let mut g = AWAY.lock().unwrap();
-@@ -5938,4 +6566,163 @@ mod tests {
+@@ -5938,4 +6572,177 @@ mod tests {
          }
          PHYS_BLOCKS.lock().unwrap().remove(&first_idx);
      }
@@ -950,28 +956,42 @@ index 2a7d0b38..95131321 100644
 +    #[test]
 +    fn virtual_alloc_and_free_track_cpu_plain_regions_and_va_census_in_zero_scan() {
 +        unsafe {
-+            let before = scan_zero_memory_snapshot();
-+            assert!(before.va_census.total_committed() > 0);
-+            assert!(before.va_census.image_total() > 0);
++            let snap = scan_zero_memory_snapshot();
++            assert!(snap.va_census.total_committed() > 0);
++            assert!(snap.va_census.image_total() > 0);
 +
 +            let total = 4 * PHYS_PAGE;
 +            let p = VirtualAlloc(std::ptr::null(), total, mem::MEM_RESERVE, mem::PAGE_READWRITE);
 +            assert!(!p.is_null());
++            let base = p as usize;
++            {
++                let g = TITLE_REGIONS.lock().unwrap();
++                let r = g.get(&base).expect("plain reservation must be tracked");
++                assert_eq!(r.size, total);
++                assert_eq!(r.kind, TitleRegionKind::CpuPlain);
++            }
++            let reserved_only = virtual_query_va_census_range(base, base + total);
++            assert_eq!(reserved_only.total_committed(), 0);
++
 +            let c = VirtualAlloc(p, 2 * PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE);
 +            assert_eq!(c, p);
-+            *((p as usize + 17) as *mut u8) = 1;
++            *((base + 17) as *mut u8) = 1;
 +
-+            let during = scan_zero_memory_snapshot();
-+            assert_eq!(during.cpu_plain_reserved - before.cpu_plain_reserved, total as u64);
-+            assert_eq!(during.cpu_plain.committed - before.cpu_plain.committed, (2 * PHYS_PAGE) as u64);
-+            assert_eq!(during.cpu_plain.zero - before.cpu_plain.zero, PHYS_PAGE as u64);
-+            assert!(during.va_census.private_readable >= before.va_census.private_readable + (2 * PHYS_PAGE) as u64);
++            // Scope the VA census and scan strictly to [base, base + total) so concurrent
++            // test threads allocating/freeing unrelated process memory never make this flaky.
++            let range_census = virtual_query_va_census_range(base, base + total);
++            assert_eq!(range_census.private_readable, (2 * PHYS_PAGE) as u64);
++            assert_eq!(range_census.private_unreadable, 0);
++            assert_eq!(range_census.total_committed(), (2 * PHYS_PAGE) as u64);
++
++            let scanned = scan_ranges(&[(base, total)]);
++            assert_eq!(scanned.committed, (2 * PHYS_PAGE) as u64);
++            assert_eq!(scanned.zero, PHYS_PAGE as u64);
++            assert_eq!(scanned.unreadable, 0);
++            assert_eq!(scanned.read_failed, 0);
 +
 +            assert_eq!(VirtualFree(p, 0, mem::MEM_RELEASE), 1);
-+            let after = scan_zero_memory_snapshot();
-+            assert_eq!(after.cpu_plain_reserved, before.cpu_plain_reserved);
-+            assert_eq!(after.cpu_plain.committed, before.cpu_plain.committed);
-+            assert_eq!(after.cpu_plain.zero, before.cpu_plain.zero);
++            assert!(!TITLE_REGIONS.lock().unwrap().contains_key(&base));
 +        }
 +    }
  }
