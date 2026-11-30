@@ -1,0 +1,823 @@
+From bdc0c9583da7c3f40a6935b5b4fce856e9c47533 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:14:48 +0100
+Subject: [PATCH] Add background zero-page memory scan telemetry separating
+ GPU-visible and CPU-only regions
+
+Under XCL_ACTIVITY=1, spawn a low-frequency background scanner that measures
+committed readable 64 KiB pages that are all-zero separately for GPU-visible
+memory (UMA coherent title allocations including PAGE_GRAPHICS_NOACCESS-only
+bytes, coherent free tail, sparse windows, and write-watched GPU fallback
+reservations) and CPU-only title memory (plain VirtualAlloc reservations and
+plain physical-page homes, plus allocated/mapped-away/lazy-uncommitted totals).
+
+All OS unmap/decommit/no-read VirtualProtect calls in kernelx, placeholders,
+and sparse take the shared side of ZERO_SCAN_BARRIER while the scanner takes
+the exclusive side per <=1 MiB committed chunk, skipping MEM_RESERVE spans in
+one VirtualQuery so lazy physical pages are never materialized.
+---
+ crates/xcl/src/gpu/uma.rs                  |  24 +
+ crates/xcl/src/hle/d3d12x/sparse.rs        |   2 +-
+ crates/xcl/src/hle/kernelx.rs              | 510 ++++++++++++++++++++-
+ crates/xcl/src/hle/kernelx/lazy.rs         |   5 +
+ crates/xcl/src/hle/kernelx/placeholders.rs |   4 +-
+ crates/xcl/src/host.rs                     |  25 +
+ 6 files changed, 554 insertions(+), 16 deletions(-)
+
+diff --git a/crates/xcl/src/gpu/uma.rs b/crates/xcl/src/gpu/uma.rs
+index 3400a2c9..cc1f43f0 100644
+--- a/crates/xcl/src/gpu/uma.rs
++++ b/crates/xcl/src/gpu/uma.rs
+@@ -922,6 +922,30 @@ impl Uma {
+         self.kinds.iter().filter(|w| matches!(w, WindowKind::Committed(_))).count()
+     }
+ 
++    /// `(base, size)` of every committed coherent window.
++    pub fn committed_ranges(&self) -> Vec<(usize, usize)> {
++        self.kinds
++            .iter()
++            .enumerate()
++            .filter_map(|(k, &w)| match w {
++                WindowKind::Committed(s) if s > 0 => Some((self.base + k * WINDOW, s)),
++                _ => None,
++            })
++            .collect()
++    }
++
++    /// `(base, size)` of every sparse window.
++    pub fn sparse_window_ranges(&self) -> Vec<(usize, usize)> {
++        self.kinds
++            .iter()
++            .enumerate()
++            .filter_map(|(k, &w)| match w {
++                WindowKind::Sparse(s) if s > 0 => Some((self.base + k * WINDOW, s)),
++                _ => None,
++            })
++            .collect()
++    }
++
+     /// (address, virtual bytes) of window `k` (a view window keeps its full 4 GiB virtual span
+     /// for `view_reserve` / `is_view`; use `buffer_size(k)` for the D3D12 backing buffer size).
+     pub fn window(&self, k: usize) -> (usize, usize) {
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index d56d8e20..be2ddb84 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -5560,7 +5560,7 @@ pub unsafe fn free(p: usize) -> bool {
+     // commit it and write there
+     let Some((start, len)) = u.sparse_reservation(p).filter(|&(start, _)| start == p) else { return false };
+     decommitted(start, len);
+-    VirtualFree(p as *mut c_void, len, MEM_DECOMMIT);
++    crate::hle::kernelx::guard_unmap(|| VirtualFree(p as *mut c_void, len, MEM_DECOMMIT));
+     u.sparse_release(p).is_some()
+ }
+ 
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index 2a7d0b38..26fb8f41 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -143,9 +143,84 @@ pub fn sanitize_protect(p: u32) -> u32 {
+ /// Graphics address space the title reserved (no commit) that unified memory had no room for
+ /// – where it maps physical pages (a texture streaming pool): base → size. Write-watched, like
+ /// unified memory, so textures in it follow CPU writes (`d3d12x::title_textures`).
++/// Base address -> size for GPU-visible plain-memory reservations (`VirtualAlloc` fallback).
+ static GRAPHICS_RESERVATIONS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+ static GRAPHICS_RESERVATIONS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
++/// Shared/exclusive barrier synchronizing OS unmap/decommit/no-read protect calls (`read`) against
++/// the background zero-page diagnostic scanner (`write`, held per 1 MiB chunk only).
++static ZERO_SCAN_BARRIER: std::sync::RwLock<()> = std::sync::RwLock::new(());
++
++/// Run an OS decommit/release/unreadable-protect call while holding the shared side of
++/// `ZERO_SCAN_BARRIER` so concurrent zero-page scans never fault on unmapped memory.
++#[inline]
++pub(crate) fn guard_unmap<R>(f: impl FnOnce() -> R) -> R {
++    let _g = ZERO_SCAN_BARRIER.read().unwrap_or_else(|e| e.into_inner());
++    f()
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum TitleRegionKind {
++    GpuFallback,
++    CpuPlain,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct TitleRegion {
++    size: usize,
++    kind: TitleRegionKind,
++}
++
++/// Title `VirtualAlloc` reservations outside UMA/sparse windows (`base -> TitleRegion`).
++static TITLE_REGIONS: std::sync::Mutex<std::collections::BTreeMap<usize, TitleRegion>> =
++    std::sync::Mutex::new(std::collections::BTreeMap::new());
++/// Title allocations inside the UMA coherent window (`base -> (size, page_graphics_noaccess_only)`).
++static TITLE_COHERENT_ALLOCS: std::sync::Mutex<std::collections::BTreeMap<usize, (usize, bool)>> =
++    std::sync::Mutex::new(std::collections::BTreeMap::new());
++
++const PAGE_GRAPHICS_NOACCESS: u32 = 0x800;
++
++fn note_title_region(base: usize, size: usize, kind: TitleRegionKind) {
++    if base == 0 || size == 0 {
++        return;
++    }
++    TITLE_REGIONS.lock().unwrap().insert(base, TitleRegion { size, kind });
++}
++
++fn forget_title_region(base: usize) {
++    if base != 0 {
++        TITLE_REGIONS.lock().unwrap().remove(&base);
++    }
++}
++
++fn note_title_coherent_alloc(base: usize, size: usize, protect: u32) {
++    if base == 0 || size == 0 {
++        return;
++    }
++    let noaccess_only = (protect & PAGE_GRAPHICS_ANY) == PAGE_GRAPHICS_NOACCESS;
++    TITLE_COHERENT_ALLOCS.lock().unwrap().insert(base, (size, noaccess_only));
++}
++
++fn forget_title_coherent_alloc(base: usize) {
++    if base != 0 {
++        TITLE_COHERENT_ALLOCS.lock().unwrap().remove(&base);
++    }
++}
++
++fn is_readable_protect(protect: u32) -> bool {
++    if protect == 0 || protect & (mem::PAGE_NOACCESS | mem::PAGE_GUARD) != 0 {
++        return false;
++    }
++    protect
++        & (mem::PAGE_READONLY
++            | mem::PAGE_READWRITE
++            | mem::PAGE_WRITECOPY
++            | mem::PAGE_EXECUTE_READ
++            | mem::PAGE_EXECUTE_READWRITE
++            | mem::PAGE_EXECUTE_WRITECOPY)
++        != 0
++}
++
+ /// Generation counter incremented whenever `GRAPHICS_RESERVATIONS` changes.
+ pub fn graphics_reservations_gen() -> u64 {
+     GRAPHICS_RESERVATIONS_GEN.load(Ordering::Acquire)
+@@ -969,6 +1044,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t:
+             return q as *mut c_void;
+         }
+         if let Some(q) = uma.and_then(|u| u.alloc(rounded, align)) {
++            note_title_coherent_alloc(q as usize, rounded, p);
+             trace_mem("VirtualAlloc (graphics, UMA)", 0, rounded, t as u64, p, q as usize);
+             return q as *mut c_void;
+         }
+@@ -989,6 +1065,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t:
+             return q as *mut c_void;
+         }
+         if let Some(q) = uma.and_then(|u| u.reserve(size, 0x1_0000)) {
++            note_title_coherent_alloc(q as usize, size, p);
+             mirrors::reserved(q as usize, size, t, p);
+             trace_mem("VirtualAlloc (graphics reserve, UMA)", 0, size, t as u64, p, q as usize);
+             return q as *mut c_void;
+@@ -997,6 +1074,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t:
+         if !q.is_null() {
+             GRAPHICS_RESERVATIONS.lock().unwrap().insert(q as usize, size);
+             GRAPHICS_RESERVATIONS_GEN.fetch_add(1, Ordering::Release);
++            note_title_region(q as usize, size, TitleRegionKind::GpuFallback);
+             return q;
+         }
+     }
+@@ -1032,6 +1110,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t:
+             const KEEP: usize = 96 << 20;
+             let fits = u.size().saturating_sub(u.used()) >= size + KEEP;
+             if let Some(q) = fits.then(|| u.alloc(size, align)).flatten() {
++                note_title_coherent_alloc(q as usize, size, p);
+                 trace_mem("VirtualAlloc (graphics, coherent window)", 0, size, t as u64, p, q as usize);
+                 return q as *mut c_void;
+             }
+@@ -1055,6 +1134,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t:
+     if gpu_visible_fallback(addr, t, p) {
+         let q = reserve_watched(size, t, p);
+         if !q.is_null() {
++            note_title_region(q as usize, size, TitleRegionKind::GpuFallback);
+             if mirrors::reserved(q as usize, size, t, p)
+                 && mirrors::is_gpu_view_reservation(t, p)
+                 && uma.is_some_and(|u| !u.is_view(q as usize))
+@@ -1066,6 +1146,14 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t:
+         }
+     }
+     let q = mem::VirtualAlloc(addr, size, sanitize_alloc_type(t), sanitize_protect(p));
++    if !q.is_null() && (t & mem::MEM_RESERVE != 0 || addr.is_null()) {
++        let tracked = if addr.is_null() {
++            size
++        } else {
++            (addr as usize).saturating_add(size).saturating_sub(q as usize).max(size)
++        };
++        note_title_region(q as usize, tracked, TitleRegionKind::CpuPlain);
++    }
+     trace_mem("VirtualAlloc", addr as usize, size, t as u64, p, q as usize);
+     q
+ }
+@@ -1215,7 +1303,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
+             // pages while they go (the submit thread's copy faulted on them)
+             crate::hle::d3d12x::sparse::decommitted(a, n);
+             // (the CPU view of a pair may lie here too: tiles of its GPU view show these pages)
+-            if source_going(a, n, false, || mem::VirtualFree(addr, n, mem::MEM_DECOMMIT)) == 0 {
++            if source_going(a, n, false, || guard_unmap(|| mem::VirtualFree(addr, n, mem::MEM_DECOMMIT))) == 0 {
+                 return 0;
+             }
+         }
+@@ -1242,7 +1330,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
+         let Some((n, release)) = reservation_part(a, size, t, u.view_reservation(a)) else { return 0 };
+         if n > 0 {
+             crate::hle::d3d12x::sparse::decommitted(a, n);
+-            if mem::VirtualFree(addr, n, mem::MEM_DECOMMIT) == 0 {
++            if guard_unmap(|| mem::VirtualFree(addr, n, mem::MEM_DECOMMIT)) == 0 {
+                 return 0;
+             }
+         }
+@@ -1266,6 +1354,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
+             source_going(a, n, true, || ());
+             mirrors::released(a);
+             crate::hle::d3d12x::sparse::remapped(&gone);
++            forget_title_coherent_alloc(a);
+             return u.free(a) as BOOL;
+         }
+         if t & 0x4000 != 0 && size > 0 {
+@@ -1285,8 +1374,9 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
+     if graphics {
+         mirrors::released(addr as usize);
+     }
+-    let ok = source_part_going(part, release, || mem::VirtualFree(addr, size, t));
++    let ok = source_part_going(part, release, || guard_unmap(|| mem::VirtualFree(addr, size, t)));
+     if ok != 0 && t & 0x8000 != 0 {
++        forget_title_region(addr as usize);
+         let released = GRAPHICS_RESERVATIONS.lock().unwrap().remove(&(addr as usize));
+         if let Some(len) = released {
+             GRAPHICS_RESERVATIONS_GEN.fetch_add(1, Ordering::Release);
+@@ -1319,14 +1409,23 @@ unsafe fn reservation_part(a: usize, size: usize, t: u32, res: Option<(usize, us
+ }
+ 
+ pub unsafe extern "system" fn VirtualFreeEx(proc_: HANDLE, addr: *mut c_void, size: usize, t: u32) -> BOOL {
+-    if own_process(proc_) {
++    let own = own_process(proc_);
++    if own {
+         let a = addr as usize;
+         // (a graphics reservation's decommits too: one may be a paired CPU view, `source_going`)
+         if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(a) || u.contains(a) || u.is_view(a)) || in_graphics_reservation(a) {
+             return VirtualFree(addr, size, t);
+         }
+     }
+-    mem::VirtualFreeEx(proc_, addr, size, t)
++    let ok = if own {
++        guard_unmap(|| mem::VirtualFreeEx(proc_, addr, size, t))
++    } else {
++        mem::VirtualFreeEx(proc_, addr, size, t)
++    };
++    if ok != 0 && own && t & mem::MEM_RELEASE != 0 {
++        forget_title_region(addr as usize);
++    }
++    ok
+ }
+ 
+ pub unsafe extern "system" fn VirtualAllocEx(proc_: HANDLE, addr: *const c_void, size: usize, t: u32, p: u32) -> *mut c_void {
+@@ -1342,7 +1441,11 @@ pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p
+     if !writable {
+         note_protection(addr, size, protection);
+     }
+-    let ok = mem::VirtualProtect(addr, size, protection, old);
++    let ok = if !is_readable_protect(protection) {
++        guard_unmap(|| mem::VirtualProtect(addr, size, protection, old))
++    } else {
++        mem::VirtualProtect(addr, size, protection, old)
++    };
+     if ok != 0 && writable {
+         note_protection(addr, size, protection);
+     }
+@@ -1356,7 +1459,11 @@ pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_voi
+     if own && !writable {
+         note_protection(addr, size, protection);
+     }
+-    let ok = mem::VirtualProtectEx(proc_, addr, size, protection, old);
++    let ok = if own && !is_readable_protect(protection) {
++        guard_unmap(|| mem::VirtualProtectEx(proc_, addr, size, protection, old))
++    } else {
++        mem::VirtualProtectEx(proc_, addr, size, protection, old)
++    };
+     if ok != 0 && own && writable {
+         note_protection(addr, size, protection);
+     }
+@@ -1437,10 +1544,15 @@ pub unsafe extern "system" fn XMemAllocDefault(size: usize, attrs: u64) -> *mut
+         return q as *mut c_void;
+     }
+     if let Some(q) = crate::gpu::uma::get().and_then(|u| u.alloc(rounded, align)) {
++        note_title_coherent_alloc(q as usize, rounded, 0);
+         trace_mem("XMemAlloc (graphics, UMA)", 0, rounded, attrs, 0, q as usize);
+         return q as *mut c_void;
+     }
+-    mem::VirtualAlloc(std::ptr::null(), rounded, mem::MEM_COMMIT | mem::MEM_RESERVE, mem::PAGE_READWRITE)
++    let q = mem::VirtualAlloc(std::ptr::null(), rounded, mem::MEM_COMMIT | mem::MEM_RESERVE, mem::PAGE_READWRITE);
++    if !q.is_null() {
++        note_title_region(q as usize, rounded, TitleRegionKind::GpuFallback);
++    }
++    q
+ }
+ 
+ pub unsafe extern "system" fn XMemFreeDefault(p: *mut c_void, attrs: u64) {
+@@ -1449,8 +1561,14 @@ pub unsafe extern "system" fn XMemFreeDefault(p: *mut c_void, attrs: u64) {
+     }
+     if XAllocAttrs::decode(attrs).memory_type == 0 {
+         aligned_heap_free(p);
+-    } else if !crate::hle::d3d12x::sparse::free(p as usize) && !crate::gpu::uma::get().is_some_and(|u| u.free(p as usize)) {
+-        mem::VirtualFree(p, 0, mem::MEM_RELEASE);
++    } else if !crate::hle::d3d12x::sparse::free(p as usize) {
++        if crate::gpu::uma::get().is_some_and(|u| u.free(p as usize)) {
++            forget_title_coherent_alloc(p as usize);
++        } else {
++            if guard_unmap(|| mem::VirtualFree(p, 0, mem::MEM_RELEASE)) != 0 {
++                forget_title_region(p as usize);
++            }
++        }
+     }
+ }
+ 
+@@ -2492,7 +2610,7 @@ unsafe fn give_back_homes(away: &mut Away) {
+             crate::hle::d3d12x::sparse::decommitted(start, end - start);
+         }
+         // (a tile may show a page kept at its home: `source_part`)
+-        source_going(start, end - start, false, || mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT));
++        source_going(start, end - start, false, || guard_unmap(|| mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT)));
+     }
+ }
+ 
+@@ -2708,7 +2826,7 @@ unsafe fn release_at_with_home(at: usize, home: Option<usize>) {
+         crate::hle::d3d12x::sparse::decommitted_with_home(at, PHYS_PAGE, home);
+     }
+     // (most pages are mapped in the CPU view of a pair: the tiles of its GPU view show them)
+-    source_going(at, PHYS_PAGE, false, || mem::VirtualFree(at as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT));
++    source_going(at, PHYS_PAGE, false, || guard_unmap(|| mem::VirtualFree(at as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT)));
+ }
+ 
+ /// A page mapped away from home (at `old`) that the title maps at `at`: what `old` holds copied
+@@ -2848,7 +2966,7 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
+                 } else if u.contains(home) {
+                     u.free(home);
+                 } else {
+-                    mem::VirtualFree(home as *mut c_void, 0, mem::MEM_RELEASE);
++                    guard_unmap(|| mem::VirtualFree(home as *mut c_void, 0, mem::MEM_RELEASE));
+                 }
+             });
+         }
+@@ -2856,6 +2974,284 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
+     1
+ }
+ 
++/// Bytes found committed (readable) and all-zero in a category during a background zero-page scan.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct ScanTotals {
++    pub committed: u64,
++    pub zero: u64,
++}
++
++/// Snapshot produced by the low-frequency background zero-page scanner (`XCL_ACTIVITY=1`).
++/// Separates GPU-visible memory (hard to demand-commit without GPU page faults) from CPU-only
++/// title memory (candidate for first-write demand commit in the host runner).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct ZeroScanReport {
++    pub elapsed_ms: u64,
++    pub coherent_title: ScanTotals,
++    pub coherent_title_noaccess: u64,
++    pub coherent_xcl_free: ScanTotals,
++    pub sparse_cpu: ScanTotals,
++    pub gpu_fallback: ScanTotals,
++    pub gpu_fallback_reserved: u64,
++    pub cpu_plain: ScanTotals,
++    pub cpu_plain_reserved: u64,
++    pub phys_plain_home: ScanTotals,
++    pub phys_alloc: u64,
++    pub phys_mapped_away: u64,
++    pub phys_lazy_uncommitted: u64,
++}
++
++impl ZeroScanReport {
++    pub fn format_line(&self, scan_num: u32) -> String {
++        let mb = |b: u64| b >> 20;
++        format!(
++            "memory zero-scan (#{scan_num}, {} ms): gpu-visible: coherent_title {}/{} MB zero (noaccess {} MB), coherent_xcl_free {}/{} MB zero, sparse_cpu {}/{} MB zero, gpu_fallback {}/{} MB zero (res {} MB); cpu-only: title_plain {}/{} MB zero (res {} MB), phys_plain_home {}/{} MB zero (phys_alloc {} MB, mapped_away {} MB, lazy_uncommitted {} MB)",
++            self.elapsed_ms,
++            mb(self.coherent_title.zero),
++            mb(self.coherent_title.committed),
++            mb(self.coherent_title_noaccess),
++            mb(self.coherent_xcl_free.zero),
++            mb(self.coherent_xcl_free.committed),
++            mb(self.sparse_cpu.zero),
++            mb(self.sparse_cpu.committed),
++            mb(self.gpu_fallback.zero),
++            mb(self.gpu_fallback.committed),
++            mb(self.gpu_fallback_reserved),
++            mb(self.cpu_plain.zero),
++            mb(self.cpu_plain.committed),
++            mb(self.cpu_plain_reserved),
++            mb(self.phys_plain_home.zero),
++            mb(self.phys_plain_home.committed),
++            mb(self.phys_alloc),
++            mb(self.phys_mapped_away),
++            mb(self.phys_lazy_uncommitted),
++        )
++    }
++}
++
++/// Fast sampled zero check for a readable byte range (typically 64 KiB): probes 8 evenly spaced
++/// `u64` words first so pages with data exit after a few reads, then verifies every word only
++/// for zero candidates.
++unsafe fn page_is_all_zero(ptr: *const u8, len: usize) -> bool {
++    if len == 0 {
++        return false;
++    }
++    if len >= 64 {
++        let last = len - 8;
++        for k in 0..8usize {
++            let off = ((k * last) / 7) & !7;
++            if (ptr.add(off) as *const u64).read_unaligned() != 0 {
++                return false;
++            }
++        }
++    }
++    let mut off = 0usize;
++    while off + 8 <= len {
++        if (ptr.add(off) as *const u64).read_unaligned() != 0 {
++            return false;
++        }
++        off += 8;
++    }
++    while off < len {
++        if *ptr.add(off) != 0 {
++            return false;
++        }
++        off += 1;
++    }
++    true
++}
++
++/// Subtract sorted or unsorted half-open ranges `sub` (`(base, len)`) from `base_ranges`.
++fn subtract_ranges(base_ranges: &[(usize, usize)], sub: &[(usize, usize)]) -> Vec<(usize, usize)> {
++    let mut cuts: Vec<(usize, usize)> = sub
++        .iter()
++        .filter(|&&(_, len)| len > 0)
++        .map(|&(s, len)| (s, s.saturating_add(len)))
++        .collect();
++    cuts.sort_unstable();
++    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(cuts.len());
++    for (s, e) in cuts {
++        if let Some(last) = merged.last_mut() {
++            if s <= last.1 {
++                last.1 = last.1.max(e);
++                continue;
++            }
++        }
++        merged.push((s, e));
++    }
++    let mut out = Vec::new();
++    for &(b, len) in base_ranges {
++        if len == 0 {
++            continue;
++        }
++        let mut cur = b;
++        let end = b.saturating_add(len);
++        for &(cs, ce) in &merged {
++            if ce <= cur {
++                continue;
++            }
++            if cs >= end {
++                break;
++            }
++            if cs > cur {
++                out.push((cur, cs - cur));
++            }
++            cur = ce.min(end);
++            if cur >= end {
++                break;
++            }
++        }
++        if cur < end {
++            out.push((cur, end - cur));
++        }
++    }
++    out
++}
++
++/// Scan committed, readable 64 KiB pages across `ranges` while holding `ZERO_SCAN_BARRIER.write()`
++/// per at-most-1 MiB committed chunk (skipping whole uncommitted reservations in one VirtualQuery
++/// so multi-GiB sparse/graphics reservations cost microseconds and never trigger lazy commits).
++unsafe fn scan_ranges(ranges: &[(usize, usize)]) -> ScanTotals {
++    const CHUNK: usize = 1 << 20;
++    const STEP: usize = 64 << 10;
++    let mut totals = ScanTotals::default();
++    for &(base, len) in ranges {
++        if base == 0 || len == 0 {
++            continue;
++        }
++        let range_end = base.saturating_add(len);
++        let mut pos = base;
++        while pos < range_end {
++            let next_pos = {
++                let _g = ZERO_SCAN_BARRIER.write().unwrap_or_else(|e| e.into_inner());
++                let mut mbi: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++                let n = mem::VirtualQuery(pos as *const c_void, &mut mbi, std::mem::size_of_val(&mbi));
++                if n == 0 || mbi.RegionSize == 0 {
++                    break;
++                }
++                let reg_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize).min(range_end);
++                if reg_end <= pos {
++                    break;
++                }
++                if mbi.State == mem::MEM_COMMIT && is_readable_protect(mbi.Protect) {
++                    let chunk_end = pos.saturating_add(CHUNK).min(reg_end);
++                    totals.committed = totals.committed.saturating_add((chunk_end - pos) as u64);
++                    let mut p = pos;
++                    while p < chunk_end {
++                        let step = STEP.min(chunk_end - p);
++                        if page_is_all_zero(p as *const u8, step) {
++                            totals.zero = totals.zero.saturating_add(step as u64);
++                        }
++                        p += step;
++                    }
++                    chunk_end
++                } else {
++                    // Skip the entire reserved / free / unreadable sub-region in one step.
++                    reg_end
++                }
++            };
++            pos = next_pos;
++            std::thread::yield_now();
++        }
++    }
++    totals
++}
++
++/// Run one background zero-page diagnostic scan over XCL-owned and title-allocated memory regions.
++pub fn scan_zero_memory_snapshot() -> ZeroScanReport {
++    let t0 = std::time::Instant::now();
++    let uma = crate::gpu::uma::get();
++    let committed_win_ranges = uma.map_or_else(Vec::new, |u| u.committed_ranges());
++    let sparse_win_ranges = uma.map_or_else(Vec::new, |u| u.sparse_window_ranges());
++
++    let (mut coherent_title_ranges, coherent_title_noaccess) = {
++        let g = TITLE_COHERENT_ALLOCS.lock().unwrap();
++        let mut ranges = Vec::with_capacity(g.len());
++        let mut noaccess = 0u64;
++        for (&base, &(size, is_noaccess)) in g.iter() {
++            ranges.push((base, size));
++            if is_noaccess {
++                noaccess = noaccess.saturating_add(size as u64);
++            }
++        }
++        (ranges, noaccess)
++    };
++
++    let (gpu_fb_ranges, gpu_fb_res, cpu_plain_ranges, cpu_plain_res) = {
++        let g = TITLE_REGIONS.lock().unwrap();
++        let mut gpu = Vec::new();
++        let mut cpu = Vec::new();
++        let mut gpu_res = 0u64;
++        let mut cpu_res = 0u64;
++        for (&base, &r) in g.iter() {
++            match r.kind {
++                TitleRegionKind::GpuFallback => {
++                    gpu.push((base, r.size));
++                    gpu_res = gpu_res.saturating_add(r.size as u64);
++                }
++                TitleRegionKind::CpuPlain => {
++                    cpu.push((base, r.size));
++                    cpu_res = cpu_res.saturating_add(r.size as u64);
++                }
++            }
++        }
++        (gpu, gpu_res, cpu, cpu_res)
++    };
++
++    let (phys_plain_ranges, phys_alloc) = {
++        let g = PHYS_BLOCKS.lock().unwrap();
++        let mut plain = Vec::new();
++        let mut alloc = 0u64;
++        for &(count, live, home) in g.values() {
++            let bytes = count.saturating_mul(PHYS_PAGE);
++            alloc = alloc.saturating_add((live.saturating_mul(PHYS_PAGE)) as u64);
++            if home == 0 || bytes == 0 {
++                continue;
++            }
++            if uma.is_some_and(|u| u.contains(home)) {
++                coherent_title_ranges.push((home, bytes));
++            } else if !uma.is_some_and(|u| u.is_sparse(home)) {
++                plain.push((home, bytes));
++            }
++        }
++        (plain, alloc)
++    };
++    let coherent_xcl_free_ranges = subtract_ranges(&committed_win_ranges, &coherent_title_ranges);
++    let phys_mapped_away = AWAY
++        .lock()
++        .unwrap()
++        .as_ref()
++        .map_or(0, |a| (a.at.len() as u64).saturating_mul(PHYS_PAGE as u64));
++    let phys_lazy_uncommitted = (lazy::count() as u64).saturating_mul(PHYS_PAGE as u64);
++
++    let (coherent_title, coherent_xcl_free, sparse_cpu, gpu_fallback, cpu_plain, phys_plain_home) = unsafe {
++        (
++            scan_ranges(&coherent_title_ranges),
++            scan_ranges(&coherent_xcl_free_ranges),
++            scan_ranges(&sparse_win_ranges),
++            scan_ranges(&gpu_fb_ranges),
++            scan_ranges(&cpu_plain_ranges),
++            scan_ranges(&phys_plain_ranges),
++        )
++    };
++
++    ZeroScanReport {
++        elapsed_ms: t0.elapsed().as_millis() as u64,
++        coherent_title,
++        coherent_title_noaccess,
++        coherent_xcl_free,
++        sparse_cpu,
++        gpu_fallback,
++        gpu_fallback_reserved: gpu_fb_res,
++        cpu_plain,
++        cpu_plain_reserved: cpu_plain_res,
++        phys_plain_home,
++        phys_alloc,
++        phys_mapped_away,
++        phys_lazy_uncommitted,
++    }
++}
++
+ pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
+     let _cost = super::api_cost::time(super::api_cost::Call::PhysicalPages);
+     let mut g = AWAY.lock().unwrap();
+@@ -5938,4 +6334,92 @@ mod tests {
+         }
+         PHYS_BLOCKS.lock().unwrap().remove(&first_idx);
+     }
++
++    #[test]
++    fn page_is_all_zero_detects_nonzero_bytes_outside_sample_offsets() {
++        let mut page = vec![0u8; 64 << 10];
++        assert!(unsafe { page_is_all_zero(page.as_ptr(), page.len()) });
++        for &pos in &[0usize, 7, 13, 4095, 12345, (64 << 10) - 9, (64 << 10) - 1] {
++            page[pos] = 0x5A;
++            assert!(!unsafe { page_is_all_zero(page.as_ptr(), page.len()) }, "missed non-zero byte at {pos}");
++            page[pos] = 0;
++        }
++        assert!(!unsafe { page_is_all_zero(page.as_ptr(), 0) });
++    }
++
++    #[test]
++    fn subtract_ranges_splits_and_excludes_subintervals() {
++        let base = [(0x1000, 0x9000)]; // [0x1000, 0xA000)
++        let sub = [(0x6000, 0x2000), (0x2000, 0x1000), (0x2800, 0x1800)]; // [0x2000,0x4000) and [0x6000,0x8000)
++        assert_eq!(subtract_ranges(&base, &sub), vec![(0x1000, 0x1000), (0x4000, 0x2000), (0x8000, 0x2000)]);
++        assert_eq!(subtract_ranges(&[(0x1000, 0x2000)], &[(0x0, 0x5000)]), Vec::<(usize, usize)>::new());
++    }
++
++    #[test]
++    fn scan_ranges_counts_zero_vs_nonzero_and_skips_uncommitted_reservations() {
++        unsafe {
++            // Reserve 4 x 64 KiB, commit only the first 2 x 64 KiB, write non-zero to the 2nd.
++            let total = 4 * PHYS_PAGE;
++            let base = mem::VirtualAlloc(std::ptr::null(), total, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
++            assert_ne!(base, 0);
++            let c = mem::VirtualAlloc(base as *const c_void, 2 * PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE);
++            assert!(!c.is_null());
++            *((base + PHYS_PAGE + 123) as *mut u8) = 0x42;
++
++            let got = scan_ranges(&[(base, total)]);
++            assert_eq!(got.committed, (2 * PHYS_PAGE) as u64);
++            assert_eq!(got.zero, PHYS_PAGE as u64);
++
++            // Verify reserved tail remained uncommitted (scanner never touched it).
++            let mut mbi: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++            assert_ne!(mem::VirtualQuery((base + 2 * PHYS_PAGE) as *const c_void, &mut mbi, std::mem::size_of_val(&mbi)), 0);
++            assert_eq!(mbi.State, mem::MEM_RESERVE);
++
++            guard_unmap(|| mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE));
++        }
++        let r = ZeroScanReport {
++            elapsed_ms: 17,
++            coherent_title: ScanTotals { committed: 2896 << 20, zero: 400 << 20 },
++            coherent_title_noaccess: 128 << 20,
++            coherent_xcl_free: ScanTotals { committed: 255 << 20, zero: 150 << 20 },
++            sparse_cpu: ScanTotals { committed: 676 << 20, zero: 200 << 20 },
++            gpu_fallback: ScanTotals { committed: 500 << 20, zero: 100 << 20 },
++            gpu_fallback_reserved: 24000 << 20,
++            cpu_plain: ScanTotals { committed: 2000 << 20, zero: 900 << 20 },
++            cpu_plain_reserved: 4000 << 20,
++            phys_plain_home: ScanTotals { committed: 100 << 20, zero: 40 << 20 },
++            phys_alloc: 1500 << 20,
++            phys_mapped_away: 1200 << 20,
++            phys_lazy_uncommitted: 600 << 20,
++        };
++        let line = r.format_line(2);
++        assert!(line.contains("memory zero-scan (#2, 17 ms):"), "{line}");
++        assert!(line.contains("coherent_title 400/2896 MB zero (noaccess 128 MB)"), "{line}");
++        assert!(line.contains("title_plain 900/2000 MB zero (res 4000 MB)"), "{line}");
++        assert!(line.contains("phys_alloc 1500 MB, mapped_away 1200 MB, lazy_uncommitted 600 MB"), "{line}");
++    }
++
++    #[test]
++    fn virtual_alloc_and_free_track_cpu_plain_regions_in_zero_scan() {
++        unsafe {
++            let before = scan_zero_memory_snapshot();
++            let total = 4 * PHYS_PAGE;
++            let p = VirtualAlloc(std::ptr::null(), total, mem::MEM_RESERVE, mem::PAGE_READWRITE);
++            assert!(!p.is_null());
++            let c = VirtualAlloc(p, 2 * PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE);
++            assert_eq!(c, p);
++            *((p as usize + 17) as *mut u8) = 1;
++
++            let during = scan_zero_memory_snapshot();
++            assert_eq!(during.cpu_plain_reserved - before.cpu_plain_reserved, total as u64);
++            assert_eq!(during.cpu_plain.committed - before.cpu_plain.committed, (2 * PHYS_PAGE) as u64);
++            assert_eq!(during.cpu_plain.zero - before.cpu_plain.zero, PHYS_PAGE as u64);
++
++            assert_eq!(VirtualFree(p, 0, mem::MEM_RELEASE), 1);
++            let after = scan_zero_memory_snapshot();
++            assert_eq!(after.cpu_plain_reserved, before.cpu_plain_reserved);
++            assert_eq!(after.cpu_plain.committed, before.cpu_plain.committed);
++            assert_eq!(after.cpu_plain.zero, before.cpu_plain.zero);
++        }
++    }
+ }
+diff --git a/crates/xcl/src/hle/kernelx/lazy.rs b/crates/xcl/src/hle/kernelx/lazy.rs
+index e99ccbfe..a07d5b8a 100644
+--- a/crates/xcl/src/hle/kernelx/lazy.rs
++++ b/crates/xcl/src/hle/kernelx/lazy.rs
+@@ -89,6 +89,11 @@ pub(super) fn is_marked(page: usize) -> bool {
+     LAZY.read().unwrap_or_else(|e| e.into_inner()).contains(&page)
+ }
+ 
++/// Number of 64 KiB physical pages currently mapped lazily (still uncommitted).
++pub(super) fn count() -> usize {
++    LAZY.read().unwrap_or_else(|e| e.into_inner()).len()
++}
++
+ /// Coalesce sorted `PAGE`-aligned addresses into contiguous `(start, byte_len)` runs.
+ pub(super) fn coalesce_page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
+     let mut runs = Vec::new();
+diff --git a/crates/xcl/src/hle/kernelx/placeholders.rs b/crates/xcl/src/hle/kernelx/placeholders.rs
+index a489a7f8..6b89c917 100644
+--- a/crates/xcl/src/hle/kernelx/placeholders.rs
++++ b/crates/xcl/src/hle/kernelx/placeholders.rs
+@@ -162,7 +162,7 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
+         let len = if size == 0 { r.end - base } else { size };
+         super::super::d3d12x::sparse::decommitted(base, len);
+         // (the place of a page a tile shows may lie here: `source_part`)
+-        return Some(super::source_going(base, len, false, || mem::VirtualFree(addr, len, mem::MEM_DECOMMIT)));
++        return Some(super::source_going(base, len, false, || super::guard_unmap(|| mem::VirtualFree(addr, len, mem::MEM_DECOMMIT))));
+     }
+     if start != base || (flags != PRESERVE && flags != mem::MEM_RELEASE) || (flags == mem::MEM_RELEASE && size != 0)
+         || (flags == PRESERVE && size != 0 && size != r.end - base)
+@@ -171,7 +171,7 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
+     }
+     if !r.placeholder {
+         super::super::d3d12x::sparse::decommitted(base, r.end - base);
+-        if super::source_going(base, r.end - base, false, || mem::VirtualFree(addr, r.end - base, mem::MEM_DECOMMIT)) == 0 {
++        if super::source_going(base, r.end - base, false, || super::guard_unmap(|| mem::VirtualFree(addr, r.end - base, mem::MEM_DECOMMIT))) == 0 {
+             return Some(0);
+         }
+     }
+diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
+index e3adf415..b9cae803 100644
+--- a/crates/xcl/src/host.rs
++++ b/crates/xcl/src/host.rs
+@@ -276,6 +276,31 @@ pub fn host_main(boot_path: &Path) -> i32 {
+         if let Err(e) = sampler {
+             crate::xlog_warn!("D3D12.X: could not start the activity/pressure sampler: {e}");
+         }
++        if crate::hle::d3d12x::memory_report::enabled() {
++            let scanner = std::thread::Builder::new().name("xcl-zero-scan".into()).spawn(|| {
++                while crate::gpu::uma::get().is_none() {
++                    std::thread::sleep(std::time::Duration::from_secs(1));
++                }
++                // Run a handful of low-frequency background zero-page scans (menu, late menu,
++                // streaming onset, then every 30 s) to measure committed-but-all-zero memory
++                // separately for GPU-visible and CPU-only regions.
++                let mut scan_num: u32 = 0;
++                loop {
++                    let wait_secs = match scan_num {
++                        0 => 40,
++                        1 => 60,
++                        _ => 30,
++                    };
++                    std::thread::sleep(std::time::Duration::from_secs(wait_secs));
++                    scan_num = scan_num.saturating_add(1);
++                    let report = crate::hle::kernelx::scan_zero_memory_snapshot();
++                    crate::xlog_info!("{}", report.format_line(scan_num));
++                }
++            });
++            if let Err(e) = scanner {
++                crate::xlog_warn!("D3D12.X: could not start the zero-page memory scanner: {e}");
++            }
++        }
+     }
+     // `XCL_THREAD_DUMP_AT=s1,s2…`: where every thread is at those seconds (a stalled title), and
+     // which title fences and XCL queue waits are behind then
+-- 
+2.48.1.windows.1
+

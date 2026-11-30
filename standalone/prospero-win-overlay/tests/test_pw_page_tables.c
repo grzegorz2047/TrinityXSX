@@ -100,9 +100,36 @@ int main(void)
         const uint64_t m[][5] = { { BASE, BASE + 3072 * MIB, 0, CPU_GPU, DIRECT } };
         t = run(m, 1);
         assert(t.cpu.blocks == 1536 && t.cpu.split == 0 && t.gpu.split == 0);
+        assert(t.dmem.radv_bytes == 3072 * MIB);
+        assert(t.dmem.radv_cpu_bytes == 3072 * MIB);
+        assert(t.dmem.radv_gpu_only_bytes == 0);
+    }
+
+    /* Direct-memory breakdown splits Wine/title mappings outside RADV from RADV and flexible memory. */
+    {
+        const uint64_t wine_base = (uint64_t)0x2000000000ULL;
+        const uint64_t m[][5] = {
+            { wine_base, wine_base + 10 * MIB, 0, CPU, DIRECT },
+            { wine_base + 16 * MIB, wine_base + 24 * MIB, 16 * MIB, CPU_GPU, DIRECT },
+            { wine_base + 32 * MIB, wine_base + 36 * MIB, 32 * MIB, GPU, DIRECT },
+            { wine_base + 40 * MIB, wine_base + 42 * MIB, 40 * MIB, 0, DIRECT },
+            { wine_base + 48 * MIB, wine_base + 54 * MIB, 0, CPU, FLEXIBLE },
+            { wine_base + 64 * MIB, wine_base + 128 * MIB, 0, 0, 0 },
+            { BASE, BASE + 12 * MIB, 64 * MIB, CPU_GPU, DIRECT },
+            { BASE + 16 * MIB, BASE + 36 * MIB, 80 * MIB, GPU, DIRECT },
+        };
+        t = run(m, 8);
+        assert(t.dmem.cpu_only_bytes == 10 * MIB);
+        assert(t.dmem.cpu_gpu_bytes == 8 * MIB);
+        assert(t.dmem.gpu_only_bytes == 4 * MIB);
+        assert(t.dmem.noaccess_bytes == 2 * MIB);
+        assert(t.dmem.flex_bytes == 6 * MIB);
+        assert(t.dmem.radv_bytes == 32 * MIB);
+        assert(t.dmem.radv_cpu_bytes == 12 * MIB);
+        assert(t.dmem.radv_gpu_only_bytes == 20 * MIB);
     }
 
     printf("page table estimate passed: superpages, offsets off 2 MiB, partial blocks, shared blocks, "
-           "GPU-only and CPU-only mappings, flexible memory, reservations\n");
+           "GPU-only and CPU-only mappings, flexible memory, reservations, dmem breakdown\n");
     return 0;
 }

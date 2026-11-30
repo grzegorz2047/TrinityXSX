@@ -28,6 +28,20 @@ enum {
     PW_PAGE_TABLE_FLAG_DIRECT = 0x02,
 };
 
+#define PW_PAGE_TABLE_RADV_START ((uint64_t)0x4000000000ULL)
+#define PW_PAGE_TABLE_RADV_END   ((uint64_t)0x8000000000ULL)
+
+typedef struct {
+    uint64_t cpu_only_bytes;      /* direct, CPU-only protection, outside RADV VA window */
+    uint64_t cpu_gpu_bytes;       /* direct, CPU+GPU protection, outside RADV VA window */
+    uint64_t gpu_only_bytes;      /* direct, GPU-only protection, outside RADV VA window */
+    uint64_t noaccess_bytes;      /* direct, protection == 0, outside RADV VA window */
+    uint64_t radv_bytes;          /* direct, inside RADV VA window [0x4000000000, 0x8000000000) */
+    uint64_t radv_cpu_bytes;      /* subset of radv_bytes with CPU access */
+    uint64_t radv_gpu_only_bytes; /* subset of radv_bytes with GPU-only access (no CPU) */
+    uint64_t flex_bytes;          /* non-direct mappings with protection != 0 */
+} PwDmemBreakdown;
+
 typedef struct {
     uint64_t blocks; /* 2 MiB blocks something is mapped in */
     uint64_t split;  /* of them, the ones that take a page table */
@@ -39,6 +53,7 @@ typedef struct {
 
 typedef struct {
     PwPageTableLane cpu, gpu;
+    PwDmemBreakdown dmem;
 } PwPageTables;
 
 static inline void pw_page_tables_init(PwPageTables *t) { memset(t, 0, sizeof(*t)); }
@@ -96,10 +111,35 @@ static inline void pw_page_tables_add(PwPageTables *t, uint64_t start, uint64_t 
                                       int32_t protection, unsigned flags)
 {
     const uint64_t mask = ((uint64_t)1 << PW_PAGE_TABLE_BLOCK_SHIFT) - 1;
-    const int aligned = (flags & PW_PAGE_TABLE_FLAG_DIRECT) && !(((uint64_t)offset ^ start) & mask);
+    const int is_direct = (flags & PW_PAGE_TABLE_FLAG_DIRECT) != 0;
+    const int has_cpu = (protection & PW_PAGE_TABLE_PROT_CPU) != 0;
+    const int has_gpu = (protection & PW_PAGE_TABLE_PROT_GPU) != 0;
+    const int aligned = is_direct && !(((uint64_t)offset ^ start) & mask);
 
-    if (protection & PW_PAGE_TABLE_PROT_CPU) pw_page_table_lane_add(&t->cpu, start, end, aligned);
-    if (protection & PW_PAGE_TABLE_PROT_GPU) pw_page_table_lane_add(&t->gpu, start, end, aligned);
+    if (end > start) {
+        const uint64_t size = end - start;
+        const int is_radv = start >= PW_PAGE_TABLE_RADV_START && start < PW_PAGE_TABLE_RADV_END;
+        if (is_direct) {
+            if (is_radv) {
+                t->dmem.radv_bytes += size;
+                if (has_cpu) t->dmem.radv_cpu_bytes += size;
+                else if (has_gpu) t->dmem.radv_gpu_only_bytes += size;
+            } else if (has_cpu && has_gpu) {
+                t->dmem.cpu_gpu_bytes += size;
+            } else if (has_cpu) {
+                t->dmem.cpu_only_bytes += size;
+            } else if (has_gpu) {
+                t->dmem.gpu_only_bytes += size;
+            } else {
+                t->dmem.noaccess_bytes += size;
+            }
+        } else if (protection != 0) {
+            t->dmem.flex_bytes += size;
+        }
+    }
+
+    if (has_cpu) pw_page_table_lane_add(&t->cpu, start, end, aligned);
+    if (has_gpu) pw_page_table_lane_add(&t->gpu, start, end, aligned);
 }
 
 static inline void pw_page_tables_finish(PwPageTables *t)
