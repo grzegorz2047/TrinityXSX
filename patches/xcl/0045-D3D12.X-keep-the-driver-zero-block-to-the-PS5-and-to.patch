@@ -1,0 +1,191 @@
+From 719f48c2971cc0cef83e5a98dc0609a82e07f7d9 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:04:14 +0100
+Subject: [PATCH] D3D12.X: keep the driver zero block to the PS5 and to lazy
+ textures
+
+0044 left unbound Tier-1 tiles on the driver's zero block whenever XCL
+runs under Wine, for lazy sampled textures and for the title's sparse
+windows alike. Two things it relied on do not hold:
+
+- Other Tier-1 drivers under Wine do not say what an unbound tile reads.
+  The PS5's RADV maps it to a shared zero block; others leave it
+  undefined. The default is now on only when the device's adapter is the
+  PS5's ("PS5 (... MiB VRAM)"); XCL_VRAM_TIER1_BIND_ZERO=0 still forces
+  it elsewhere and =1 turns it off.
+- That zero block is one writable 2 MiB block for the whole process, and
+  RADV notes that it reads what was last written to it. Lazy textures are
+  read-only, but the title writes to its own sparse windows: one write
+  to an unmapped window tile would show in every unpopulated level of
+  every lazy texture. The sparse windows keep XCL's own zero heap (as in
+  0043), which also drops the second copy of the helper there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/real.rs   |  6 ++++
+ crates/xcl/src/hle/d3d12x/sparse.rs | 40 +++++---------------------
+ crates/xcl/src/hle/d3d12x/vram.rs   | 44 +++++++++++++++++++----------
+ 3 files changed, 42 insertions(+), 48 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index b09a93ed..3d4e7b78 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -225,6 +225,12 @@ pub struct D3d12Stats {
+ 
+ static ADAPTER: Mutex<String> = Mutex::new(String::new());
+ static ADAPTER_VENDOR: AtomicU32 = AtomicU32::new(0x1414);
++
++/// The name of the adapter the process-wide device was made on (`adapter::Device::name`), or
++/// empty before it exists.
++pub(super) fn adapter_name() -> String {
++    ADAPTER.lock().map(|a| a.clone()).unwrap_or_default()
++}
+ static UNKNOWN_IIDS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+ static FALLBACK_PSO: AtomicU64 = AtomicU64::new(0);
+ static FAILED_PSO: AtomicU64 = AtomicU64::new(0);
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index 8db375f7..6fea3193 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -242,28 +242,6 @@ unsafe fn null_tiles_read_zero(dev: &ID3D12Device) -> bool {
+     dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut o as *mut _ as *mut c_void, std::mem::size_of_val(&o) as u32).is_ok() && o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_2.0
+ }
+ 
+-/// On Tier-1 tiled-resource hosts under Wine whose `FLAG_NULL` unbinds already map to a shared
+-/// 2 MiB driver zero block (preserving 2 MiB superpages instead of splitting L1 page tables onto a
+-/// separate zero heap), let `unmap_tiles` emit `D3D12_TILE_RANGE_FLAG_NULL` directly.
+-/// Default on under Wine; set `XCL_VRAM_TIER1_BIND_ZERO=1` to force an explicit zero heap.
+-fn tier1_null_tiles_safe_for(env: Option<&str>, under_wine: bool) -> bool {
+-    match env.map(str::trim) {
+-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => false,
+-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => true,
+-        _ => under_wine,
+-    }
+-}
+-
+-fn tier1_null_tiles_safe() -> bool {
+-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| {
+-        tier1_null_tiles_safe_for(
+-            std::env::var("XCL_VRAM_TIER1_BIND_ZERO").ok().as_deref(),
+-            crate::util::under_wine(),
+-        )
+-    })
+-}
+-
+ /// The parts of `runs` (address, bytes) that lie in tiles `keep` holds for, cut where a tile
+ /// ends; neighbours left together are one run.
+ fn runs_where(runs: &[(usize, usize)], mut keep: impl FnMut(usize) -> bool) -> Vec<(usize, usize)> {
+@@ -4559,13 +4537,14 @@ impl State {
+     }
+ 
+     /// Ensures unmapped/demoted tiles in sparse windows have a safe zero-reading backing.
+-    /// On Tiled Resources Tier 2+ (`null_tiles_read_zero`) or Tier-1 Wine hosts whose `FLAG_NULL`
+-    /// unbinds already target a shared 2 MiB driver zero block (`tier1_null_tiles_safe`), `NULL`
+-    /// mappings keep 2 MiB superpages intact without allocating a separate zero heap.
+-    /// On other Tier-1 hosts (or when `XCL_VRAM_TIER1_BIND_ZERO=1`), allocate a shared contiguous
+-    /// zeroed `DEFAULT` buffer heap (up to 2 MiB = 32 tiles, falling back to 1 MiB or 64 KiB).
++    /// On Tiled Resources Tier 2+ (`null_tiles_read_zero`), `NULL` mappings natively read zero.
++    /// On Tier 1 (e.g. PS5 RADV), allocate a shared contiguous zeroed `DEFAULT` buffer heap
++    /// (up to 2 MiB = 32 tiles, falling back to 1 MiB or 64 KiB) once so `unmap_tiles` can bind
++    /// contiguous runs via `D3D12_TILE_RANGE_FLAG_NONE` without shattering kernel VM map entries.
++    /// The PS5's driver zero block is not used here: it is one writable block for the whole
++    /// process, and the title writes to its own windows' tiles.
+     unsafe fn ensure_zero_heap(&mut self) -> bool {
+-        if null_tiles_read_zero(&self.dev) || self.poison.is_some() || self.zero_heap.is_some() || tier1_null_tiles_safe() {
++        if null_tiles_read_zero(&self.dev) || self.poison.is_some() || self.zero_heap.is_some() {
+             return true;
+         }
+         if !self.ensure_zero_buf() {
+@@ -14778,10 +14757,5 @@ mod tests {
+         );
+         assert_eq!(offsets, vec![0, 0, 0]);
+         assert_eq!(counts, vec![32, 32, 6]);
+-
+-        assert!(tier1_null_tiles_safe_for(None, true));
+-        assert!(!tier1_null_tiles_safe_for(None, false));
+-        assert!(!tier1_null_tiles_safe_for(Some("1"), true));
+-        assert!(tier1_null_tiles_safe_for(Some("0"), false));
+     }
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index c3ca0cc3..fb0a36f8 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -1083,28 +1083,36 @@ fn tier1_pages_enabled() -> bool {
+     *ON.get_or_init(|| parse_tier1_pages(std::env::var("XCL_VRAM_PAGES_TIER1").ok().as_deref()))
+ }
+ 
+-/// On Tier-1 tiled-resource hosts under Wine (where `CreateReservedResource` and `FLAG_NULL` back
+-/// unbound ranges with a driver-managed 2 MiB shared zero block using 2 MiB superpages), avoid
+-/// eagerly binding unpopulated lazy texture regions onto a separate zero heap. Binding sub-2 MiB
++/// On the PS5's RADV under Wine (where `CreateReservedResource` and `FLAG_NULL` back unbound
++/// ranges with a driver-managed 2 MiB shared zero block using 2 MiB superpages), avoid eagerly
++/// binding unpopulated lazy texture regions onto a separate zero heap. Binding sub-2 MiB
+ /// regions shatters each 2 MiB superpage into full L1 CPU+GPU hardware page tables, exhausting the
+ /// process page-table pool across thousands of unpopulated lazy textures.
+-/// Default on under Wine; set `XCL_VRAM_TIER1_BIND_ZERO=1` to force explicit zero-heap binding.
+-fn tier1_null_tiles_safe_for(env: Option<&str>, under_wine: bool) -> bool {
++/// Only there: other Tier-1 drivers do not promise what an unbound tile reads, and even the PS5's
++/// zero block reads what was last written to it (one writable block for the whole process), so
++/// only read-only sampled textures use it (`sparse` keeps its own zero heap for the title's windows).
++/// Default on for the PS5; `XCL_VRAM_TIER1_BIND_ZERO=1` forces explicit zero-heap binding there,
++/// `=0` forces the driver zero block on any host.
++fn tier1_null_tiles_safe_for(env: Option<&str>, ps5: bool) -> bool {
+     match env.map(str::trim) {
+         Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => false,
+         Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => true,
+-        _ => under_wine,
++        _ => ps5,
+     }
+ }
+ 
++/// The PS5's RADV through vkd3d-proton: its adapter is named "PS5"
++/// (`real::adapter_name`: "PS5 (8160 MiB VRAM), feature level 11_0").
++fn adapter_is_ps5(name: &str) -> bool {
++    name == "PS5" || name.starts_with("PS5 (")
++}
++
++/// Asked once per device (`Pages::new`), after the device and its adapter's name exist.
+ fn tier1_null_tiles_safe() -> bool {
+-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| {
+-        tier1_null_tiles_safe_for(
+-            std::env::var("XCL_VRAM_TIER1_BIND_ZERO").ok().as_deref(),
+-            crate::util::under_wine(),
+-        )
+-    })
++    tier1_null_tiles_safe_for(
++        std::env::var("XCL_VRAM_TIER1_BIND_ZERO").ok().as_deref(),
++        crate::util::under_wine() && adapter_is_ps5(&super::real::adapter_name()),
++    )
+ }
+ 
+ fn pool_pages_for(env: Option<&str>, under_wine: bool) -> u32 {
+@@ -6662,14 +6670,20 @@ mod tests {
+         assert_eq!(offsets, vec![0]);
+         assert_eq!(counts, vec![22]);
+ 
+-        // Tier-1 NULL/zero-block superpage mode defaults on under Wine, off on native Windows,
+-        // and honors XCL_VRAM_TIER1_BIND_ZERO overrides.
++        // Tier-1 NULL/zero-block superpage mode defaults on for the PS5 only, and honors
++        // XCL_VRAM_TIER1_BIND_ZERO overrides.
+         assert!(tier1_null_tiles_safe_for(None, true));
+         assert!(!tier1_null_tiles_safe_for(None, false));
+         assert!(!tier1_null_tiles_safe_for(Some("1"), true));
+         assert!(!tier1_null_tiles_safe_for(Some("true"), true));
+         assert!(tier1_null_tiles_safe_for(Some("0"), false));
+         assert!(tier1_null_tiles_safe_for(Some("off"), false));
++        // the PS5's adapter, as the device names it; other Wine Tier-1 GPUs are not it
++        assert!(adapter_is_ps5("PS5 (8160 MiB VRAM), feature level 11_0"));
++        assert!(adapter_is_ps5("PS5"));
++        assert!(!adapter_is_ps5(""));
++        assert!(!adapter_is_ps5("AMD Radeon RX 6800 (16368 MiB VRAM)"));
++        assert!(!adapter_is_ps5("PS50 (0 MiB VRAM)"));
+ 
+         // Whole-resource lazy group for 2D arrays covers all tiles and 0..mips in one group.
+         let whole = Levels::whole(64, 10).unwrap();
+-- 
+2.48.1.windows.1
+
