@@ -1,121 +1,161 @@
-From 7cce35917140b20a7aae85c55903474077414da6 Mon Sep 17 00:00:00 2001
+From 0cca69659e0c219216e47cc9cea1da5095144019 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
-Date: Mon, 30 Nov 2026 17:59:05 +0100
+Date: Mon, 30 Nov 2026 19:24:27 +0100
 Subject: [PATCH 56/56] kernelx/sparse: enable lazy CPU-copy commit for sparse
  windows (0056)
 
-Defer host CPU MEM_COMMIT for sparse-window backing pages until first
-CPU touch via kernelx::lazy while keeping sparse GPU VRAM tile tracking
-immediate. Untouched, GPU-written, and pinned-only sparse tiles stay
-MEM_RESERVE (zero physical cpu_only dmem) instead of committing hundreds
-of MiB of zero-filled CPU shadow pages.
+Defer OS MEM_COMMIT for CPU backing copies in sparse UMA windows
+(sparse_cpu) until first CPU read or write via kernelx::lazy, while
+continuing to map sparse VRAM tiles immediately:
 
-- kernelx::lazy: add XCL_SPARSE_LAZY_CPU env kill switch (default on;
-  0/false/off/no disables), range mark/unmark/count_partition helpers,
-  and a one-time diagnostic log on the first sparse_cpu write fault.
-- d3d12x::sparse: defer CPU MEM_COMMIT in alloc() / alloc_in() when
-  lazy::sparse_cpu_enabled() is active, unmark lazy ranges on free() and
-  decommit_range(), add decommitted_with_home() for lazy alias cleanup,
-  and log once when GetWriteWatch reports a lazily-committed sparse tile.
-- kernelx: defer CPU MEM_COMMIT in commit_sparse(), map_pages(),
-  commit_homes_with_aliases() (pre-committing copy-back homes before
-  mutating AWAY/sparse with rollback on OOM), and move_away() (preserving
-  alias_physical_tile across lazy sparse tiles without CPU commit);
-  unmark lazy ranges on VirtualFree / give_back_homes / home_again /
-  resolve_physical_pages; report sparse_lazy_uncommitted in
-  ZeroScanReport.
-- tests: verify lazy sparse alloc, zero-read without crash, single-page
-  write commit + GetWriteWatch reporting, free & re-alloc, VirtualAlloc/
-  VirtualProtect/DirectStorage checked write, MapTitlePhysicalPages
-  map/unmap/remap, atomic two-pass write_physical_pages OOM, home-commit
-  OOM preserving the sole away copy, and XCL_SPARSE_LAZY_CPU=0 kill
-  switch.
+- sparse::alloc / sparse::alloc_in mark Backing lazy pages instead of
+  committing CPU pages eagerly (falling back to lazy::commit_tracked
+  when XCL_SPARSE_LAZY_CPU=0), and sparse::free unmarks Backing pages.
+- kernelx::commit_sparse defers 64 KiB-aligned PAGE_READWRITE commits
+  over MEM_RESERVE/RW sparse windows; VirtualFree(MEM_DECOMMIT) and
+  sparse::decommit_range only unmark LazyKind::Backing pages (never
+  PhysAway entries owned by AWAY) and disable all new logic when
+  XCL_SPARSE_LAZY_CPU=0.
+- map_pages and commit_homes_with_aliases defer CPU commits for
+  untouched sparse mappings/homes while pre-committing copy_back_homes
+  via lazy::commit_tracked BEFORE inserting any new lazy marks so OOM
+  preserves pre-existing lazy marks and the sole live CPU copy.
+- move_away pre-commits eager destinations before unmarking old.
+- Log one-time confirmation in sparse::before_execute_on_with when
+  GetWriteWatch reports the exact 4 KiB page committed by the first
+  VEH write fault into a sparse window.
+- Report sparse_lazy_uncommitted separately in ZeroScanReport.
+- Gate all sparse lazy-CPU behavior behind XCL_SPARSE_LAZY_CPU (default
+  enabled; 0/false/off/no disables all new logic).
 ---
- crates/xcl/src/hle/d3d12x/sparse.rs |  41 ++-
- crates/xcl/src/hle/kernelx.rs       | 482 +++++++++++++++++++++++++++-
- crates/xcl/src/hle/kernelx/lazy.rs  | 219 ++++++++++++-
- 3 files changed, 712 insertions(+), 30 deletions(-)
+ crates/xcl/src/hle/d3d12x/sparse.rs | 113 +++++-
+ crates/xcl/src/hle/kernelx.rs       | 554 ++++++++++++++++++++++++++--
+ crates/xcl/src/hle/kernelx/lazy.rs  | 177 ++++++++-
+ 3 files changed, 809 insertions(+), 35 deletions(-)
 
 diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
-index e50fcb8b..c20eda99 100644
+index aed5bfac..72e5d84b 100644
 --- a/crates/xcl/src/hle/d3d12x/sparse.rs
 +++ b/crates/xcl/src/hle/d3d12x/sparse.rs
-@@ -5750,12 +5750,15 @@ fn uav_to_copy(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+@@ -28,8 +28,10 @@ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+ use windows_sys::Win32::System::Memory::{
+     VirtualAlloc, VirtualFree, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_DECOMMIT, PAGE_GUARD,
+-    PAGE_NOACCESS, PAGE_READWRITE,
++    PAGE_NOACCESS,
+ };
++#[cfg(test)]
++use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+ 
+ const TILE: usize = 0x1_0000;
+ /// tiles of a video-memory pool heap (4 MiB). A heap goes back only when every tile of it is
+@@ -6443,12 +6445,16 @@ fn uav_to_copy(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
  }
  
  /// Allocate a zeroed, write-watched block in the sparse VRAM windows (never straddling a
 -/// 4 GiB window boundary when `size <= 4 GiB`). Commits the CPU pages and maps VRAM tiles
 -/// (or queues them until the D3D12 device exists). Returns `(address, rounded_size)`.
 +/// 4 GiB window boundary when `size <= 4 GiB`). Defers CPU page commits via `kernelx::lazy` when
-+/// `sparse_cpu_enabled()` is on (committing eagerly if disabled via `XCL_SPARSE_LAZY_CPU=0`) and
-+/// maps VRAM tiles (or queues them until the D3D12 device exists). Returns `(address, rounded_size)`.
++/// `sparse_cpu_enabled()` is on (committing eagerly via `lazy::commit_tracked` when disabled via
++/// `XCL_SPARSE_LAZY_CPU=0`) and maps VRAM tiles (or queues them until the D3D12 device exists).
++/// Returns `(address, rounded_size)`.
  pub unsafe fn alloc(size: usize, align: usize) -> Option<(usize, usize)> {
      let u = crate::gpu::uma::get()?;
      let (addr, rounded) = u.sparse_alloc(size, align)?;
 -    if VirtualAlloc(addr as *const c_void, rounded, MEM_COMMIT, PAGE_READWRITE).is_null() {
 +    if crate::hle::kernelx::lazy::sparse_cpu_enabled() {
-+        crate::hle::kernelx::lazy::mark_range(addr, rounded);
-+    } else if VirtualAlloc(addr as *const c_void, rounded, MEM_COMMIT, PAGE_READWRITE).is_null() {
++        crate::hle::kernelx::lazy::mark_backing_range(addr, rounded);
++    } else if crate::hle::kernelx::lazy::commit_tracked(addr, rounded).is_err() {
          u.sparse_release(addr);
          return None;
      }
-@@ -5768,7 +5771,9 @@ pub unsafe fn alloc(size: usize, align: usize) -> Option<(usize, usize)> {
+@@ -6461,7 +6467,9 @@ pub unsafe fn alloc(size: usize, align: usize) -> Option<(usize, usize)> {
  pub unsafe fn alloc_in(window: usize, size: usize, align: usize) -> Option<(usize, usize)> {
      let u = crate::gpu::uma::get()?;
      let (addr, rounded) = u.sparse_alloc_in(window, size, align)?;
 -    if VirtualAlloc(addr as *const c_void, rounded, MEM_COMMIT, PAGE_READWRITE).is_null() {
 +    if crate::hle::kernelx::lazy::sparse_cpu_enabled() {
-+        crate::hle::kernelx::lazy::mark_range(addr, rounded);
-+    } else if VirtualAlloc(addr as *const c_void, rounded, MEM_COMMIT, PAGE_READWRITE).is_null() {
++        crate::hle::kernelx::lazy::mark_backing_range(addr, rounded);
++    } else if crate::hle::kernelx::lazy::commit_tracked(addr, rounded).is_err() {
          u.sparse_release(addr);
          return None;
      }
-@@ -5786,6 +5791,7 @@ pub unsafe fn free(p: usize) -> bool {
+@@ -6479,6 +6487,9 @@ pub unsafe fn free(p: usize) -> bool {
      // commit it and write there
      let Some((start, len)) = u.sparse_reservation(p).filter(|&(start, _)| start == p) else { return false };
      decommitted(start, len);
-+    crate::hle::kernelx::lazy::unmark_range(start, len);
++    if crate::hle::kernelx::lazy::sparse_cpu_enabled() {
++        crate::hle::kernelx::lazy::unmark_backing_range(start, len);
++    }
      VirtualFree(p as *mut c_void, len, MEM_DECOMMIT);
      u.sparse_release(p).is_some()
  }
-@@ -6634,6 +6640,7 @@ pub unsafe fn decommitted_with_home(a: usize, n: usize, home: Option<usize>) {
-     let Some(s) = g.as_mut() else {
-         let (start, end) = page_span(a, n);
-         early_remove(&mut EARLY.lock().unwrap(), start, end);
-+        crate::hle::kernelx::lazy::unmark_range(a, n);
-         return;
-     };
-     if let Some(h) = home.filter(|&h| h != 0 && n == TILE && a.is_multiple_of(TILE)) {
-@@ -6821,11 +6828,15 @@ impl State {
+@@ -7561,6 +7572,9 @@ pub unsafe fn decommitted_with_home(a: usize, n: usize, home: Option<usize>) {
+         let Some(s) = g.as_mut() else {
+             let (start, end) = page_span(a, n);
+             early_remove(&mut EARLY.lock().unwrap(), start, end);
++            if crate::hle::kernelx::lazy::sparse_cpu_enabled() {
++                crate::hle::kernelx::lazy::unmark_backing_range(a, n);
++            }
+             return;
+         };
+         if let Some(h) = home.filter(|&h| h != 0 && n == TILE && a.is_multiple_of(TILE)) {
+@@ -7750,6 +7764,13 @@ impl State {
              }
          }
          let tiles = decommit_tiles(&mut self.mapped, &self.pinned, &mut Vec::new(), &mut self.to_zero, a, n);
-+        // Unmark lazy pages under `STATE` strictly after `self.mapped` reflects the decommit so no
-+        // concurrent submit can observe `!lazy::is_marked(t)` while `t` still appears committed.
-+        crate::hle::kernelx::lazy::unmark_range(a, n);
++        // Unmark lazy sparse-backing pages under `STATE` strictly after `self.mapped` reflects the
++        // decommit, NEVER unmarking `PhysAway` pages owned by `AWAY`, and doing nothing when
++        // `XCL_SPARSE_LAZY_CPU=0`.
++        let sparse_lazy = crate::hle::kernelx::lazy::sparse_cpu_enabled();
++        if sparse_lazy {
++            crate::hle::kernelx::lazy::unmark_backing_range(a, n);
++        }
          self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
-         if tiles.is_empty() {
-             return;
+         let mut excess = Vec::new();
+         let purged = if RB_DEFERRED_PENDING.load(Ordering::Acquire) != 0 {
+@@ -7765,6 +7786,9 @@ impl State {
+             return excess;
          }
          for &t in &tiles {
-+            crate::hle::kernelx::lazy::unmark(t);
++            if sparse_lazy {
++                crate::hle::kernelx::lazy::unmark_backing(t);
++            }
              early_remove(&mut self.runs, t, t + TILE);
              if let Ok(i) = pools.binary_search_by_key(&t, |p| p.0) {
                  self.parked.insert(t, pools[i].1);
-@@ -9220,6 +9231,22 @@ impl State {
+@@ -10026,6 +10050,15 @@ fn lock_split_line(x: &[u64; 11]) -> String {
+     )
+ }
+ 
++/// Check whether `dirty` (page addresses returned by `GetWriteWatch`, each of size `page_size`)
++/// contains the exact 4 KiB page `fault_4k` committed by the first `sparse_cpu` write fault.
++fn dirty_matches_fault_4k(dirty: &[usize], fault_4k: usize, page_size: usize) -> Option<usize> {
++    dirty
++        .iter()
++        .copied()
++        .find(|&p| p <= fault_4k && fault_4k < p.saturating_add(page_size))
++}
++
+ impl State {
+     /// `before_execute` with the state locked: everything up to the queue's wait. Returns the step
+     /// and excess recycled `RbJob`s to drop outside `STATE`. `observed`: the retirement fences'
+@@ -10160,6 +10193,24 @@ impl State {
              }
          }
          let mut i = 0;
 +        {
 +            static CONFIRMED_LAZY_WATCH: AtomicBool = AtomicBool::new(false);
-+            if !dirty.is_empty() && !CONFIRMED_LAZY_WATCH.load(Ordering::Relaxed) {
++            if crate::hle::kernelx::lazy::sparse_cpu_enabled()
++                && !dirty.is_empty()
++                && !CONFIRMED_LAZY_WATCH.load(Ordering::Relaxed)
++            {
 +                let fault_4k = crate::hle::kernelx::lazy::first_sparse_write_fault();
 +                if fault_4k != 0 {
-+                    let fault_tile = fault_4k & !(TILE - 1);
-+                    if let Some(&matched) = dirty.iter().find(|&&p| (p & !(TILE - 1)) == fault_tile) {
++                    if let Some(matched) = dirty_matches_fault_4k(&dirty, fault_4k, page) {
 +                        if !CONFIRMED_LAZY_WATCH.swap(true, Ordering::AcqRel) {
 +                            crate::xlog_info!(
-+                                "sparse: confirmed GetWriteWatch reported lazily-committed sparse_cpu write at {matched:#x} (first fault 4K {fault_4k:#x}, tile {fault_tile:#x})"
++                                "sparse: confirmed GetWriteWatch reported lazily-committed sparse_cpu write on exact 4K page {fault_4k:#x} (watch entry {matched:#x}, page {page:#x})"
 +                            );
 +                        }
 +                    }
@@ -125,31 +165,68 @@ index e50fcb8b..c20eda99 100644
          while i < dirty.len() {
              let a = dirty[i];
              let mut n = page;
-@@ -15390,8 +15417,7 @@ mod tests {
-             assert_ne!(base, 0);
-             let t0 = base;
-             let t1 = base + TILE;
--            crate::hle::kernelx::lazy::mark(t0);
--            crate::hle::kernelx::lazy::mark(t1);
-+            crate::hle::kernelx::lazy::mark_range(base, 2 * TILE);
- 
-             // `query_tile_holes` treats lazy tiles as having zero holes (logically committed).
-             assert_eq!(query_tile_holes(t0), 0);
-@@ -15449,8 +15475,7 @@ mod tests {
-             assert_eq!(*((t1 + 0x100) as *const u64), 0xDEAD_BEEF_CAFE_BABE);
-             assert!(chunk_clean_entry(&e1, t1, t1 + 0x100));
- 
--            crate::hle::kernelx::lazy::unmark(t0);
--            crate::hle::kernelx::lazy::unmark(t1);
-+            crate::hle::kernelx::lazy::unmark_range(base, 2 * TILE);
-             assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
+@@ -16692,4 +16743,56 @@ mod tests {
+             assert!(iso.rb.lock().unwrap().deferred_cpu_pages.is_empty());
          }
      }
++
++    #[test]
++    fn dirty_matches_fault_4k_requires_exact_4k_page_not_just_same_tile() {
++        let tile = 0x5_0000_0000usize;
++        let fault_4k = tile + 3 * PAGE;
++        // Another 4 KiB page inside the same 64 KiB tile MUST NOT confirm write-watch!
++        let other_4k_same_tile = [tile, tile + PAGE, tile + 2 * PAGE, tile + 4 * PAGE];
++        assert_eq!(dirty_matches_fault_4k(&other_4k_same_tile, fault_4k, PAGE), None);
++        // The exact 4 KiB page confirms write-watch.
++        let with_exact = [tile, fault_4k, tile + 5 * PAGE];
++        assert_eq!(dirty_matches_fault_4k(&with_exact, fault_4k, PAGE), Some(fault_4k));
++    }
++
++    #[test]
++    fn decommit_range_does_not_unmark_phys_away_and_kill_switch_disables_all() {
++        unsafe {
++            let (base, mut s) = test_state_with_reserved(2);
++            let (t_away, t_backing) = (base, base + TILE);
++            s.commit_range(base, 2 * TILE);
++            s.flush_pending();
++
++            // `t_away` is a physical page recorded in `AWAY` (`PhysAway`); `t_backing` is a sparse backing page (`Backing`).
++            crate::hle::kernelx::lazy::mark(t_away);
++            crate::hle::kernelx::lazy::mark_backing(t_backing);
++
++            // With `XCL_SPARSE_LAZY_CPU=0` (kill switch), `decommit_range` must disable all new
++            // lazy unmarking logic and leave BOTH pages untouched in `LAZY`.
++            crate::hle::kernelx::lazy::with_sparse_cpu_override(false, || {
++                let excess = s.decommit_range(base, 2 * TILE);
++                drop(excess);
++            });
++            assert!(crate::hle::kernelx::lazy::is_marked(t_away), "kill switch must not touch PhysAway");
++            assert!(crate::hle::kernelx::lazy::is_marked(t_backing), "kill switch must disable sparse unmark");
++
++            // Re-commit in sparse state and test with `sparse_cpu_enabled = true`:
++            // `decommit_range` unmarks `t_backing`, but NEVER unmarks `t_away` (`PhysAway`)!
++            s.commit_range(base, 2 * TILE);
++            s.flush_pending();
++            crate::hle::kernelx::lazy::with_sparse_cpu_override(true, || {
++                let excess = s.decommit_range(base, 2 * TILE);
++                drop(excess);
++            });
++            assert!(crate::hle::kernelx::lazy::is_marked(t_away), "decommit_range must NEVER unmark PhysAway pages");
++            assert!(!crate::hle::kernelx::lazy::is_marked(t_backing), "decommit_range must unmark Backing sparse pages");
++
++            crate::hle::kernelx::lazy::unmark(t_away);
++            s.wait_for(s.value);
++            drop(s);
++            use windows_sys::Win32::System::Memory::MEM_RELEASE;
++            let _ = VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
++        }
++    }
+ }
 diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
-index a7c02387..480ae7f8 100644
+index 7072f2c7..95aff895 100644
 --- a/crates/xcl/src/hle/kernelx.rs
 +++ b/crates/xcl/src/hle/kernelx.rs
-@@ -961,9 +961,60 @@ unsafe fn page_placed(page: usize, at: usize, home: bool, whole: bool) {
+@@ -961,9 +961,64 @@ unsafe fn page_placed(page: usize, at: usize, home: bool, whole: bool) {
  const MEM_64K_PAGES: u32 = 0x2040_0000;
  
  /// Commit `[a, a + n)` of a sparse window (the title's reservations there) and give it video
@@ -170,6 +247,7 @@ index a7c02387..480ae7f8 100644
 +            let mut ok = true;
 +            let mut cur = a;
 +            let mut to_mark: Vec<(usize, usize)> = Vec::new();
++            let mut already_rw: Vec<(usize, usize)> = Vec::new();
 +            while cur < end {
 +                let mut m: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
 +                if mem::VirtualQuery(cur as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 || m.RegionSize == 0 {
@@ -192,6 +270,7 @@ index a7c02387..480ae7f8 100644
 +                        ok = false;
 +                        break;
 +                    }
++                    already_rw.push((cur, reg_end - cur));
 +                } else {
 +                    ok = false;
 +                    break;
@@ -199,59 +278,42 @@ index a7c02387..480ae7f8 100644
 +                cur = reg_end;
 +            }
 +            if ok {
++                for (s, len) in already_rw {
++                    lazy::unmark_range(s, len);
++                }
 +                for (s, len) in to_mark {
-+                    lazy::mark_range(s, len);
++                    lazy::mark_backing_range(s, len);
 +                }
 +                crate::hle::d3d12x::sparse::committed_with_protection(a, n, true);
 +                return a as *mut c_void;
 +            }
 +        }
 +    }
-+    lazy::unmark_overlapping(a, n);
-     let q = mem::VirtualAlloc(a as *const c_void, n, mem::MEM_COMMIT, protection);
-     if !q.is_null() {
-         crate::hle::d3d12x::sparse::committed_with_protection(q as usize, n, read_write(protection));
-@@ -1307,6 +1358,11 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
+     let Ok(q) = lazy::commit_tracked_prot(a, n, protection) else {
+         return std::ptr::null_mut();
+     };
+@@ -1313,6 +1368,12 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
              // sparse first: under its lock, so no copy of CPU writes to video memory reads the
              // pages while they go (the submit thread's copy faulted on them)
              crate::hle::d3d12x::sparse::decommitted(a, n);
 +            if release {
 +                lazy::unmark_overlapping(a, n);
-+            } else {
-+                lazy::unmark_range(a, n);
++            } else if lazy::sparse_cpu_enabled() {
++                // Only unmark sparse backing pages (never `PhysAway` pages owned by `AWAY`).
++                lazy::unmark_backing_range(a, n);
 +            }
              // (the CPU view of a pair may lie here too: tiles of its GPU view show these pages)
              if source_going(a, n, false, || mem::VirtualFree(addr, n, mem::MEM_DECOMMIT)) == 0 {
                  return 0;
-@@ -2474,6 +2530,7 @@ unsafe fn resolve_physical_pages(away: Option<&Away>, pages: &[usize], offset: u
-                 j += 1;
-             }
-             let run_len = end - start;
-+            lazy::unmark_overlapping(start, run_len);
-             if mem::VirtualAlloc(start as *const c_void, run_len, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
-                 // Fall back page-by-page if the run crosses separate reservation bases.
-                 for &(h, _) in &to_commit_homes[i..j] {
-@@ -2638,6 +2695,7 @@ unsafe fn give_back_homes(away: &mut Away) {
-         if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(start)) {
-             crate::hle::d3d12x::sparse::decommitted(start, end - start);
-         }
-+        lazy::unmark_range(start, end - start);
-         // (a tile may show a page kept at its home: `source_part`)
-         source_going(start, end - start, false, || mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT));
-     }
-@@ -2648,6 +2706,7 @@ unsafe fn give_back_homes(away: &mut Away) {
- /// memory is committed: no sparse GPU tile is allocated until the title maps the page at `home`.
- unsafe fn home_again(home: usize, gpu_visible: bool) -> Option<usize> {
-     if lazy_home(home) && !committed_page(home) {
-+        lazy::unmark(home);
-         if mem::VirtualAlloc(home as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
-             crate::xlog_warn!("physical page: its home {home:#x} could not be committed again");
-             return None;
-@@ -2712,13 +2771,38 @@ unsafe fn commit_homes_ahead(away: &mut Away, ats: impl Iterator<Item = usize>)
+@@ -2743,12 +2804,44 @@ unsafe fn commit_homes_ahead(away: &mut Away, ats: impl Iterator<Item = usize>)
  /// When `aliases` supplies `(home_va, old_va)` pairs for pages moving back from pinned sparse
  /// mappings, those tiles alias the existing pinned pool tile before `sparse::committed` fills the
  /// rest of the range.
 -unsafe fn commit_homes_with_aliases(home: usize, n: usize, aliases: &[(usize, Option<usize>)]) -> bool {
++///
++/// In the lazy sparse-CPU path, every page in `copy_back_homes` is committed via
++/// `lazy::commit_tracked` FIRST before any new lazy marks are inserted or `sparse` state changes;
++/// on OOM, pre-existing lazy marks on untouched pages are never disturbed and `false` is returned.
 +unsafe fn commit_homes_with_aliases(
 +    home: usize,
 +    n: usize,
@@ -264,17 +326,21 @@ index a7c02387..480ae7f8 100644
      }
      let len = n * PHYS_PAGE;
 +    if u.is_sparse(home) && lazy::sparse_cpu_enabled() && !any_committed_in_range(home, len) {
-+        lazy::mark_range(home, len);
-+        // Pre-commit every home page that will receive a non-lazy copy-back from `unmap_away`
-+        // BEFORE mutating `away` or `sparse`; on OOM, roll back and return `false` cleanly so
-+        // `MapTitlePhysicalPages` returns ERROR_NOT_ENOUGH_MEMORY without losing the sole copy.
++        // Pass 1: commit every home page that will receive a non-lazy copy-back from `unmap_away`
++        // BEFORE inserting any new lazy marks or mutating `away`/`sparse`.
 +        for &h in copy_back_homes {
-+            if !lazy::ensure(h, PHYS_PAGE) {
-+                lazy::unmark_range(home, len);
-+                let _ = mem::VirtualFree(home as *mut c_void, len, mem::MEM_DECOMMIT);
++            if lazy::commit_tracked(h, PHYS_PAGE).is_err() {
 +                crate::xlog_warn!("physical pages: {n} at sparse home {home:#x} failed copy-back pre-commit at {h:#x}");
 +                return false;
 +            }
++        }
++        // Pass 2: all required copy-back homes succeeded; mark the remaining untouched homes lazy.
++        let mut p = home;
++        while p < home + len {
++            if !copy_back_homes.contains(&p) {
++                lazy::mark_backing(p);
++            }
++            p += PHYS_PAGE;
 +        }
 +        for &(home_i, old_at) in aliases {
 +            crate::hle::d3d12x::sparse::alias_physical_tile(old_at, home_i, home_i);
@@ -282,12 +348,10 @@ index a7c02387..480ae7f8 100644
 +        crate::hle::d3d12x::sparse::committed(home, len);
 +        return true;
 +    }
-     let already_committed = committed_range(home, len);
-+    lazy::unmark_overlapping(home, len);
-     if !already_committed && mem::VirtualAlloc(home as *const c_void, len, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
-         crate::xlog_warn!("physical pages: {n} at their home {home:#x} could not be committed");
-         return false;
-@@ -2740,6 +2824,33 @@ unsafe fn commit_homes_with_aliases(home: usize, n: usize, aliases: &[(usize, Op
+     if !committed_range(home, len) {
+         if lazy::commit_tracked(home, len).is_err() {
+             crate::xlog_warn!("physical pages: {n} at their home {home:#x} could not be committed");
+@@ -2774,6 +2867,33 @@ unsafe fn commit_homes_with_aliases(home: usize, n: usize, aliases: &[(usize, Op
      true
  }
  
@@ -321,7 +385,7 @@ index a7c02387..480ae7f8 100644
  /// Whether all of `[a, a + len)` is committed: one VirtualQuery per run of pages in one state
  /// (page by page each asked walked the rest of the run).
  fn committed_range(a: usize, len: usize) -> bool {
-@@ -2816,6 +2927,9 @@ unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usi
+@@ -2861,6 +2981,9 @@ unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usi
          away.at.remove(&at);
          away.page.remove(&page);
          let own = page_home(page);
@@ -330,42 +394,49 @@ index a7c02387..480ae7f8 100644
 +        }
          pagelog::note("page unmapped (never used there)", at, 0, page);
          page_placed(page, own.unwrap_or(0), true, false);
-         return false;
-@@ -2875,8 +2989,33 @@ unsafe fn release_at_with_home(at: usize, home: Option<usize>) {
+         return UnmapAway::Unchanged;
+@@ -2919,11 +3042,35 @@ unsafe fn release_at_with_home(at: usize, home: Option<usize>) {
+ /// at a time after its first movie spent 20 s in them and its watchdog ended it. False: the page
  /// was never used at `old` (its home holds it, zeros) and is not mapped anywhere now.
  unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma: bool) -> Result<bool, ()> {
-     if lazy::unmark(old) {
+-    if lazy::unmark(old) {
+-        away.at.remove(&old);
+-        away.page.remove(&page);
+-        pagelog::note("page mapped elsewhere, was never used here", old, at, page);
+-        return Ok(false);
++    if lazy::is_marked(old) {
 +        let old_sparse = crate::gpu::uma::get().is_some_and(|u| u.is_sparse(old));
 +        let at_sparse = crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at));
-+        let home = page_home(page).unwrap_or(0);
-         away.at.remove(&old);
-         away.page.remove(&page);
-+        if old_sparse {
-+            if at_sparse && crate::hle::d3d12x::sparse::alias_physical_tile(Some(old), home, at) {
-+                if !in_uma && !committed_page(at) {
-+                    if lazy::sparse_cpu_enabled() {
-+                        lazy::mark(at);
-+                    } else if mem::VirtualAlloc(at as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
-+                        crate::hle::d3d12x::sparse::decommitted(at, PHYS_PAGE);
-+                        away.at.insert(old, page);
-+                        away.page.insert(page, old);
-+                        lazy::mark(old);
-+                        return Err(());
-+                    }
-+                }
-+                crate::hle::d3d12x::sparse::decommitted_with_home(old, PHYS_PAGE, None);
-+                page_placed(page, at, false, false);
-+                away.at.insert(at, page);
-+                away.page.insert(page, at);
-+                pagelog::note("page aliased lazily from sparse mapping (never used on CPU)", at, old, page);
-+                return Ok(true);
-+            }
-+            crate::hle::d3d12x::sparse::decommitted_with_home(old, PHYS_PAGE, (home != 0).then_some(home));
++        let need_eager_at = old_sparse && at_sparse && !lazy::sparse_cpu_enabled() && !in_uma && !committed_page(at);
++        // Commit `at` BEFORE unmarking `old` or mutating `away` so OOM leaves `old` intact.
++        if need_eager_at && lazy::commit_tracked(at, PHYS_PAGE).is_err() {
++            return Err(());
 +        }
-         pagelog::note("page mapped elsewhere, was never used here", old, at, page);
-         return Ok(false);
++        if lazy::unmark(old) {
++            let home = page_home(page).unwrap_or(0);
++            away.at.remove(&old);
++            away.page.remove(&page);
++            if old_sparse {
++                if at_sparse && crate::hle::d3d12x::sparse::alias_physical_tile(Some(old), home, at) {
++                    if !in_uma && !committed_page(at) && lazy::sparse_cpu_enabled() {
++                        lazy::mark(at);
++                    }
++                    crate::hle::d3d12x::sparse::decommitted_with_home(old, PHYS_PAGE, None);
++                    page_placed(page, at, false, false);
++                    away.at.insert(at, page);
++                    away.page.insert(page, at);
++                    pagelog::note("page aliased lazily from sparse mapping (never used on CPU)", at, old, page);
++                    return Ok(true);
++                }
++                crate::hle::d3d12x::sparse::decommitted_with_home(old, PHYS_PAGE, (home != 0).then_some(home));
++            }
++            pagelog::note("page mapped elsewhere, was never used here", old, at, page);
++            return Ok(false);
++        }
      }
-@@ -3184,6 +3323,7 @@ pub struct ZeroScanReport {
+     pagelog::note("page moved here from its other mapping (that one is given up)", at, old, page);
+     // (a destination that cannot be committed leaves the page where it was, mapped as before)
+@@ -3230,6 +3377,7 @@ pub struct ZeroScanReport {
      pub coherent_title_noaccess: u64,
      pub coherent_xcl_free: ScanTotals,
      pub sparse_cpu: ScanTotals,
@@ -373,16 +444,16 @@ index a7c02387..480ae7f8 100644
      pub gpu_fallback: ScanTotals,
      pub gpu_fallback_reserved: u64,
      pub cpu_plain: ScanTotals,
-@@ -3249,7 +3389,7 @@ impl ZeroScanReport {
+@@ -3295,7 +3443,7 @@ impl ZeroScanReport {
      pub fn format_line(&self, scan_num: u32) -> String {
          let mb = |b: u64| b >> 20;
          format!(
 -            "memory zero-scan (#{scan_num}, {} ms): gpu-visible: coherent_title {}/{} MB zero (noaccess {} MB), coherent_xcl_free {}/{} MB zero, sparse_cpu {}/{} MB zero, gpu_fallback {}/{} MB zero (res {} MB); cpu-only: title_plain {}/{} MB zero (res {} MB), phys_plain_home {}/{} MB zero (phys_alloc {} MB, mapped_away {} MB, lazy_uncommitted {} MB); read_failed {} MB; va-census: committed {} MB (readable {} MB, unreadable {} MB; priv {} MB, mapped {} MB, image {} MB), tracked {} MB (readable {} MB), untracked {} MB (readable {} MB, priv_zero {}/{} MB)",
-+            "memory zero-scan (#{scan_num}, {} ms): gpu-visible: coherent_title {}/{} MB zero (noaccess {} MB), coherent_xcl_free {}/{} MB zero, sparse_cpu {}/{} MB zero (lazy_uncommitted {} MB), gpu_fallback {}/{} MB zero (res {} MB); cpu-only: title_plain {}/{} MB zero (res {} MB), phys_plain_home {}/{} MB zero (phys_alloc {} MB, mapped_away {} MB, lazy_uncommitted {} MB); read_failed {} MB; va-census: committed {} MB (readable {} MB, unreadable {} MB; priv {} MB, mapped {} MB, image {} MB), tracked {} MB (readable {} MB), untracked {} MB (readable {} MB, priv_zero {}/{} MB)",
++            "memory zero-scan (#{scan_num}, {} ms): gpu-visible: coherent_title {}/{} MB zero (noaccess {} MB), coherent_xcl_free {}/{} MB zero, sparse_cpu {}/{} MB zero (lazy {} MB), gpu_fallback {}/{} MB zero (res {} MB); cpu-only: title_plain {}/{} MB zero (res {} MB), phys_plain_home {}/{} MB zero (phys_alloc {} MB, mapped_away {} MB, lazy_uncommitted {} MB); read_failed {} MB; va-census: committed {} MB (readable {} MB, unreadable {} MB; priv {} MB, mapped {} MB, image {} MB), tracked {} MB (readable {} MB), untracked {} MB (readable {} MB, priv_zero {}/{} MB)",
              self.elapsed_ms,
              mb(self.coherent_title.zero),
              mb(self.coherent_title.committed),
-@@ -3258,6 +3398,7 @@ impl ZeroScanReport {
+@@ -3304,6 +3452,7 @@ impl ZeroScanReport {
              mb(self.coherent_xcl_free.committed),
              mb(self.sparse_cpu.zero),
              mb(self.sparse_cpu.committed),
@@ -390,7 +461,7 @@ index a7c02387..480ae7f8 100644
              mb(self.gpu_fallback.zero),
              mb(self.gpu_fallback.committed),
              mb(self.gpu_fallback_reserved),
-@@ -3808,7 +3949,9 @@ pub fn scan_zero_memory_snapshot() -> ZeroScanReport {
+@@ -3854,7 +4003,9 @@ pub fn scan_zero_memory_snapshot() -> ZeroScanReport {
              (Vec::new(), 0)
          }
      };
@@ -401,7 +472,7 @@ index a7c02387..480ae7f8 100644
  
      // Coalesce and make all 6 tracked categories strictly pairwise disjoint before scanning so no
      // byte can ever be double-counted across UMA allocations, physical homes, GPU-fallback, or
-@@ -3883,6 +4026,7 @@ pub fn scan_zero_memory_snapshot() -> ZeroScanReport {
+@@ -3929,6 +4080,7 @@ pub fn scan_zero_memory_snapshot() -> ZeroScanReport {
          coherent_title_noaccess,
          coherent_xcl_free,
          sparse_cpu,
@@ -409,7 +480,7 @@ index a7c02387..480ae7f8 100644
          gpu_fallback,
          gpu_fallback_reserved: gpu_fb_res,
          cpu_plain,
-@@ -3947,7 +4091,15 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+@@ -3997,7 +4149,15 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
          } else {
              Vec::new()
          };
@@ -426,7 +497,7 @@ index a7c02387..480ae7f8 100644
              fnd::SetLastError(fnd::ERROR_NOT_ENOUGH_MEMORY);
              return std::ptr::null_mut();
          }
-@@ -4010,7 +4162,14 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+@@ -4061,7 +4221,14 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
                  && !call_homes.contains(&at)
                  && match away.page.get(&p) {
                      Some(&old) => !lazy::is_marked(old),
@@ -442,7 +513,7 @@ index a7c02387..480ae7f8 100644
                  };
              if eligible {
                  if run_start.is_none() {
-@@ -4070,14 +4229,21 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+@@ -4133,14 +4300,21 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
                  }
              }
          }
@@ -469,7 +540,7 @@ index a7c02387..480ae7f8 100644
              away.at.insert(at, p);
              away.page.insert(p, at);
              away.title.insert(at, p);
-@@ -4094,7 +4260,6 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+@@ -4157,7 +4331,6 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
              fnd::SetLastError(fnd::ERROR_INVALID_ADDRESS);
              return std::ptr::null_mut();
          }
@@ -477,322 +548,397 @@ index a7c02387..480ae7f8 100644
          if home_is_committed {
              // (told before its bytes come: a look for CPU writes between the two would take the
              // written pages of a tile that has no video memory yet, and nothing reported them again)
-@@ -7269,4 +7434,297 @@ mod tests {
-             assert!(!TITLE_REGIONS.lock().unwrap().contains_key(&base));
+@@ -7146,6 +7319,7 @@ mod tests {
+             coherent_title_noaccess: 128 << 20,
+             coherent_xcl_free: ScanTotals { committed: 255 << 20, unreadable: 0, zero: 150 << 20, read_failed: 0 },
+             sparse_cpu: ScanTotals { committed: 676 << 20, unreadable: 0, zero: 200 << 20, read_failed: 2 << 20 },
++            sparse_lazy_uncommitted: 550 << 20,
+             gpu_fallback: ScanTotals { committed: 500 << 20, unreadable: 10 << 20, zero: 100 << 20, read_failed: 1 << 20 },
+             gpu_fallback_reserved: 24000 << 20,
+             cpu_plain: ScanTotals { committed: 2000 << 20, unreadable: 5 << 20, zero: 900 << 20, read_failed: 0 },
+@@ -7176,6 +7350,7 @@ mod tests {
+         let line = r.format_line(2);
+         assert!(line.contains("memory zero-scan (#2, 17 ms):"), "{line}");
+         assert!(line.contains("coherent_title 400/2896 MB zero (noaccess 128 MB)"), "{line}");
++        assert!(line.contains("sparse_cpu 200/676 MB zero (lazy 550 MB)"), "{line}");
+         assert!(line.contains("title_plain 900/2000 MB zero (res 4000 MB)"), "{line}");
+         assert!(line.contains("phys_alloc 1500 MB, mapped_away 1200 MB, lazy_uncommitted 600 MB"), "{line}");
+         assert!(line.contains("read_failed 4 MB;"), "{line}");
+@@ -7429,13 +7604,15 @@ mod tests {
+             assert_invariant(home1, false, true, "resolve_physical_pages OOM");
+             assert_eq!(std::ptr::read_volatile((res + 0x20) as *const u32), 0xCAFE_1234, "earlier page untouched");
+ 
+-            // 4) F4: normal path of `commit_homes_with_aliases` keeps lazy mark on OOM, clears on success.
+-            let ok_ch = lazy::with_fail_commit(move |pg| pg == home1, || commit_homes_with_aliases(home0, 2, &[]));
+-            assert!(!ok_ch);
+-            assert_invariant(home1, false, true, "commit_homes_with_aliases OOM");
+-            assert!(commit_homes_with_aliases(home0, 2, &[]));
+-            assert_invariant(home0, true, false, "commit_homes_with_aliases ok p0");
+-            assert_invariant(home1, true, false, "commit_homes_with_aliases ok p1");
++            // 4) F4: normal (eager) path of `commit_homes_with_aliases` keeps lazy mark on OOM, clears on success.
++            lazy::with_sparse_cpu_override(false, || {
++                let ok_ch = lazy::with_fail_commit(move |pg| pg == home1, || commit_homes_with_aliases(home0, 2, &[], &[]));
++                assert!(!ok_ch);
++                assert_invariant(home1, false, true, "commit_homes_with_aliases OOM");
++                assert!(commit_homes_with_aliases(home0, 2, &[], &[]));
++                assert_invariant(home0, true, false, "commit_homes_with_aliases ok p0");
++                assert_invariant(home1, true, false, "commit_homes_with_aliases ok p1");
++            });
+ 
+             // Cleanly unmap `res` now that `home0` is committed.
+             assert_eq!(MapTitlePhysicalPages(res as *mut c_void, 1, 0, mem::PAGE_READWRITE, zero.as_mut_ptr()) as usize, res);
+@@ -7494,4 +7671,333 @@ mod tests {
+             assert_ne!(mem::VirtualFree(res as *mut c_void, 0, mem::MEM_RELEASE), 0);
          }
      }
 +
 +    #[test]
-+    fn lazy_sparse_cpu_alloc_read_write_watch_free_and_kill_switch() {
++    fn sparse_alloc_commits_cpu_lazily_on_first_touch_and_honors_kill_switch() {
 +        unsafe {
-+            let Some(u) = crate::gpu::uma::get() else { return };
++            let Some(u) = crate::gpu::uma::get() else {
++                return crate::gpu::recomp::runner::skip_test("no unified memory");
++            };
 +            if !u.has_sparse() {
-+                return;
++                return crate::gpu::recomp::runner::skip_test("no sparse UMA windows");
 +            }
++            // Enabled: CPU pages stay MEM_RESERVE + lazy until first read/write touch, GetWriteWatch
++            // reports the exact 4 KiB page written through the VEH commit, and sparse::free cleans up.
 +            lazy::with_sparse_cpu_override(true, || {
-+                let Some((base, len)) = crate::hle::d3d12x::sparse::alloc(4 * PHYS_PAGE, PHYS_PAGE) else {
-+                    return;
-+                };
-+                assert_eq!(len, 4 * PHYS_PAGE);
-+                for i in 0..4 {
-+                    let p = base + i * PHYS_PAGE;
-+                    assert!(lazy::is_marked(p), "page {i} must start lazy");
-+                    assert!(!committed_page(p), "page {i} must remain MEM_RESERVE before touch");
++                let (base, len) = crate::hle::d3d12x::sparse::alloc(3 * PHYS_PAGE, PHYS_PAGE)
++                    .expect("sparse::alloc should succeed");
++                assert_eq!(len, 3 * PHYS_PAGE);
++                let (p0, p1, p2) = (base, base + PHYS_PAGE, base + 2 * PHYS_PAGE);
++                for p in [p0, p1, p2] {
++                    assert!(!committed_page(p), "lazy sparse_cpu page {p:#x} must stay uncommitted");
++                    assert!(lazy::is_marked(p), "lazy sparse_cpu page {p:#x} must be marked");
 +                }
-+                // `shader::readable` and `XMemVirtualQuery` see lazy sparse pages without committing.
-+                assert!(crate::gpu::shader::readable(base, len));
-+                assert!(!crate::hle::d3d12x::sparse::known_writable(base, PHYS_PAGE));
-+                #[repr(C, align(8))]
-+                struct Info([u8; 64]);
-+                let mut xinfo = Info([0u8; 64]);
-+                assert_eq!(XMemVirtualQuery(thr::GetCurrentProcess(), base as *const c_void, xinfo.0.as_mut_ptr() as *mut c_void), 1);
-+                assert_eq!(u32::from_ne_bytes(xinfo.0[48..52].try_into().unwrap()) & 3, 3);
-+                for i in 0..4 {
-+                    assert!(!committed_page(base + i * PHYS_PAGE), "metadata queries must not commit page {i}");
++                assert!(!crate::gpu::shader::readable(base, len), "readable() must not commit or accept lazy sparse pages");
++                assert!(crate::gpu::shader::readable_or_lazy(base, len), "readable_or_lazy() must accept lazy sparse pages");
++                for p in [p0, p1, p2] {
++                    assert!(!committed_page(p), "readable/readable_or_lazy must not commit {p:#x}");
 +                }
 +
-+                // Reading uncommitted page 0 returns zeros and must not crash or touch pages 1..3.
-+                assert_eq!(std::ptr::read_volatile((base + 0x120) as *const u64), 0);
-+                assert!(committed_page(base) && !lazy::is_marked(base));
-+                for i in 1..4 {
-+                    assert!(lazy::is_marked(base + i * PHYS_PAGE) && !committed_page(base + i * PHYS_PAGE));
-+                }
++                // GetWriteWatch on MEM_RESERVE pages in the write-watched sparse window must succeed cleanly with 0 dirty pages.
++                let mut watch_buf = [std::ptr::null_mut::<c_void>(); 32];
++                let mut count = watch_buf.len();
++                let mut gran = 0u32;
++                assert_eq!(
++                    mem::GetWriteWatch(1, p1 as *const c_void, PHYS_PAGE, watch_buf.as_mut_ptr(), &mut count, &mut gran),
++                    0
++                );
++                assert_eq!(count, 0);
 +
-+                // Writing page 2 commits ONLY page 2 and triggers GetWriteWatch on that exact 4 KiB page.
-+                let mut buf = [std::ptr::null_mut::<c_void>(); 32];
-+                let (mut n, mut gran) = (buf.len(), 0u32);
-+                assert_eq!(mem::GetWriteWatch(1, base as *const c_void, len, buf.as_mut_ptr(), &mut n, &mut gran), 0);
-+                let p2 = base + 2 * PHYS_PAGE;
-+                std::ptr::write_volatile((p2 + 0x2340) as *mut u32, 0xCAFE_1234);
-+                assert_eq!(std::ptr::read_volatile((p2 + 0x2340) as *const u32), 0xCAFE_1234);
-+                assert!(committed_page(p2) && !lazy::is_marked(p2));
-+                assert!(lazy::is_marked(base + PHYS_PAGE) && !committed_page(base + PHYS_PAGE));
-+                assert!(lazy::is_marked(base + 3 * PHYS_PAGE) && !committed_page(base + 3 * PHYS_PAGE));
-+                n = buf.len();
-+                assert_eq!(mem::GetWriteWatch(1, base as *const c_void, len, buf.as_mut_ptr(), &mut n, &mut gran), 0);
-+                assert!(buf[..n].contains(&((p2 + 0x2000) as *mut c_void)), "GetWriteWatch must report page 2 write");
++                // Read on p0 returns zeros and commits ONLY p0.
++                assert_eq!(std::ptr::read_volatile((p0 + 0x123) as *const u8), 0);
++                assert!(committed_page(p0) && !lazy::is_marked(p0));
++                assert!(!committed_page(p1) && lazy::is_marked(p1));
++                assert!(!committed_page(p2) && lazy::is_marked(p2));
 +
-+                // Freeing a block containing uncommitted pages succeeds and leaves zero dangling lazy marks.
-+                assert!(crate::hle::d3d12x::sparse::free(base));
-+                assert!(!lazy::any_marked(base, base + len));
-+
-+                // Re-allocating after free starts cleanly uncommitted again.
-+                let Some((base2, len2)) = crate::hle::d3d12x::sparse::alloc(2 * PHYS_PAGE, PHYS_PAGE) else {
-+                    return;
-+                };
-+                assert!(lazy::all_marked(base2, base2 + len2));
-+                assert!(!committed_page(base2) && !committed_page(base2 + PHYS_PAGE));
-+                assert!(crate::hle::d3d12x::sparse::free(base2));
-+                assert!(!lazy::any_marked(base2, base2 + len2));
-+            });
-+
-+            // Kill switch (`XCL_SPARSE_LAZY_CPU=0`) restores eager MEM_COMMIT.
-+            lazy::with_sparse_cpu_override(false, || {
-+                let Some((base, len)) = crate::hle::d3d12x::sparse::alloc(2 * PHYS_PAGE, PHYS_PAGE) else {
-+                    return;
-+                };
-+                assert!(!lazy::any_marked(base, base + len));
-+                assert!(committed_page(base) && committed_page(base + PHYS_PAGE));
-+                assert!(crate::hle::d3d12x::sparse::free(base));
-+            });
-+        }
-+    }
-+
-+    #[test]
-+    fn lazy_sparse_virtual_alloc_protect_and_checked_write() {
-+        unsafe {
-+            let Some(u) = crate::gpu::uma::get() else { return };
-+            if !u.has_sparse() {
-+                return;
-+            }
-+            lazy::with_sparse_cpu_override(true, || {
-+                let total = 3 * PHYS_PAGE;
-+                let base = VirtualAlloc(std::ptr::null(), total, mem::MEM_RESERVE | MEM_64K_PAGES, mem::PAGE_READWRITE) as usize;
-+                if base == 0 || !u.is_sparse(base) {
-+                    if base != 0 {
-+                        VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
-+                    }
-+                    return;
-+                }
-+                assert_eq!(VirtualAlloc(base as *const c_void, total, mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize, base);
-+                assert!(lazy::all_marked(base, base + total));
-+                for i in 0..3 {
-+                    assert!(!committed_page(base + i * PHYS_PAGE));
-+                }
-+
-+                // VirtualProtect commits only the protected page and succeeds.
-+                let mut old = 0u32;
-+                let p1 = base + PHYS_PAGE;
-+                assert_ne!(VirtualProtect(p1 as *const c_void, PHYS_PAGE, mem::PAGE_READONLY, &mut old), 0);
++                // Write on a specific 4 KiB page of p1 commits ONLY p1 and appears in GetWriteWatch at that exact 4 KiB page.
++                let target_4k = p1 + 2 * 0x1000;
++                std::ptr::write_volatile((target_4k + 7) as *mut u8, 0x5A);
++                assert_eq!(std::ptr::read_volatile((target_4k + 7) as *const u8), 0x5A);
 +                assert!(committed_page(p1) && !lazy::is_marked(p1));
-+                assert!(lazy::is_marked(base) && !committed_page(base));
-+                assert!(lazy::is_marked(base + 2 * PHYS_PAGE) && !committed_page(base + 2 * PHYS_PAGE));
++                assert!(!committed_page(p2) && lazy::is_marked(p2));
 +
-+                // Checked process write (DirectStorage path) commits only the written page and lands bytes.
-+                let p2 = base + 2 * PHYS_PAGE;
-+                let payload = b"sparse-lazy-checked-write";
-+                assert!(crate::util::write_current_process_checked(p2 + 32, payload));
-+                assert!(committed_page(p2) && !lazy::is_marked(p2));
-+                assert_eq!(std::slice::from_raw_parts((p2 + 32) as *const u8, payload.len()), payload);
-+                assert!(lazy::is_marked(base) && !committed_page(base));
++                count = watch_buf.len();
++                gran = 0;
++                assert_eq!(
++                    mem::GetWriteWatch(1, p1 as *const c_void, PHYS_PAGE, watch_buf.as_mut_ptr(), &mut count, &mut gran),
++                    0
++                );
++                let dirty_4k: Vec<usize> = watch_buf[..count].iter().map(|&q| q as usize).collect();
++                assert!(
++                    dirty_4k.contains(&target_4k),
++                    "GetWriteWatch must report exact 4 KiB page {target_4k:#x} after VEH lazy write commit; got {dirty_4k:#x?}"
++                );
 +
-+                // Full release unmarks all remaining lazy pages cleanly.
-+                assert_eq!(VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE), 1);
-+                assert!(!lazy::any_marked(base, base + total));
++                // Freeing a mixed range (p0/p1 committed, p2 still lazy) succeeds and unmarks p2.
++                assert!(crate::hle::d3d12x::sparse::free(base));
++                for p in [p0, p1, p2] {
++                    assert!(!lazy::is_marked(p), "sparse::free must clear lazy mark at {p:#x}");
++                }
++            });
++
++            // Kill switch (`XCL_SPARSE_LAZY_CPU=0`): eager commit, OOM fails cleanly without leaking.
++            lazy::with_sparse_cpu_override(false, || {
++                let oom = lazy::with_fail_commit(|_| true, || crate::hle::d3d12x::sparse::alloc(2 * PHYS_PAGE, PHYS_PAGE));
++                assert!(oom.is_none(), "sparse::alloc must fail cleanly on OOM when kill switch disables lazy commit");
++
++                let (base, len) = crate::hle::d3d12x::sparse::alloc(2 * PHYS_PAGE, PHYS_PAGE)
++                    .expect("eager sparse::alloc should succeed");
++                assert_eq!(len, 2 * PHYS_PAGE);
++                for p in [base, base + PHYS_PAGE] {
++                    assert!(committed_page(p), "kill switch must eagerly commit {p:#x}");
++                    assert!(!lazy::is_marked(p), "kill switch must not mark {p:#x} lazy");
++                }
++                assert!(crate::hle::d3d12x::sparse::free(base));
 +            });
 +        }
 +    }
 +
 +    #[test]
-+    fn lazy_sparse_physical_pages_map_touch_unmap_and_remap() {
++    fn sparse_virtual_alloc_commit_defers_cpu_pages_until_first_touch() {
 +        unsafe {
-+            let Some(u) = crate::gpu::uma::get() else { return };
++            let Some(u) = crate::gpu::uma::get() else {
++                return crate::gpu::recomp::runner::skip_test("no unified memory");
++            };
 +            if !u.has_sparse() {
-+                return;
++                return crate::gpu::recomp::runner::skip_test("no sparse UMA windows");
 +            }
-+            lazy::with_sparse_cpu_override(true, || {
-+                let mut n = 3usize;
-+                let mut pages = [0usize; 3];
-+                if AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()) == 0 || n != 3 {
-+                    return;
-+                }
-+                let total = 3 * PHYS_PAGE;
-+                let base = VirtualAlloc(std::ptr::null(), total, mem::MEM_RESERVE | MEM_64K_PAGES, mem::PAGE_READWRITE) as usize;
-+                if base == 0 || !u.is_sparse(base) {
-+                    if base != 0 {
-+                        VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
-+                    }
-+                    FreeTitlePhysicalPages(std::ptr::null_mut(), 3, pages.as_mut_ptr());
-+                    return;
-+                }
-+                assert_eq!(MapTitlePhysicalPages(base as *mut c_void, 3, 0, 4, pages.as_mut_ptr()) as usize, base);
-+                for i in 0..3 {
-+                    let p = base + i * PHYS_PAGE;
-+                    assert!(lazy::is_marked(p) && !committed_page(p), "mapped sparse page {i} must stay lazy");
-+                }
-+                // Write only page 1; pages 0 and 2 remain uncommitted.
-+                std::ptr::write_volatile((base + PHYS_PAGE + 0x40) as *mut u64, 0x1122_3344_5566_7788);
-+                assert!(committed_page(base + PHYS_PAGE) && !lazy::is_marked(base + PHYS_PAGE));
-+                assert!(lazy::is_marked(base) && !committed_page(base));
-+                assert!(lazy::is_marked(base + 2 * PHYS_PAGE) && !committed_page(base + 2 * PHYS_PAGE));
-+
-+                // Unmap all 3 pages: lazy pages 0 and 2 are unmarked cleanly, page 1 copied home.
-+                let mut none = [0usize; 3];
-+                assert_eq!(MapTitlePhysicalPages(base as *mut c_void, 3, 0, 4, none.as_mut_ptr()) as usize, base);
-+                assert!(!lazy::any_marked(base, base + total));
-+
-+                // Remap: page 1 restores its data while untouched pages 0 and 2 stay lazy.
-+                assert_eq!(MapTitlePhysicalPages(base as *mut c_void, 3, 0, 4, pages.as_mut_ptr()) as usize, base);
-+                assert_eq!(std::ptr::read_volatile((base + PHYS_PAGE + 0x40) as *const u64), 0x1122_3344_5566_7788);
-+                assert!(lazy::is_marked(base) && !committed_page(base));
-+                assert!(lazy::is_marked(base + 2 * PHYS_PAGE) && !committed_page(base + 2 * PHYS_PAGE));
-+
-+                assert_eq!(MapTitlePhysicalPages(base as *mut c_void, 3, 0, 4, none.as_mut_ptr()) as usize, base);
-+                assert!(!lazy::any_marked(base, base + total));
++            let size = 3 * PHYS_PAGE;
++            let base = VirtualAlloc(std::ptr::null(), size, mem::MEM_RESERVE | MEM_64K_PAGES, mem::PAGE_READWRITE) as usize;
++            assert_ne!(base, 0);
++            if !u.is_sparse(base) {
 +                assert_eq!(VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE), 1);
++                return crate::gpu::recomp::runner::skip_test("reservation did not land in sparse window");
++            }
++            let (p0, p1, p2) = (base, base + PHYS_PAGE, base + 2 * PHYS_PAGE);
++            lazy::with_sparse_cpu_override(true, || {
++                assert_eq!(VirtualAlloc(base as *const c_void, size, mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize, base);
++                for p in [p0, p1, p2] {
++                    assert!(!committed_page(p) && lazy::is_marked(p), "commit_sparse must defer {p:#x}");
++                }
++                // Touch only p1.
++                std::ptr::write_volatile((p1 + 0x40) as *mut u32, 0x1122_3344);
++                assert!(!committed_page(p0) && lazy::is_marked(p0));
++                assert!(committed_page(p1) && !lazy::is_marked(p1));
++                assert!(!committed_page(p2) && lazy::is_marked(p2));
++
++                // Re-committing a mixed RW range keeps p1 committed & unmarked and p0/p2 lazy.
++                assert_eq!(VirtualAlloc(base as *const c_void, size, mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize, base);
++                assert!(!committed_page(p0) && lazy::is_marked(p0));
++                assert!(committed_page(p1) && !lazy::is_marked(p1));
++                assert_eq!(std::ptr::read_volatile((p1 + 0x40) as *const u32), 0x1122_3344);
++                assert!(!committed_page(p2) && lazy::is_marked(p2));
++
++                // Decommitting p0 unmarks Backing lazy page p0 without disturbing p2.
++                assert_eq!(VirtualFree(p0 as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT), 1);
++                assert!(!lazy::is_marked(p0));
++                assert!(lazy::is_marked(p2));
++            });
++            assert_eq!(VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE), 1);
++            assert!(!lazy::is_marked(p2));
++        }
++    }
++
++    #[test]
++    fn map_title_physical_pages_into_sparse_window_commits_cpu_lazily() {
++        unsafe {
++            let Some(u) = crate::gpu::uma::get() else {
++                return crate::gpu::recomp::runner::skip_test("no unified memory");
++            };
++            if !u.has_sparse() {
++                return crate::gpu::recomp::runner::skip_test("no sparse UMA windows");
++            }
++            let sp = VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE | MEM_64K_PAGES, mem::PAGE_READWRITE) as usize;
++            assert_ne!(sp, 0);
++            if !u.is_sparse(sp) {
++                assert_eq!(VirtualFree(sp as *mut c_void, 0, mem::MEM_RELEASE), 1);
++                return crate::gpu::recomp::runner::skip_test("reservation did not land in sparse window");
++            }
++            let (sp0, sp1) = (sp, sp + PHYS_PAGE);
++            let mut n = 2usize;
++            let mut pages = [0usize; 2];
++            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
++            let home0 = page_home(pages[0]).unwrap();
++            let home1 = page_home(pages[1]).unwrap();
++
++            lazy::with_sparse_cpu_override(true, || {
++                assert_eq!(
++                    MapTitlePhysicalPages(sp as *mut c_void, 2, 0, mem::PAGE_READWRITE, pages.as_mut_ptr()) as usize,
++                    sp
++                );
++                assert!(!committed_page(sp0) && lazy::is_marked(sp0), "sparse mapped page 0 starts lazy");
++                assert!(!committed_page(sp1) && lazy::is_marked(sp1), "sparse mapped page 1 starts lazy");
++
++                // Touch only page 0; page 1 stays lazy.
++                std::ptr::write_volatile((sp0 + 0x10) as *mut u32, 0xA5A5_5A5A);
++                assert!(committed_page(sp0) && !lazy::is_marked(sp0));
++                assert!(!committed_page(sp1) && lazy::is_marked(sp1));
++
++                // Unmap both: page 0 is copied back to home0, page 1 is unmarked without committing sp1 or home1.
++                let mut zeros = [0usize; 2];
++                assert_eq!(
++                    MapTitlePhysicalPages(sp as *mut c_void, 2, 0, mem::PAGE_READWRITE, zeros.as_mut_ptr()) as usize,
++                    sp
++                );
++                assert_eq!(std::ptr::read_volatile((home0 + 0x10) as *const u32), 0xA5A5_5A5A);
++                assert!(!lazy::is_marked(sp1));
++                assert!(!committed_page(sp1));
++                assert!(!committed_page(home1), "untouched page 1 home stays uncommitted");
++            });
++
++            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr()), 1);
++            assert_eq!(VirtualFree(sp as *mut c_void, 0, mem::MEM_RELEASE), 1);
++        }
++    }
++
++    #[test]
++    fn map_back_home_selective_rollback_preserves_existing_lazy_marks_and_sole_copy_on_oom() {
++        unsafe {
++            let Some(u) = crate::gpu::uma::get() else {
++                return crate::gpu::recomp::runner::skip_test("no unified memory");
++            };
++            if !u.has_sparse() {
++                return crate::gpu::recomp::runner::skip_test("no sparse UMA windows");
++            }
++            let mut n = 3usize;
++            let mut pages = [0usize; 3];
++            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
++            let home0 = page_home(pages[0]).unwrap();
++            let home1 = page_home(pages[1]).unwrap();
++            let home2 = page_home(pages[2]).unwrap();
++            if !u.is_sparse(home0) || home1 != home0 + PHYS_PAGE || home2 != home0 + 2 * PHYS_PAGE {
 +                assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 3, pages.as_mut_ptr()), 1);
-+            });
-+        }
-+    }
-+
-+    #[test]
-+    fn write_physical_pages_fails_atomically_on_second_page_oom() {
-+        unsafe {
-+            let Some(u) = crate::gpu::uma::get() else { return };
-+            if !u.has_sparse() {
-+                return;
++                return crate::gpu::recomp::runner::skip_test("physical homes did not land contiguously in sparse window");
 +            }
++
++            let res = mem::VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
++            assert_ne!(res, 0);
++            let (res0, res2) = (res, res + PHYS_PAGE);
++            // Page 0: mapped away and CPU-written (sole live copy at res0).
++            assert_eq!(MapTitlePhysicalPages(res0 as *mut c_void, 1, 0, mem::PAGE_READWRITE, &mut pages[0]) as usize, res0);
++            std::ptr::write_volatile((res0 + 0x30) as *mut u32, 0xDEAD_BEEF);
++            // Page 2: mapped away and never touched (stays lazy at res2).
++            assert_eq!(MapTitlePhysicalPages(res2 as *mut c_void, 1, 0, mem::PAGE_READWRITE, &mut pages[2]) as usize, res2);
++            assert!(lazy::is_marked(res2));
++            // Simulate a pre-existing lazy mark on untouched home1; home2 has no lazy mark yet.
++            lazy::mark_backing(home1);
++            assert!(!lazy::is_marked(home0) && lazy::is_marked(home1) && !lazy::is_marked(home2));
++
 +            lazy::with_sparse_cpu_override(true, || {
-+                let mut n = 2usize;
-+                let mut pages = [0usize; 2];
-+                if AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()) == 0 || n != 2 {
-+                    return;
-+                }
-+                let total = 2 * PHYS_PAGE;
-+                let base = VirtualAlloc(std::ptr::null(), total, mem::MEM_RESERVE | MEM_64K_PAGES, mem::PAGE_READWRITE) as usize;
-+                if base == 0 || !u.is_sparse(base) {
-+                    if base != 0 {
-+                        VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
-+                    }
-+                    FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr());
-+                    return;
-+                }
-+                assert_eq!(MapTitlePhysicalPages(base as *mut c_void, 2, 0, 4, pages.as_mut_ptr()) as usize, base);
-+                // Commit page 0 with a recognizable sentinel; leave page 1 lazy.
-+                std::ptr::write_bytes(base as *mut u8, 0x5A, 64);
-+                let p1 = base + PHYS_PAGE;
-+                assert!(committed_page(base) && !lazy::is_marked(base));
-+                assert!(lazy::is_marked(p1) && !committed_page(p1));
-+
-+                // Inject OOM specifically on page 1 during a two-page write_physical_pages call.
-+                let payload = vec![0xE7u8; PHYS_PAGE + 64];
-+                let res = lazy::with_fail_commit(move |pg| pg == p1, || {
-+                    write_physical_pages(&pages, 0, &payload)
-+                });
-+                assert_eq!(res, WritePagesResult::OutOfMemory);
-+                // Page 0 must remain completely untouched (atomic two-pass commit before write).
-+                assert!(std::slice::from_raw_parts(base as *const u8, 64).iter().all(|&b| b == 0x5A));
-+                assert!(lazy::is_marked(p1) && !committed_page(p1));
-+
-+                let mut none = [0usize; 2];
-+                assert_eq!(MapTitlePhysicalPages(base as *mut c_void, 2, 0, 4, none.as_mut_ptr()) as usize, base);
-+                assert_eq!(VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE), 1);
-+                assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr()), 1);
-+            });
-+        }
-+    }
-+
-+    #[test]
-+    fn map_back_home_and_unmap_away_preserve_sole_copy_on_home_commit_oom() {
-+        unsafe {
-+            let Some(u) = crate::gpu::uma::get() else { return };
-+            if !u.has_sparse() {
-+                return;
-+            }
-+            lazy::with_sparse_cpu_override(true, || {
-+                let mut n = 2usize;
-+                let mut pages = [0usize; 2];
-+                if AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()) == 0 || n != 2 {
-+                    return;
-+                }
-+                let home = page_home(pages[0]).unwrap();
-+                if !u.is_sparse(home) {
-+                    FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr());
-+                    return;
-+                }
-+                let total = 2 * PHYS_PAGE;
-+                let base = VirtualAlloc(std::ptr::null(), total, mem::MEM_RESERVE | MEM_64K_PAGES, mem::PAGE_READWRITE) as usize;
-+                if base == 0 || !u.is_sparse(base) {
-+                    if base != 0 {
-+                        VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
-+                    }
-+                    FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr());
-+                    return;
-+                }
-+                assert_eq!(MapTitlePhysicalPages(base as *mut c_void, 2, 0, 4, pages.as_mut_ptr()) as usize, base);
-+                // Write sole live CPU data to page 0 away from home; leave page 1 untouched.
-+                std::ptr::write_volatile((base + 0x80) as *mut u64, 0xCAFE_BABE_1234_5678);
-+                assert!(committed_page(base) && !lazy::is_marked(base));
-+                assert!(!committed_page(home), "home must still be uncommitted before remap");
-+
-+                // 1) MapTitlePhysicalPages back to home when home copy-back commit fails with OOM:
-+                //    must fail with ERROR_NOT_ENOUGH_MEMORY and leave the sole copy at `base` intact!
++                // Force OOM while pre-committing copy-back destination `home0`.
 +                fnd::SetLastError(0);
-+                let r = lazy::with_fail_commit(move |pg| pg == home, || {
-+                    MapTitlePhysicalPages(home as *mut c_void, 2, 0, 4, pages.as_mut_ptr())
++                let r = lazy::with_fail_commit(move |pg| pg == home0, || {
++                    MapTitlePhysicalPages(std::ptr::null_mut(), 3, 0, mem::PAGE_READWRITE, pages.as_mut_ptr())
 +                });
-+                assert!(r.is_null(), "MapTitlePhysicalPages back home must fail on OOM");
++                assert!(r.is_null(), "map-back home must fail with OOM when copy-back pre-commit fails");
 +                assert_eq!(fnd::GetLastError(), fnd::ERROR_NOT_ENOUGH_MEMORY);
-+                assert!(!lazy::any_marked(home, home + total), "failed commit_homes_with_aliases must roll back lazy marks");
-+                assert!(committed_page(base), "sole live copy at away address must NOT be freed");
-+                assert_eq!(std::ptr::read_volatile((base + 0x80) as *const u64), 0xCAFE_BABE_1234_5678);
-+
-+                // 2) Direct defense-in-depth check on `unmap_away` when `home` is marked lazy and
-+                //    `lazy::ensure(home)` fails: must keep `base` mapped in `AWAY` and preserve bytes.
-+                lazy::mark(home);
++                // Selective rollback invariant: pre-existing lazy mark on home1 stays, untouched home2
++                // was NOT newly marked, and sole live copy at res0 stays intact in AWAY.
++                assert!(!committed_page(home0) && !lazy::is_marked(home0));
++                assert!(!committed_page(home1) && lazy::is_marked(home1), "pre-existing lazy mark on home1 must survive rollback");
++                assert!(!committed_page(home2) && !lazy::is_marked(home2), "home2 must not acquire a new lazy mark on OOM");
++                assert_eq!(std::ptr::read_volatile((res0 + 0x30) as *const u32), 0xDEAD_BEEF);
 +                {
-+                    let mut g = AWAY.lock().unwrap();
-+                    let away = g.as_mut().unwrap();
-+                    let moved = lazy::with_fail_commit(move |pg| pg == home, || {
-+                        unmap_away(away, base, &(home..home + total))
-+                    });
-+                    assert!(!moved, "unmap_away must return false when home ensure fails");
-+                    assert_eq!(away.at.get(&base), Some(&pages[0]), "away.at must retain sole copy");
-+                    assert_eq!(away.page.get(&pages[0]), Some(&base), "away.page must retain sole copy");
++                    let g = AWAY.lock().unwrap();
++                    let a = g.as_ref().unwrap();
++                    assert_eq!(a.at.get(&res0), Some(&pages[0]));
++                    assert_eq!(a.at.get(&res2), Some(&pages[2]));
 +                }
-+                assert!(committed_page(base));
-+                assert_eq!(std::ptr::read_volatile((base + 0x80) as *const u64), 0xCAFE_BABE_1234_5678);
-+                lazy::unmark(home);
 +
-+                // 3) Once OOM clears, mapping back to home succeeds and copies sole data intact.
-+                assert_eq!(MapTitlePhysicalPages(home as *mut c_void, 2, 0, 4, pages.as_mut_ptr()) as usize, home);
-+                assert_eq!(std::ptr::read_volatile((home + 0x80) as *const u64), 0xCAFE_BABE_1234_5678);
-+                assert!(lazy::is_marked(home + PHYS_PAGE) && !committed_page(home + PHYS_PAGE), "untouched page 1 stays lazy at home");
-+
-+                assert_eq!(VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE), 1);
-+                assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr()), 1);
++                // Without OOM, map-back home commits ONLY copy-back home0 and keeps home1/home2 lazy.
++                assert_eq!(
++                    MapTitlePhysicalPages(std::ptr::null_mut(), 3, 0, mem::PAGE_READWRITE, pages.as_mut_ptr()) as usize,
++                    home0
++                );
++                assert!(committed_page(home0) && !lazy::is_marked(home0));
++                assert_eq!(std::ptr::read_volatile((home0 + 0x30) as *const u32), 0xDEAD_BEEF);
++                assert!(!committed_page(home1) && lazy::is_marked(home1));
++                assert!(!committed_page(home2) && lazy::is_marked(home2));
 +            });
++
++            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 3, pages.as_mut_ptr()), 1);
++            assert_ne!(mem::VirtualFree(res as *mut c_void, 0, mem::MEM_RELEASE), 0);
++        }
++    }
++
++    #[test]
++    fn stale_lazy_mark_after_free_title_physical_pages_in_sparse_cleared_by_eager_commit_and_kill_switch() {
++        unsafe {
++            let Some(u) = crate::gpu::uma::get() else {
++                return crate::gpu::recomp::runner::skip_test("no unified memory");
++            };
++            if !u.has_sparse() {
++                return crate::gpu::recomp::runner::skip_test("no sparse UMA windows");
++            }
++            let sp = VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE | MEM_64K_PAGES, mem::PAGE_READWRITE) as usize;
++            assert_ne!(sp, 0);
++            if !u.is_sparse(sp) {
++                assert_eq!(VirtualFree(sp as *mut c_void, 0, mem::MEM_RELEASE), 1);
++                return crate::gpu::recomp::runner::skip_test("reservation did not land in sparse window");
++            }
++            let (sp0, sp1) = (sp, sp + PHYS_PAGE);
++            let mut n = 2usize;
++            let mut pages = [0usize; 2];
++            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
++
++            lazy::with_sparse_cpu_override(true, || {
++                assert_eq!(
++                    MapTitlePhysicalPages(sp as *mut c_void, 2, 0, mem::PAGE_READWRITE, pages.as_mut_ptr()) as usize,
++                    sp
++                );
++                assert!(!committed_page(sp0) && lazy::is_marked(sp0));
++                assert!(!committed_page(sp1) && lazy::is_marked(sp1));
++
++                // A: VirtualFree(MEM_DECOMMIT) in sparse MUST NOT unmark `sp0` while it is a `PhysAway`
++                //    entry owned by `AWAY`.
++                assert_eq!(VirtualFree(sp0 as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT), 1);
++                assert!(lazy::is_marked(sp0), "sparse VirtualFree(MEM_DECOMMIT) must not unmark PhysAway page");
++            });
++
++            // Free both physical pages while still mapped -> stale lazy marks left at sp0 and sp1
++            // (detached from AWAY).
++            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr()), 1);
++            assert!(!committed_page(sp0) && lazy::is_marked(sp0));
++            assert!(!committed_page(sp1) && lazy::is_marked(sp1));
++
++            // Under normal/kill-switch mode (`XCL_SPARSE_LAZY_CPU=0`):
++            // B: VirtualAlloc(MEM_COMMIT) on sp1 preserves stale mark on OOM, and clears it AFTER commit.
++            lazy::with_sparse_cpu_override(false, || {
++                let q_oom = lazy::with_fail_commit(move |pg| pg == sp1, || {
++                    VirtualAlloc(sp1 as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE)
++                });
++                assert!(q_oom.is_null());
++                assert!(!committed_page(sp1) && lazy::is_marked(sp1), "OOM must keep stale lazy mark on sp1");
++
++                assert_eq!(VirtualAlloc(sp1 as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize, sp1);
++                assert!(committed_page(sp1) && !lazy::is_marked(sp1), "normal sparse commit must clear stale lazy mark");
++
++                // C: MapTitlePhysicalPages onto sp0 with a stale lazy mark preserves it on OOM, and clears
++                //    it AFTER eager commit succeeds.
++                let mut n1 = 1usize;
++                let mut p_new = [0usize; 1];
++                assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n1, p_new.as_mut_ptr()), 1);
++
++                let m_oom = lazy::with_fail_commit(move |pg| pg == sp0, || {
++                    MapTitlePhysicalPages(sp0 as *mut c_void, 1, 0, mem::PAGE_READWRITE, p_new.as_mut_ptr())
++                });
++                assert!(m_oom.is_null());
++                assert!(!committed_page(sp0) && lazy::is_marked(sp0), "OOM on MapTitlePhysicalPages must keep stale mark");
++
++                assert_eq!(
++                    MapTitlePhysicalPages(sp0 as *mut c_void, 1, 0, mem::PAGE_READWRITE, p_new.as_mut_ptr()) as usize,
++                    sp0
++                );
++                assert!(committed_page(sp0) && !lazy::is_marked(sp0), "normal MapTitlePhysicalPages must clear stale lazy mark");
++
++                assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, p_new.as_mut_ptr()), 1);
++            });
++
++            assert_eq!(VirtualFree(sp as *mut c_void, 0, mem::MEM_RELEASE), 1);
 +        }
 +    }
  }
 diff --git a/crates/xcl/src/hle/kernelx/lazy.rs b/crates/xcl/src/hle/kernelx/lazy.rs
-index dfe65941..fdaf41a9 100644
+index cdaea460..52be383b 100644
 --- a/crates/xcl/src/hle/kernelx/lazy.rs
 +++ b/crates/xcl/src/hle/kernelx/lazy.rs
 @@ -12,8 +12,8 @@
  
- use std::collections::BTreeSet;
+ use std::collections::BTreeMap;
  use std::ffi::c_void;
 -use std::sync::atomic::{AtomicU64, Ordering};
 -use std::sync::{Once, RwLock};
 +use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 +use std::sync::{Once, OnceLock, RwLock};
  
- use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+ use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
  use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
-@@ -29,13 +29,37 @@ const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+@@ -39,13 +39,37 @@ enum LazyKind {
  /// pages (64 KiB) mapped but not committed yet
- static LAZY: RwLock<BTreeSet<usize>> = RwLock::new(BTreeSet::new());
+ static LAZY: RwLock<BTreeMap<usize, LazyKind>> = RwLock::new(BTreeMap::new());
  
 +/// Parse an opt-out boolean environment variable (`default = true`; `0`, `false`, `off`, `no`
 +/// disable it).
@@ -828,13 +974,13 @@ index dfe65941..fdaf41a9 100644
  /// Run `f` while forcing `VirtualAlloc(MEM_COMMIT)` inside `lazy::commit` / `lazy::commit_run`
  /// to fail whenever `pred(page)` returns `true` on the current thread (tests only).
  #[cfg(test)]
-@@ -56,6 +80,25 @@ fn test_should_fail_commit(page: usize) -> bool {
+@@ -66,6 +90,25 @@ fn test_should_fail_commit(page: usize) -> bool {
      FAIL_COMMIT_FOR_TEST.with(|c| c.borrow_mut().as_mut().is_some_and(|pred| pred(page)))
  }
  
 +/// Whether sparse-window CPU backing pages (`sparse_cpu`) are committed lazily on first CPU access
 +/// instead of eagerly at allocation/commit time. Enabled by default; set `XCL_SPARSE_LAZY_CPU=0`
-+/// (or `false`/`off`/`no`) to fall back to eager `MEM_COMMIT`.
++/// (or `false`/`off`/`no`) to fall back to eager `MEM_COMMIT` and disable all sparse lazy logic.
 +pub(crate) fn sparse_cpu_enabled() -> bool {
 +    #[cfg(test)]
 +    if let Some(on) = SPARSE_CPU_FOR_TEST.with(|c| c.get()) {
@@ -854,13 +1000,13 @@ index dfe65941..fdaf41a9 100644
  fn install() {
      static ONCE: Once = Once::new();
      ONCE.call_once(|| unsafe {
-@@ -63,6 +106,17 @@ fn install() {
+@@ -73,6 +116,17 @@ fn install() {
      });
  }
  
 +/// First 4 KiB page inside a sparse window committed by a CPU write fault (`access == 1`),
 +/// recorded once so `sparse::before_execute_on_with` can confirm on PS5/Wine that `GetWriteWatch`
-+/// observes writes immediately after VEH lazy commit.
++/// observes writes to that exact 4 KiB page immediately after VEH lazy commit.
 +static FIRST_SPARSE_WRITE_FAULT: AtomicUsize = AtomicUsize::new(0);
 +
 +/// Return the 4 KiB-aligned address of the first sparse-window CPU write fault committed by VEH,
@@ -869,47 +1015,49 @@ index dfe65941..fdaf41a9 100644
 +    FIRST_SPARSE_WRITE_FAULT.load(Ordering::Acquire)
 +}
 +
- /// Commit `page` if it is a lazy one (true: it was committed and removed from `LAZY`).
- /// Leaves `page` in `LAZY` if `VirtualAlloc(MEM_COMMIT)` fails (e.g. OOM) so callers and later
- /// accesses do not lose tracking.
-@@ -87,9 +141,28 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
-     if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
-         return EXCEPTION_CONTINUE_SEARCH;
-     }
--    let page = r.ExceptionInformation[1] & !(PAGE - 1);
-+    let access = r.ExceptionInformation[0];
-+    let fault_addr = r.ExceptionInformation[1];
-+    let page = fault_addr & !(PAGE - 1);
-     let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner()).contains(&page);
--    if lazy && commit(page) || allows(r.ExceptionInformation[0], r.ExceptionInformation[1]) {
-+    let committed_here = lazy && commit(page);
-+    if committed_here {
-+        if access == 1
-+            && FIRST_SPARSE_WRITE_FAULT.load(Ordering::Relaxed) == 0
-+            && crate::gpu::uma::get().is_some_and(|u| u.is_sparse(page))
-+        {
-+            let fault_4k = fault_addr & !0xFFF;
-+            if FIRST_SPARSE_WRITE_FAULT
-+                .compare_exchange(0, fault_4k, Ordering::AcqRel, Ordering::Relaxed)
-+                .is_ok()
-+            {
-+                crate::xlog_info!(
-+                    "kernelx::lazy: first sparse_cpu write fault committed tile {page:#x} (4K page {fault_4k:#x})"
-+                );
+ /// Log a page-fault commit failure (rate-limited after the first 16 so prolonged OOM cannot flood logs).
+ fn log_fault_commit_failure(fault_addr: usize, page: usize, access: usize, err: u32, why: &str) {
+     static FAILS: AtomicU64 = AtomicU64::new(0);
+@@ -127,7 +181,24 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+     let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner()).contains_key(&page);
+     if lazy {
+         match commit(page) {
+-            Ok(true) => return EXCEPTION_CONTINUE_EXECUTION,
++            Ok(true) => {
++                if access == 1
++                    && sparse_cpu_enabled()
++                    && FIRST_SPARSE_WRITE_FAULT.load(Ordering::Relaxed) == 0
++                    && crate::gpu::uma::get().is_some_and(|u| u.is_sparse(page))
++                {
++                    let fault_4k = fault_addr & !0xFFF;
++                    if FIRST_SPARSE_WRITE_FAULT
++                        .compare_exchange(0, fault_4k, Ordering::AcqRel, Ordering::Relaxed)
++                        .is_ok()
++                    {
++                        crate::xlog_info!(
++                            "kernelx::lazy: first sparse_cpu write fault committed tile {page:#x} (4K page {fault_4k:#x})"
++                        );
++                    }
++                }
++                return EXCEPTION_CONTINUE_EXECUTION;
 +            }
-+        }
-+        EXCEPTION_CONTINUE_EXECUTION
-+    } else if allows(access, fault_addr) {
-         EXCEPTION_CONTINUE_EXECUTION
-     } else {
-         EXCEPTION_CONTINUE_SEARCH
-@@ -116,11 +189,79 @@ pub(crate) fn mark(page: usize) {
-     LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(page);
+             Ok(false) => {}
+             Err(err) => {
+                 if allows(access, fault_addr) {
+@@ -165,6 +236,44 @@ pub(crate) fn mark(page: usize) {
+     LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(page, LazyKind::PhysAway);
  }
  
-+/// Mark every 64 KiB page fully covered by `[start, start + len)` as lazily uncommitted.
-+/// `start` and `len` must be 64 KiB aligned.
-+pub(crate) fn mark_range(start: usize, len: usize) {
++/// Mark a single 64 KiB sparse-window backing page (`LazyKind::Backing`) as lazily uncommitted.
++pub(crate) fn mark_backing(page: usize) {
++    debug_assert!(page.is_multiple_of(PAGE));
++    install();
++    LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(page, LazyKind::Backing);
++}
++
++/// Mark every 64 KiB page fully covered by `[start, start + len)` as a lazily uncommitted sparse
++/// CPU backing page (`LazyKind::Backing`). `start` and `len` must be 64 KiB aligned.
++pub(crate) fn mark_backing_range(start: usize, len: usize) {
 +    if len < PAGE {
 +        return;
 +    }
@@ -919,7 +1067,7 @@ index dfe65941..fdaf41a9 100644
 +    let mut g = LAZY.write().unwrap_or_else(|e| e.into_inner());
 +    let mut page = start;
 +    while page < end {
-+        g.insert(page);
++        g.insert(page, LazyKind::Backing);
 +        match page.checked_add(PAGE) {
 +            Some(next) => page = next,
 +            None => break,
@@ -927,64 +1075,22 @@ index dfe65941..fdaf41a9 100644
 +    }
 +}
 +
- /// `page` is unmapped: true if it was never used (nothing to keep of it).
- pub(crate) fn unmark(page: usize) -> bool {
-     LAZY.write().unwrap_or_else(|e| e.into_inner()).remove(&page)
- }
- 
-+/// Unmark every 64 KiB page fully contained in `[start, start + len)`.
-+/// Returns the number of pages that were still uncommitted.
-+pub(crate) fn unmark_range(start: usize, len: usize) -> usize {
-+    if len < PAGE {
-+        return 0;
-+    }
-+    let Some(end) = start.checked_add(len) else { return 0 };
-+    let lo = start.next_multiple_of(PAGE);
-+    let hi = end & !(PAGE - 1);
-+    if lo >= hi {
-+        return 0;
-+    }
-+    {
-+        let g = LAZY.read().unwrap_or_else(|e| e.into_inner());
-+        if g.is_empty() || g.range(lo..hi).next().is_none() {
-+            return 0;
-+        }
-+    }
++/// Unmark a single 64 KiB page ONLY if it is a `LazyKind::Backing` entry (never `PhysAway`).
++pub(crate) fn unmark_backing(page: usize) -> bool {
 +    let mut g = LAZY.write().unwrap_or_else(|e| e.into_inner());
-+    let pages: Vec<usize> = g.range(lo..hi).copied().collect();
-+    for &page in &pages {
++    if g.get(&page) == Some(&LazyKind::Backing) {
 +        g.remove(&page);
++        true
++    } else {
++        false
 +    }
-+    pages.len()
 +}
 +
-+/// Unmark every 64 KiB lazy page overlapping `[start, start + len)` (used before eager
-+/// `VirtualAlloc(MEM_COMMIT)` or full `MEM_RELEASE` of a reservation).
-+pub(crate) fn unmark_overlapping(start: usize, len: usize) -> usize {
-+    if len == 0 {
-+        return 0;
-+    }
-+    let lo = start & !(PAGE - 1);
-+    let hi = start.saturating_add(len);
-+    {
-+        let g = LAZY.read().unwrap_or_else(|e| e.into_inner());
-+        if g.is_empty() || g.range(lo..hi).next().is_none() {
-+            return 0;
-+        }
-+    }
-+    let mut g = LAZY.write().unwrap_or_else(|e| e.into_inner());
-+    let pages: Vec<usize> = g.range(lo..hi).copied().collect();
-+    for &page in &pages {
-+        g.remove(&page);
-+    }
-+    pages.len()
-+}
-+
- /// Whether `page` (64 KiB aligned) is mapped and still not committed.
- pub(crate) fn is_marked(page: usize) -> bool {
-     LAZY.read().unwrap_or_else(|e| e.into_inner()).contains(&page)
-@@ -164,9 +305,19 @@ pub(crate) fn all_marked(start: usize, end: usize) -> bool {
-     cur >= end
+ /// A physical page mapped at `page` was freed by `FreeTitlePhysicalPages` and removed from
+ /// `AWAY.at`: keep any existing lazy mark (so reads still see zeros) while detaching its
+ /// `PhysAway` ownership so later backing decommits or normal commits can clean it up.
+@@ -424,9 +533,19 @@ pub(crate) unsafe fn commit_tracked_prot(start: usize, len: usize, protection: u
+     Ok(q)
  }
  
 -/// Number of 64 KiB physical pages currently mapped lazily (still uncommitted).
@@ -995,7 +1101,7 @@ index dfe65941..fdaf41a9 100644
 +    let g = LAZY.read().unwrap_or_else(|e| e.into_inner());
 +    let mut matching = 0usize;
 +    let mut other = 0usize;
-+    for &page in g.iter() {
++    for (&page, _) in g.iter() {
 +        if pred(page) {
 +            matching += 1;
 +        } else {
@@ -1006,10 +1112,11 @@ index dfe65941..fdaf41a9 100644
  }
  
  /// Coalesce sorted `PAGE`-aligned addresses into contiguous `(start, byte_len)` runs.
-@@ -394,14 +545,62 @@ mod tests {
+@@ -736,4 +855,50 @@ mod tests {
+             VirtualFree(r as *mut c_void, 0, MEM_RELEASE);
          }
      }
- 
++
 +    #[test]
 +    fn parse_sparse_cpu_env_honors_kill_switch_values() {
 +        assert!(parse_sparse_cpu_env(None));
@@ -1026,52 +1133,36 @@ index dfe65941..fdaf41a9 100644
 +    }
 +
 +    #[test]
-+    fn range_helpers_mark_unmark_and_query_boundaries() {
++    fn backing_range_helpers_respect_boundaries_and_phys_away_isolation() {
 +        unsafe {
 +            let r = VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
 +            assert_ne!(r, 0);
-+            mark_range(r, 4 * PAGE);
++            mark_backing_range(r, 4 * PAGE);
 +            assert!(all_marked(r, r + 4 * PAGE));
 +            assert!(all_marked(r + 0x100, r + 3 * PAGE + 0x200));
 +            assert!(any_marked(r + PAGE + 4, r + PAGE + 8));
 +            assert!(!all_marked(r, r + 5 * PAGE));
 +
-+            // Sub-64K unmark_range must not unmark a partially overlapped 64 KiB page.
-+            assert_eq!(unmark_range(r + 0x1000, PAGE - 0x1000), 0);
++            // Sub-64K unmark_backing_range must not unmark a partially overlapped 64 KiB page.
++            assert_eq!(unmark_backing_range(r + 0x1000, PAGE - 0x1000), 0);
 +            assert!(is_marked(r));
 +
-+            // Full 64 KiB unmark_range removes exactly pages 1 and 2.
-+            assert_eq!(unmark_range(r + PAGE, 2 * PAGE), 2);
++            // Full 64 KiB unmark_backing_range removes exactly pages 1 and 2.
++            assert_eq!(unmark_backing_range(r + PAGE, 2 * PAGE), 2);
 +            assert!(is_marked(r));
 +            assert!(!is_marked(r + PAGE));
 +            assert!(!is_marked(r + 2 * PAGE));
 +            assert!(is_marked(r + 3 * PAGE));
-+            assert!(!all_marked(r, r + 4 * PAGE));
-+            assert!(any_marked(r, r + 4 * PAGE));
-+            assert!(!any_marked(r + PAGE, r + 3 * PAGE));
 +
 +            let (in_r, _) = count_partition(|p| p >= r && p < r + 4 * PAGE);
 +            assert_eq!(in_r, 2);
 +
-+            // unmark_overlapping clears partially overlapped pages (page 0 and page 3).
 +            assert_eq!(unmark_overlapping(r + 0x100, 3 * PAGE), 2);
 +            assert!(!any_marked(r, r + 4 * PAGE));
 +            VirtualFree(r as *mut c_void, 0, MEM_RELEASE);
 +        }
 +    }
-+
-     #[test]
-     fn ensure_preserves_lazy_mark_and_returns_false_on_commit_failure() {
-         unsafe {
-             let r = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
-             assert_ne!(r, 0);
--            mark(r);
--            mark(r + PAGE);
--            mark(r + 2 * PAGE);
-+            mark_range(r, 3 * PAGE);
- 
-             // Simulate OOM on page 1 while pages 0 and 2 succeed.
-             let ok = ensure_with(r, 3 * PAGE, |run_start, run_len| {
+ }
 -- 
 2.48.1.windows.1
 
