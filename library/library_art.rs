@@ -216,6 +216,10 @@ impl CoverCache {
     pub fn get(&self, path: &Path) -> Option<&DibImage> {
         self.images.get(path).and_then(Option::as_ref)
     }
+
+    pub fn clear(&mut self) {
+        self.images.clear();
+    }
 }
 
 pub fn load_png_file(path: &Path, bg_rgb: (u8, u8, u8)) -> Result<DibImage, String> {

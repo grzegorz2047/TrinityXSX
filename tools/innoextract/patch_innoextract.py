@@ -561,6 +561,59 @@ public:
     assert old_chunk_loop in ec, "BOOST_FOREACH chunks loop not found in extract.cpp"
     ec = ec.replace(old_chunk_loop, parallel_chunk_loop, 1)
 
+    old_lang_entries = (
+        "\tif(o.list_languages) {\n"
+        "\t\tentries |= setup::info::Languages;\n"
+        "\t}"
+    )
+    new_lang_entries = (
+        "\tif(o.list_languages || !o.default_language.empty()) {\n"
+        "\t\tentries |= setup::info::Languages;\n"
+        "\t}"
+    )
+    assert old_lang_entries in ec, "list_languages entries block not found in extract.cpp"
+    ec = ec.replace(old_lang_entries, new_lang_entries, 1)
+
+    old_filter_call = "\tprocessed_entries processed = filter_entries(o, info);"
+    new_filter_call = (
+        "\textract_options resolved_o = o;\n"
+        "\tif(!o.default_language.empty() && !info.languages.empty()) {\n"
+        "\t\tstd::string chosen;\n"
+        "\t\tsize_t start = 0;\n"
+        "\t\twhile(start < o.default_language.size() && chosen.empty()) {\n"
+        "\t\t\tsize_t comma = o.default_language.find(',', start);\n"
+        "\t\t\tstd::string tok = (comma == std::string::npos)\n"
+        "\t\t\t\t? o.default_language.substr(start)\n"
+        "\t\t\t\t: o.default_language.substr(start, comma - start);\n"
+        "\t\t\tstart = (comma == std::string::npos) ? o.default_language.size() : (comma + 1);\n"
+        "\t\t\tif(tok.empty()) continue;\n"
+        "\t\t\tstd::string tok_low = boost::algorithm::to_lower_copy(tok);\n"
+        "\t\t\tBOOST_FOREACH(const setup::language_entry & lang, info.languages) {\n"
+        "\t\t\t\tif(boost::algorithm::to_lower_copy(lang.name) == tok_low) {\n"
+        "\t\t\t\t\tchosen = lang.name;\n"
+        "\t\t\t\t\tbreak;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t\tif(chosen.empty()) {\n"
+        "\t\t\t\tBOOST_FOREACH(const setup::language_entry & lang, info.languages) {\n"
+        "\t\t\t\t\tstd::string ln_low = boost::algorithm::to_lower_copy(lang.name);\n"
+        "\t\t\t\t\tif(ln_low.size() > tok_low.size() && ln_low.compare(0, tok_low.size(), tok_low) == 0\n"
+        "\t\t\t\t\t   && (ln_low[tok_low.size()] == '-' || ln_low[tok_low.size()] == '_')) {\n"
+        "\t\t\t\t\t\tchosen = lang.name;\n"
+        "\t\t\t\t\t\tbreak;\n"
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\tif(!chosen.empty()) {\n"
+        "\t\t\tresolved_o.default_language = chosen;\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\tprocessed_entries processed = filter_entries(resolved_o, info);"
+    )
+    assert old_filter_call in ec, "filter_entries(o, info) call not found in extract.cpp"
+    ec = ec.replace(old_filter_call, new_filter_call, 1)
+
     old_close_block = (
         "\t\t\t\t// Adjust file timestamps\n"
         "\t\t\t\tif(o.extract && o.preserve_file_times) {\n"

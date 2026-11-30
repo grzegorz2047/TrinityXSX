@@ -54,9 +54,10 @@ static void write_err(char *buf, size_t cap, const char *msg) {
     std::snprintf(buf, cap, "%s", msg);
 }
 
-extern "C" __declspec(dllexport) int __cdecl trinity_inno_extract_utf8(
+extern "C" __declspec(dllexport) int __cdecl trinity_inno_extract_utf8_lang(
     const char *setup_exe_utf8,
     const char *output_dir_utf8,
+    const char *default_lang_utf8,
     TrinityInnoProgressFn progress_cb,
     void *progress_ctx,
     char *err_buf,
@@ -98,6 +99,11 @@ extern "C" __declspec(dllexport) int __cdecl trinity_inno_extract_utf8(
         opts.filenames.set_expand(true);
         opts.filenames.set_lowercase(false);
         opts.collisions = OverwriteCollisions;
+        if (default_lang_utf8 && *default_lang_utf8) {
+            opts.default_language = default_lang_utf8;
+        } else {
+            opts.default_language = "en-US,en-GB,en,english";
+        }
         opts.output_dir = out_dir;
 
         process_file(installer, opts);
@@ -112,4 +118,22 @@ extern "C" __declspec(dllexport) int __cdecl trinity_inno_extract_utf8(
     g_progress_fn.store(nullptr, std::memory_order_release);
     g_progress_ctx.store(nullptr, std::memory_order_release);
     return rc;
+}
+
+extern "C" __declspec(dllexport) int __cdecl trinity_inno_extract_utf8(
+    const char *setup_exe_utf8,
+    const char *output_dir_utf8,
+    TrinityInnoProgressFn progress_cb,
+    void *progress_ctx,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    return trinity_inno_extract_utf8_lang(
+        setup_exe_utf8,
+        output_dir_utf8,
+        "en-US,en-GB,en,english",
+        progress_cb,
+        progress_ctx,
+        err_buf,
+        err_buf_len);
 }

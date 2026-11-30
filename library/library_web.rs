@@ -19,7 +19,11 @@ use crate::library;
 
 const PREFERRED_PORT: u16 = 8360;
 const MAX_LOG_FILE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SUMMARY_READ_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GAME_LOG_BYTES: usize = 256 * 1024;
+const MAX_GAME_LOG_FILES: usize = 3;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+const MAX_COVER_PNG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SAVE_ZIP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SAVE_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SAVE_FILES: usize = 4096;
@@ -320,8 +324,8 @@ fn handle_connection(
             );
         }
         ("GET", "/logs/tail") => {
-            let kind = params.iter().find(|(k, _)| k == "file").map(|(_, v)| v.as_str()).unwrap_or("session");
-            let text = read_log_tail(kind);
+            let kind = params.iter().find(|(k, _)| k == "file").map(|(_, v)| v.as_str()).unwrap_or("summary");
+            let text = read_log_tail(paths_file, kind);
             send_response(&mut stream, "200 OK", "text/plain; charset=utf-8", text.as_bytes(), None);
         }
         ("POST", "/clear-cache") => {
@@ -459,6 +463,22 @@ fn handle_connection(
                 }
             }
             if msg.is_empty() {
+                if let Some((_, remote_str)) = form.iter().find(|(k, _)| k == "remote") {
+                    let mode = library::RemoteInput::parse(remote_str);
+                    if let Err(e) = library::save_remote_input_setting(&library::runtime_profile_file(), mode) {
+                        msg = format!("Cannot save PC input setting: {e}");
+                    }
+                }
+            }
+            if msg.is_empty() {
+                if let Some((_, toasts_str)) = form.iter().find(|(k, _)| k == "toasts") {
+                    let enabled = !matches!(toasts_str.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off");
+                    if let Err(e) = library::save_toasts_setting(&library::runtime_profile_file(), enabled) {
+                        msg = format!("Cannot save notifications setting: {e}");
+                    }
+                }
+            }
+            if msg.is_empty() {
                 msg = match library::save_ui_settings(&ui_file, &ui) {
                     Ok(()) => {
                         dirty.store(true, Ordering::Release);
@@ -478,6 +498,75 @@ fn handle_connection(
                 };
             }
             send_redirect(&mut stream, &format!("/?msg={}", url_encode(&msg)));
+        }
+        ("POST", "/pc-controls") => {
+            let body_str = String::from_utf8_lossy(body);
+            let form = parse_query(&body_str);
+            let title = form.iter().find(|(k, _)| k == "title").map(|(_, v)| v.as_str()).unwrap_or("");
+            let mode_str = form.iter().find(|(k, _)| k == "mode").map(|(_, v)| v.as_str()).unwrap_or("auto");
+            let mode = crate::library_gog::PcInputMode::parse(mode_str);
+            let ui_file = library::ui_settings_file();
+            let mut ui = library::load_ui_settings(&ui_file);
+            let msg = if !is_safe_title_id(title) {
+                "Invalid game identifier.".into()
+            } else {
+                ui.set_pc_input_mode(title, mode);
+                match library::save_ui_settings(&ui_file, &ui) {
+                    Ok(()) => {
+                        dirty.store(true, Ordering::Release);
+                        format!("Saved PC Controls ({}) for {title}.", mode.code())
+                    }
+                    Err(e) => format!("Cannot save ui_settings.toml: {e}"),
+                }
+            };
+            send_redirect(&mut stream, &format!("/?msg={}", url_encode(&msg)));
+        }
+        ("POST", "/pc-diag") => {
+            let body_str = String::from_utf8_lossy(body);
+            let form = parse_query(&body_str);
+            let mode_str = form.iter().find(|(k, _)| k == "mode").map(|(_, v)| v.as_str()).unwrap_or("off");
+            let mode = crate::library_gog::PcDiagnosticMode::parse(mode_str);
+            let msg = match crate::library_gog::write_pc_diag_once(mode) {
+                Ok(()) => {
+                    dirty.store(true, Ordering::Release);
+                    if mode == crate::library_gog::PcDiagnosticMode::Off {
+                        "Cleared one-shot PC diagnostic trace (Off).".into()
+                    } else {
+                        format!(
+                            "Armed one-shot PC diagnostics ({}) for the next launch (resets automatically). Launch the game, reproduce the issue, then download trinityxsx-logs.zip.",
+                            mode.label_key()
+                        )
+                    }
+                }
+                Err(e) => format!("Cannot save diagnostic mode: {e}"),
+            };
+            send_redirect(&mut stream, &format!("/?msg={}", url_encode(&msg)));
+        }
+        ("POST", "/cover") => {
+            let title = params.iter().find(|(k, _)| k == "title").map(|(_, v)| v.as_str()).unwrap_or("");
+            let paths = library::read_paths(paths_file).unwrap_or_default();
+            let catalog = library::scan_paths(&paths);
+            if let Some(game) = catalog.games.iter().find(|g| g.identity == title) {
+                match save_uploaded_cover(&game.root_dir, body) {
+                    Ok(()) => {
+                        dirty.store(true, Ordering::Release);
+                        let msg = format!("Updated cover art for {} (cover.png).", game.name);
+                        send_response(&mut stream, "200 OK", "text/plain; charset=utf-8", msg.as_bytes(), None);
+                    }
+                    Err(e) => {
+                        let msg = format!("Cover upload failed: {e}");
+                        send_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "text/plain; charset=utf-8",
+                            msg.as_bytes(),
+                            None,
+                        );
+                    }
+                }
+            } else {
+                send_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", b"Game not found", None);
+            }
         }
         ("POST", "/config") => {
             let body_str = String::from_utf8_lossy(body);
@@ -555,7 +644,13 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     let mut parts = req_line.split_whitespace();
     let method = parts.next()?.to_owned();
     let target = parts.next()?.to_owned();
-    let max_body = if target.starts_with("/saves/restore") { MAX_SAVE_ZIP_BYTES } else { MAX_HTTP_BODY_BYTES };
+    let max_body = if target.starts_with("/saves/restore") {
+        MAX_SAVE_ZIP_BYTES
+    } else if target.starts_with("/cover") {
+        MAX_COVER_PNG_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
     let mut content_length = 0usize;
     let (mut session, mut origin, mut host, mut fetch_site) = (None, None, None, None);
     for line in lines {
@@ -782,10 +877,37 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
     if !notice.is_empty() {
         html.push_str(&format!("<div class=notice>{}</div>", html_escape(notice)));
     }
-    html.push_str(
-        "<div class=card><h2>Diagnostic Logs &amp; Live Viewer</h2><p class=muted>Downloads only logs and <code>xcl.toml</code> configs (never game files or saves).</p><a class=btn href='/logs.zip'>Download trinityxsx-logs.zip</a>\
+    let armed_diag = crate::library_gog::read_pc_diag_once();
+    let mut diag_opts = String::new();
+    for (m, lbl) in [
+        (crate::library_gog::PcDiagnosticMode::Off, "Off (normal play)"),
+        (crate::library_gog::PcDiagnosticMode::CrashTrace, "Next launch: Crash trace (+seh)"),
+        (crate::library_gog::PcDiagnosticMode::FileMemoryTrace, "Next launch: File & Memory trace"),
+        (crate::library_gog::PcDiagnosticMode::FullTrace, "Next launch: Full trace (+seh, file, memory)"),
+    ] {
+        let sel = if armed_diag == m { " selected" } else { "" };
+        diag_opts.push_str(&format!("<option value='{}'{sel}>{lbl}</option>", m.code()));
+    }
+    let diag_badge = if armed_diag != crate::library_gog::PcDiagnosticMode::Off {
+        format!(
+            "<div class=notice style='margin:10px 0 0'>One-shot diagnostic trace armed: <strong>{}</strong> (<code>{}</code>). Launch the game once, then download <code>trinityxsx-logs.zip</code>.</div>",
+            html_escape(armed_diag.label_key()),
+            html_escape(armed_diag.winedebug_value())
+        )
+    } else {
+        String::new()
+    };
+    html.push_str(&format!(
+        "<div class=card><h2>Diagnostic Logs &amp; One-Click Bug Report</h2><p class=muted>One click downloads an auto-triage summary, PS5 session logs, active profiles, and <code>xcl.toml</code> configs (never game files or saves).</p><a class=btn href='/logs.zip'>Download trinityxsx-logs.zip</a>\
+         <form method=POST action='/pc-diag' style='margin-top:12px;padding:10px;background:#142027;border:1px solid #35505b;border-radius:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center'>\
+         <label class=muted>Next PC Launch Trace:</label>\
+         <select name=mode style='padding:7px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{diag_opts}</select>\
+         <button class=btn style='background:#3b5d66;color:#eef7f8;font-size:0.88rem;padding:7px 12px' type=submit>Arm for 1 Launch</button>\
+         <span class=muted style='font-size:0.82rem'>Resets to Off automatically after one launch.</span>\
+         </form>{diag_badge}\
          <div style='margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center'>\
          <select id=logsel onchange='loadLog()' style='padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>\
+         <option value='summary'>Auto-Triage Diagnostic Summary</option>\
          <option value='session'>Latest PS5 session log</option>\
          <option value='xcl'>Latest game xcl.log</option>\
          <option value='startup'>Launcher startup.log</option>\
@@ -794,14 +916,17 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
          <button class=btn style='background:#274e48;color:#eef7f8;padding:8px 14px;font-size:0.9rem' type=button onclick='loadLog()'>Refresh</button>\
          <label class=muted><input type=checkbox id=logauto onchange='toggleAutoLog()'> Auto-refresh (3s)</label>\
          </div>\
-         <pre id=logbox style='margin:10px 0 0;padding:12px;background:#0e171d;border:1px solid #35505b;border-radius:6px;max-height:280px;overflow:auto;font-size:0.8rem;white-space:pre-wrap;word-break:break-word'>Click Refresh to view recent log lines...</pre></div>"
-    );
+         <pre id=logbox style='margin:10px 0 0;padding:12px;background:#0e171d;border:1px solid #35505b;border-radius:6px;max-height:320px;overflow:auto;font-size:0.8rem;white-space:pre-wrap;word-break:break-word'>Click Refresh to view Auto-Triage Diagnostic Summary or recent log lines...</pre></div>"
+    ));
 
-    // Offline Profile, Language & Frame Generation card
+    // Offline Profile, Language, Display & PC Input card
     let ui = library::load_ui_settings(&library::ui_settings_file());
     let profile_path = library::runtime_profile_file();
     let fg = library::read_framegen_setting(&profile_path);
     let show_fps = library::read_show_fps_setting(&profile_path);
+    let toasts = library::read_toasts_setting(&profile_path);
+    let remote = library::read_remote_input_setting(&profile_path);
+    let remote_status = library::read_remote_input_status().unwrap_or_default();
     let mut lang_opts = String::new();
     for l in crate::library_i18n::Lang::ALL {
         let sel = if l == ui.language { " selected" } else { "" };
@@ -827,9 +952,51 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
         if show_fps { " selected" } else { "" },
         if !show_fps { " selected" } else { "" }
     );
+    let toasts_opts = format!(
+        "<option value='true'{}>On (top-right notifications, applies live)</option><option value='false'{}>Off</option>",
+        if toasts { " selected" } else { "" },
+        if !toasts { " selected" } else { "" }
+    );
+    let mut remote_opts = String::new();
+    for (val, label) in [
+        (library::RemoteInput::Off, "Off (USB on the PS5 only)"),
+        (library::RemoteInput::Browser, "Web browser (PIN)"),
+        (library::RemoteInput::Both, "Web browser + txin-sender"),
+        (library::RemoteInput::Sender, "txin-sender program (UDP 9396)"),
+    ] {
+        let sel = if remote == val { " selected" } else { "" };
+        remote_opts.push_str(&format!("<option value='{}'{sel}>{label}</option>", val.code()));
+    }
+    let pc_km_box = if remote_status.is_capturing() {
+        let peer = if remote_status.peer.is_empty() { "LAN" } else { remote_status.peer.as_str() };
+        let src = if remote_status.source.is_empty() { "PC" } else { remote_status.source.as_str() };
+        format!(
+            "<div class=notice>PC Keyboard &amp; Mouse session active ({} · {}).</div>",
+            html_escape(peer),
+            html_escape(src)
+        )
+    } else if !remote_status.url.is_empty() && !remote_status.pin.is_empty() {
+        let url_esc = html_escape(&remote_status.url);
+        let pin_esc = html_escape(&remote_status.pin);
+        let udp_note = if remote_status.mode == "both" { " · UDP 9396 ready" } else { "" };
+        format!(
+            "<div style='margin:12px 0;padding:12px;background:#142027;border:1px solid #35505b;border-radius:8px;display:flex;gap:10px;flex-wrap:wrap;align-items:center'>\
+             <a class=btn style='font-size:0.9rem;padding:8px 14px' href='{url_esc}' target=_blank rel=noopener>Open PC Keyboard &amp; Mouse</a>\
+             <span class=muted>PIN: <strong style='color:#eef7f8'>{pin_esc}</strong>{udp_note}</span>\
+             <button class=btn style='background:#274e48;color:#eef7f8;font-size:0.85rem;padding:6px 12px' type=button onclick=\"copyPin('{pin_esc}',this)\">Copy PIN</button>\
+             </div>"
+        )
+    } else if remote_status.mode == "sender" && !remote_status.address.is_empty() {
+        format!(
+            "<p class=muted>txin-sender target: <code>{}</code> (UDP 9396)</p>",
+            html_escape(&remote_status.address)
+        )
+    } else {
+        String::new()
+    };
     let (cache_files, cache_bytes) = library::shader_cache_summary();
     html.push_str(&format!(
-        "<div class=card><h2>Profile, Language &amp; Display</h2><form method=POST action='/ui'><label class=muted>Language:</label><br><select name=lang style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{lang_opts}</select><br><br><label class=muted>Active offline profile:</label><br><select name=profile style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{prof_opts}</select><br><br><label class=muted>Or create a new gamertag (1-15 letters/digits):</label><br><input type=text name=new_profile maxlength=15 placeholder='Optional new gamertag'><br><br><label class=muted>Frame Generation (smoother motion, restart to apply):</label><br><select name=framegen style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{fg_opts}</select><br><br><label class=muted>FPS Counter (restart to apply):</label><br><select name=show_fps style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{fps_opts}</select><br><br><button class=btn type=submit>Save settings</button></form>\
+        "<div class=card><h2>Profile, Language, Display &amp; PC Input</h2>{pc_km_box}<form method=POST action='/ui'><label class=muted>Language:</label><br><select name=lang style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{lang_opts}</select><br><br><label class=muted>Active offline profile:</label><br><select name=profile style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{prof_opts}</select><br><br><label class=muted>Or create a new gamertag (1-15 letters/digits):</label><br><input type=text name=new_profile maxlength=15 placeholder='Optional new gamertag'><br><br><label class=muted>Frame Generation (smoother motion, restart to apply):</label><br><select name=framegen style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{fg_opts}</select><br><br><label class=muted>FPS Counter (restart to apply):</label><br><select name=show_fps style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{fps_opts}</select><br><br><label class=muted>PC keyboard &amp; mouse over LAN (applies live):</label><br><select name=remote style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{remote_opts}</select><br><br><label class=muted>In-game notifications (applies live):</label><br><select name=toasts style='width:100%;padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{toasts_opts}</select><br><br><button class=btn type=submit>Save settings</button></form>\
          <div style='margin-top:12px;display:flex;gap:10px;flex-wrap:wrap'>\
          <form method=POST action='/restart' onsubmit=\"return confirm('Restart TrinityXSX on PS5 now?')\"><button class=btn style='background:#f7c672;color:#0e171d;font-size:0.9rem;padding:8px 14px' type=submit>Restart TrinityXSX now</button></form>\
          <form method=POST action='/clear-cache' onsubmit=\"return confirm('Clear compiled shader cache? Games will recompile shaders on next launch.')\"><button class=btn style='background:#3b5d66;color:#eef7f8;font-size:0.9rem;padding:8px 14px' type=submit>Clear Shader Cache ({cache_files} files, {:.1} MiB)</button></form>\
@@ -844,12 +1011,52 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
         html_escape(&joined_paths)
     ));
 
-    // Per-game xcl.toml editors, presets & save backup/restore
-    html.push_str("<h2>Per-Game Configuration, Presets &amp; Saves</h2>");
+    // Per-game configuration, PC controls, cover art & save backup/restore
+    html.push_str("<h2>Per-Game Configuration, Covers &amp; Saves</h2>");
     if catalog.games.is_empty() {
-        html.push_str("<div class=card><p class=muted>No Xbox Series games detected yet.</p></div>");
+        html.push_str("<div class=card><p class=muted>No games detected yet.</p></div>");
     } else {
         for game in &catalog.games {
+            let active_exe = library::resolve_game_executable(game, &ui);
+            let pe_kind = crate::library_gog::detect_pe_kind(&active_exe);
+            let is_pc = !matches!(pe_kind, crate::library_gog::PeLaunchKind::XboxSeries);
+            let title_enc = url_encode(&game.identity);
+            let cover_box = format!(
+                "<div style='margin:10px 0;padding:10px;background:#142027;border-radius:8px'>\
+                 <span class=muted>Custom cover art (<code>cover.png</code>, max 4 MiB):</span><br>\
+                 <input type=file accept='.png,image/png' id='cv-{title_enc}' style='color:#b2c7cb;font-size:0.85rem;margin-top:6px'>\
+                 <button class=btn style='background:#3b5d66;color:#eef7f8;font-size:0.88rem;padding:7px 12px;margin-left:6px' type=button onclick=\"uploadCover('{title_enc}')\">Upload Cover (.png)</button>\
+                 </div>"
+            );
+            if is_pc {
+                let cur_mode = ui.pc_input_mode(&game.identity);
+                let mut pc_opts = String::new();
+                for (m, lbl) in [
+                    (crate::library_gog::PcInputMode::Auto, "Auto"),
+                    (crate::library_gog::PcInputMode::Gamepad, "Gamepad (XInput)"),
+                    (crate::library_gog::PcInputMode::MouseKeyboard, "Mouse + WASD (RTS / RPG)"),
+                    (crate::library_gog::PcInputMode::ArrowsAction, "Arrows + Action (Classic)"),
+                    (crate::library_gog::PcInputMode::FpsWasd, "FPS (WASD + Right Stick)"),
+                ] {
+                    let sel = if cur_mode == m { " selected" } else { "" };
+                    pc_opts.push_str(&format!("<option value='{}'{sel}>{lbl}</option>", m.code()));
+                }
+                html.push_str(&format!(
+                    "<div class=card><strong>{}</strong> <span class=muted>([{}] · {} · {})</span>\
+                     <form method=POST action='/pc-controls' style='margin:10px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center'>\
+                     <input type=hidden name=title value='{}'>\
+                     <label class=muted>PC Controls:</label>\
+                     <select name=mode style='padding:7px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{pc_opts}</select>\
+                     <button class=btn style='font-size:0.88rem;padding:7px 12px' type=submit>Save</button>\
+                     </form>{cover_box}</div>",
+                    html_escape(&game.name),
+                    html_escape(pe_kind.badge()),
+                    html_escape(&game.identity),
+                    html_escape(&game.folder),
+                    html_escape(&game.identity),
+                ));
+                continue;
+            }
             let (cfg, has_file) = library::load_game_config(game);
             let toml_text = toml::to_string_pretty(&cfg).unwrap_or_default();
             let (save_files, save_bytes) = library::saves_summary(game);
@@ -866,7 +1073,6 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
                     html_escape(p.label),
                 ));
             }
-            let title_enc = url_encode(&game.identity);
             html.push_str(&format!(
                 "<div class=card><strong>{}</strong> <span class=muted>({} · TitleId {} · {} · {} · Saves: {} files, {:.1} MiB{})</span>\
                  <div style='margin:10px 0'><span class=muted>Quick presets:</span><br>{preset_btns}</div>\
@@ -875,7 +1081,7 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
                  <a class=btn style='font-size:0.88rem;padding:7px 12px;margin:6px 8px 6px 0' href='/saves.zip?title={title_enc}'>Backup Saves (.zip)</a>\
                  <input type=file accept='.zip' id='zf-{title_enc}' style='color:#b2c7cb;font-size:0.85rem'>\
                  <button class=btn style='background:#3b5d66;color:#eef7f8;font-size:0.88rem;padding:7px 12px;margin-left:6px' type=button onclick=\"restoreSave('{title_enc}')\">Restore Saves (.zip)</button>\
-                 </div>\
+                 </div>{cover_box}\
                  <form method=POST action='/config'><input type=hidden name=title value='{}'><textarea name=toml rows=11>{}</textarea><br><br><button class=btn type=submit>Save xcl.toml</button></form></div>",
                 html_escape(&game.name),
                 html_escape(&game.identity),
@@ -891,9 +1097,21 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
         }
     }
     html.push_str(
-        "<script>let logTimer=null;async function loadLog(){const sel=document.getElementById('logsel');const box=document.getElementById('logbox');if(!sel||!box)return;try{const r=await fetch('/logs/tail?file='+encodeURIComponent(sel.value));if(r.status===401||r.status===403||r.status===429){if(logTimer){clearInterval(logTimer);logTimer=null;}const cb=document.getElementById('logauto');if(cb)cb.checked=false;box.textContent='TrinityXSX restarted with a new PIN (or is locked). Scan the QR code on your TV again.';return;}box.textContent=await r.text();box.scrollTop=box.scrollHeight;}catch(e){box.textContent='Error loading log: '+e;}}function toggleAutoLog(){const cb=document.getElementById('logauto');if(logTimer){clearInterval(logTimer);logTimer=null;}if(cb&&cb.checked){loadLog();logTimer=setInterval(loadLog,3000);}}async function restoreSave(t){const inp=document.getElementById('zf-'+t);if(!inp||!inp.files||!inp.files[0]){alert('Choose a .zip backup file first.');return;}if(!confirm('Restore saves for '+decodeURIComponent(t)+'? Existing saves will be backed up to pls.before-restore.'))return;const r=await fetch('/saves/restore?title='+t,{method:'POST',body:await inp.files[0].arrayBuffer()});if(r.status===401||r.status===403||r.status===429){alert('TrinityXSX restarted with a new PIN (or is locked). Scan the QR code on your TV again.');return;}const txt=await r.text();window.location='/?msg='+encodeURIComponent(txt);}</script></body></html>"
+        "<script>let logTimer=null;async function loadLog(){const sel=document.getElementById('logsel');const box=document.getElementById('logbox');if(!sel||!box)return;try{const r=await fetch('/logs/tail?file='+encodeURIComponent(sel.value));if(r.status===401||r.status===403||r.status===429){if(logTimer){clearInterval(logTimer);logTimer=null;}const cb=document.getElementById('logauto');if(cb)cb.checked=false;box.textContent='TrinityXSX restarted with a new PIN (or is locked). Scan the QR code on your TV again.';return;}box.textContent=await r.text();box.scrollTop=box.scrollHeight;}catch(e){box.textContent='Error loading log: '+e;}}function toggleAutoLog(){const cb=document.getElementById('logauto');if(logTimer){clearInterval(logTimer);logTimer=null;}if(cb&&cb.checked){loadLog();logTimer=setInterval(loadLog,3000);}}function copyPin(p,btn){if(navigator.clipboard){navigator.clipboard.writeText(p).then(()=>{const old=btn.textContent;btn.textContent='Copied!';setTimeout(()=>btn.textContent=old,1500);}).catch(()=>{});}}async function uploadCover(t){const inp=document.getElementById('cv-'+t);if(!inp||!inp.files||!inp.files[0]){alert('Choose a .png image first.');return;}const r=await fetch('/cover?title='+t,{method:'POST',body:await inp.files[0].arrayBuffer()});if(r.status===401||r.status===403||r.status===429){alert('TrinityXSX restarted with a new PIN (or is locked). Scan the QR code on your TV again.');return;}const txt=await r.text();window.location='/?msg='+encodeURIComponent(txt);}async function restoreSave(t){const inp=document.getElementById('zf-'+t);if(!inp||!inp.files||!inp.files[0]){alert('Choose a .zip backup file first.');return;}if(!confirm('Restore saves for '+decodeURIComponent(t)+'? Existing saves will be backed up to pls.before-restore.'))return;const r=await fetch('/saves/restore?title='+t,{method:'POST',body:await inp.files[0].arrayBuffer()});if(r.status===401||r.status===403||r.status===429){alert('TrinityXSX restarted with a new PIN (or is locked). Scan the QR code on your TV again.');return;}const txt=await r.text();window.location='/?msg='+encodeURIComponent(txt);}</script></body></html>"
     );
     html
+}
+
+fn save_uploaded_cover(game_dir: &Path, png_bytes: &[u8]) -> Result<(), String> {
+    if png_bytes.is_empty() {
+        return Err("empty image".into());
+    }
+    if png_bytes.len() > MAX_COVER_PNG_BYTES {
+        return Err("image exceeds 4 MiB limit".into());
+    }
+    crate::library_art::decode_png(png_bytes, (24, 37, 44)).map_err(|e| format!("invalid PNG image: {e}"))?;
+    let target = game_dir.join("cover.png");
+    fs::write(&target, png_bytes).map_err(|e| format!("cannot write cover.png: {e}"))
 }
 
 fn read_tail_file(path: &Path, max_bytes: usize) -> Option<String> {
@@ -902,7 +1120,36 @@ fn read_tail_file(path: &Path, max_bytes: usize) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
-fn read_log_tail(kind: &str) -> String {
+fn session_log_index(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("session-")?.strip_suffix(".log")?;
+    rest.parse::<u64>().ok()
+}
+
+fn list_session_logs(ps5_root: &Path) -> Vec<PathBuf> {
+    let mut logs: Vec<PathBuf> = fs::read_dir(ps5_root.join("logs"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("session-") && n.ends_with(".log"))
+        })
+        .collect();
+    logs.sort_by(|a, b| {
+        session_log_index(a).cmp(&session_log_index(b)).then_with(|| a.file_name().cmp(&b.file_name()))
+    });
+    logs
+}
+
+fn read_log_tail(paths_file: &Path, kind: &str) -> String {
+    if kind == "summary" {
+        return build_diagnostic_summary(paths_file);
+    }
     const TAIL_BYTES: usize = 16 * 1024;
     let ps5_root = Path::new("Z:\\data\\homebrew\\PPSA83601");
     let candidate: Option<PathBuf> = match kind {
@@ -919,19 +1166,7 @@ fn read_log_tail(kind: &str) -> String {
                 .filter(|p| p.is_file())
                 .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
         }
-        _ => fs::read_dir(ps5_root.join("logs"))
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("session-") && n.ends_with(".log"))
-            })
-            .max(),
+        _ => list_session_logs(ps5_root).into_iter().last(),
     };
     match candidate {
         Some(path) => match read_tail_file(&path, TAIL_BYTES) {
@@ -940,6 +1175,440 @@ fn read_log_tail(kind: &str) -> String {
         },
         None => "No matching log file found yet.".into(),
     }
+}
+
+#[derive(Default)]
+struct ProfileMeta {
+    name: String,
+    executable: String,
+    working_directory: String,
+    architecture: String,
+    graphics: String,
+    winedebug: String,
+}
+
+fn parse_profile_summary(text: &str) -> ProfileMeta {
+    let mut meta = ProfileMeta::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let val = v.trim();
+        match k.trim().to_ascii_lowercase().as_str() {
+            "name" => meta.name = val.to_owned(),
+            "executable" => meta.executable = val.to_owned(),
+            "working_directory" => meta.working_directory = val.to_owned(),
+            "architecture" => meta.architecture = val.to_owned(),
+            "graphics" => meta.graphics = val.to_owned(),
+            "winedebug" => meta.winedebug = val.to_owned(),
+            _ => {}
+        }
+    }
+    meta
+}
+
+/// Convert a Windows path from `trinityxsx-pc-game.profile` (`D:\...`, `E:\...`, `F:\...`,
+/// legacy `C:\ext1\...`, or `Z:\...`) back to a Wine/PS5 `Z:\...` path readable by `std::fs`.
+fn resolve_profile_win_path_to_host(win_path: &str) -> Option<PathBuf> {
+    let trimmed = win_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm = trimmed.replace('/', "\\");
+    let low = norm.to_ascii_lowercase();
+    const MAP: &[(&str, &str)] = &[
+        ("d:\\", "Z:\\mnt\\ext1\\"),
+        ("e:\\", "Z:\\mnt\\usb0\\"),
+        ("f:\\", "Z:\\data\\"),
+        ("c:\\ext1\\", "Z:\\mnt\\ext1\\"),
+        ("c:\\usb0\\", "Z:\\mnt\\usb0\\"),
+        ("c:\\data\\", "Z:\\data\\"),
+    ];
+    for &(from, to) in MAP {
+        if low.starts_with(from) {
+            return Some(PathBuf::from(format!("{to}{}", &norm[from.len()..])));
+        }
+    }
+    if low.starts_with("z:\\") {
+        return Some(PathBuf::from(norm));
+    }
+    None
+}
+
+fn collect_recent_game_logs(game_dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let Ok(rd) = fs::read_dir(game_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if low.contains("save") || low.contains("password") || low.contains("token") || low.contains("auth") {
+            continue;
+        }
+        let is_diag = low.ends_with(".log")
+            || (low.ends_with(".txt")
+                && (low.contains("crash")
+                    || low.contains("error")
+                    || low.contains("fatal")
+                    || low.contains("exception")));
+        if !is_diag {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let len = meta.len() as usize;
+        if len == 0 || len > MAX_GAME_LOG_BYTES {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        candidates.push((mtime, name.to_owned(), path));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = Vec::new();
+    for (_, name, path) in candidates.into_iter().take(MAX_GAME_LOG_FILES) {
+        if let Ok(bytes) = fs::read(&path) {
+            out.push((format!("game-logs/{name}"), bytes));
+        }
+    }
+    out
+}
+
+fn read_text_for_summary(path: &Path) -> Option<(String, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let total_len = meta.len();
+    let mut file = fs::File::open(path).ok()?;
+    if (total_len as usize) <= MAX_SUMMARY_READ_BYTES {
+        let mut buf = Vec::with_capacity(total_len as usize);
+        file.read_to_end(&mut buf).ok()?;
+        return Some((String::from_utf8_lossy(&buf).into_owned(), total_len));
+    }
+    use std::io::{Seek, SeekFrom};
+    let half = MAX_SUMMARY_READ_BYTES / 2;
+    let mut head = vec![0u8; half];
+    let n_head = file.read(&mut head).ok()?;
+    head.truncate(n_head);
+    file.seek(SeekFrom::End(-(half as i64))).ok()?;
+    let mut tail = Vec::with_capacity(half);
+    file.read_to_end(&mut tail).ok()?;
+    let mut combined = String::from_utf8_lossy(&head).into_owned();
+    combined.push_str("\n...[middle omitted for summary]...\n");
+    combined.push_str(&String::from_utf8_lossy(&tail));
+    Some((combined, total_len))
+}
+
+fn extract_metric_u64(line: &str, key: &str) -> Option<u64> {
+    let idx = line.find(key)?;
+    let rest = &line[idx + key.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+fn push_unique_capped(dst: &mut Vec<String>, line: &str, limit: usize) {
+    if dst.len() >= limit {
+        return;
+    }
+    let clean: String = line.trim().chars().take(180).collect();
+    if clean.is_empty() || dst.iter().any(|existing| existing == &clean) {
+        return;
+    }
+    dst.push(clean);
+}
+
+#[derive(Debug, Default, Clone)]
+struct SessionSummary {
+    is_library_session: bool,
+    peak_dmem_mb: Option<u64>,
+    max_dmem_failures: u64,
+    min_flexible_free_mb: Option<u64>,
+    peak_mmap_count: Option<u64>,
+    vk_shown_max: Option<u64>,
+    parked_fd_count: usize,
+    saw_crashpad: bool,
+    saw_seh_trace: bool,
+    saw_file_warn: bool,
+    saw_virtual_warn: bool,
+    drive_letter_mismatch: bool,
+    crash_lines: Vec<String>,
+    file_mem_warns: Vec<String>,
+    err_lines: Vec<String>,
+}
+
+fn summarize_session_log(text: &str) -> SessionSummary {
+    let mut s = SessionSummary::default();
+    let mut saw_library_marker = false;
+    let mut saw_game_marker = false;
+    let mut saw_drive_c_mount = false;
+    let mut saw_canonical_drive_miss = false;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if low.contains("trinityxsx-library") || low.contains("xcl-library.exe") {
+            saw_library_marker = true;
+        }
+        if low.contains("trinityxsx-pc-game") || low.contains("pc_launch.flag") {
+            saw_game_marker = true;
+        }
+        if low.contains("c:\\ext1\\") || low.contains("c:\\usb0\\") || low.contains("c:\\data\\") {
+            saw_drive_c_mount = true;
+        }
+
+        if let Some(v) = extract_metric_u64(&low, "dmem=") {
+            s.peak_dmem_mb = Some(s.peak_dmem_mb.map_or(v, |cur| cur.max(v)));
+        }
+        if let Some(v) = extract_metric_u64(&low, "dmem_failures=") {
+            s.max_dmem_failures = s.max_dmem_failures.max(v);
+        }
+        if let Some(v) = extract_metric_u64(&low, "flexible_free=") {
+            s.min_flexible_free_mb = Some(s.min_flexible_free_mb.map_or(v, |cur| cur.min(v)));
+        }
+        if let Some(v) = extract_metric_u64(&low, "mmap=") {
+            s.peak_mmap_count = Some(s.peak_mmap_count.map_or(v, |cur| cur.max(v)));
+        }
+        if let Some(v) = extract_metric_u64(&low, "vk_shown=") {
+            s.vk_shown_max = Some(s.vk_shown_max.map_or(v, |cur| cur.max(v)));
+        }
+
+        if low.contains("parked regular-file") || low.contains("emfile") || low.contains("too many open files") {
+            s.parked_fd_count += 1;
+        }
+        if low.contains("crashpad") || low.contains("minidump") || low.contains("writedump") {
+            s.saw_crashpad = true;
+            push_unique_capped(&mut s.crash_lines, line, 10);
+        }
+        if low.contains("trace:seh:") || low.contains("exception code=") || low.contains("raise (") {
+            s.saw_seh_trace = true;
+        }
+        if low.contains("warn:file:") {
+            s.saw_file_warn = true;
+        }
+        if low.contains("warn:virtual:") {
+            s.saw_virtual_warn = true;
+        }
+
+        if low.contains("raise (")
+            || low.contains("exception code=")
+            || low.contains("name=.?av")
+            || low.contains("unhandled exception")
+            || low.contains("page fault")
+            || low.contains("sigsegv")
+            || low.contains("sigabrt")
+            || low.contains("assertion failed")
+        {
+            push_unique_capped(&mut s.crash_lines, line, 10);
+        }
+
+        if low.contains("warn:file:")
+            || low.contains("warn:virtual:")
+            || low.contains("c000003a")
+            || low.contains("c0000034")
+            || low.contains("object_path_not_found")
+            || low.contains("status_no_memory")
+        {
+            if (low.contains("d:\\") || low.contains("e:\\") || low.contains("f:\\"))
+                && (low.contains("not found")
+                    || low.contains("c000003a")
+                    || low.contains("c0000034")
+                    || low.contains("warn:file:"))
+            {
+                saw_canonical_drive_miss = true;
+            }
+            push_unique_capped(&mut s.file_mem_warns, line, 10);
+        }
+
+        if low.contains("err:") || low.contains("[error]") || low.contains("fatal:") {
+            push_unique_capped(&mut s.err_lines, line, 15);
+        }
+    }
+
+    s.is_library_session = saw_library_marker && !saw_game_marker;
+    s.drive_letter_mismatch = saw_drive_c_mount && saw_canonical_drive_miss;
+    s
+}
+
+pub fn build_diagnostic_summary(paths_file: &Path) -> String {
+    let mut out = String::new();
+    let ps5_root = Path::new("Z:\\data\\homebrew\\PPSA83601");
+    out.push_str("=== TrinityXSX Auto-Triage Diagnostic Summary ===\n");
+    out.push_str(&format!("Version: {}\n", library::TRINITYXSX_VERSION));
+    if let Ok(build_json) = fs::read_to_string(ps5_root.join("TRINITYXSX-BUILD.json")) {
+        let single = build_json.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        if !single.is_empty() {
+            out.push_str(&format!("Build: {}\n", single.chars().take(240).collect::<String>()));
+        }
+    }
+    let storage = library::storage_space_summary();
+    if !storage.is_empty() {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        out.push_str("Storage:\n");
+        for vol in storage {
+            out.push_str(&format!(
+                "  - {}: {:.2} GiB free / {:.2} GiB total\n",
+                vol.label,
+                (vol.free_bytes as f64) / gib,
+                (vol.total_bytes as f64) / gib
+            ));
+        }
+    }
+    if let Some(paths) = library::read_paths(paths_file) {
+        out.push_str(&format!("Configured game folders ({}): {}\n", paths.len(), paths.join(", ")));
+    }
+
+    let armed = crate::library_gog::read_pc_diag_once();
+    out.push_str(&format!("Next PC Launch Diagnostics armed: {} ({})\n", armed.code(), armed.winedebug_value()));
+
+    let pc_profile_path = ps5_root.join("profiles").join("trinityxsx-pc-game.profile");
+    let mut pc_profile_winedebug = String::new();
+    if let Ok(prof_text) = fs::read_to_string(&pc_profile_path) {
+        let meta = parse_profile_summary(&prof_text);
+        pc_profile_winedebug = meta.winedebug.clone();
+        out.push_str("\n--- Last PC/GOG Handoff Profile ---\n");
+        if !meta.name.is_empty() {
+            out.push_str(&format!("Name: {}\n", meta.name));
+        }
+        if !meta.executable.is_empty() {
+            out.push_str(&format!("Executable: {}\n", meta.executable));
+        }
+        if !meta.working_directory.is_empty() {
+            out.push_str(&format!("Working Dir: {}\n", meta.working_directory));
+        }
+        if !meta.architecture.is_empty() || !meta.graphics.is_empty() {
+            out.push_str(&format!("Runtime: {} / {}\n", meta.architecture, meta.graphics));
+        }
+        if !meta.winedebug.is_empty() {
+            out.push_str(&format!("WINEDEBUG: {}\n", meta.winedebug));
+        }
+    }
+
+    for fname in ["last_exit.txt", "active_launch.txt"] {
+        let p = library::storage_root_dir().join(fname);
+        if let Ok(txt) = fs::read_to_string(&p) {
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                out.push_str(&format!("\n--- {fname} ---\n{trimmed}\n"));
+            }
+        }
+    }
+
+    let dos_symlinks = ps5_root.join("prefix").join("dosdevices").join(".pw-symlinks");
+    if let Ok(txt) = fs::read_to_string(&dos_symlinks) {
+        let compact = txt.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+        if !compact.is_empty() {
+            out.push_str(&format!("\nPrefix DOS drives: {compact}\n"));
+        }
+    }
+
+    // Analyze the most recent non-library session log (scanning newest-first), falling back
+    // to the newest session log overall if only library sessions exist.
+    let session_logs = list_session_logs(ps5_root);
+    let mut chosen: Option<(PathBuf, u64, SessionSummary)> = None;
+    let mut fallback: Option<(PathBuf, u64, SessionSummary)> = None;
+    for path in session_logs.iter().rev().take(6) {
+        let Some((text, size)) = read_text_for_summary(path) else { continue };
+        let summary = summarize_session_log(&text);
+        if fallback.is_none() {
+            fallback = Some((path.clone(), size, summary.clone()));
+        }
+        if !summary.is_library_session {
+            chosen = Some((path.clone(), size, summary));
+            break;
+        }
+    }
+    if let Some((path, size, s)) = chosen.or(fallback) {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("session.log");
+        out.push_str(&format!("\n--- Analyzed Session Log: {name} ({:.1} KiB) ---\n", (size as f64) / 1024.0));
+        let mut metrics = Vec::new();
+        if let Some(v) = s.peak_dmem_mb {
+            metrics.push(format!("peak dmem={v} MB"));
+        }
+        if s.max_dmem_failures > 0 {
+            metrics.push(format!("dmem_failures={}", s.max_dmem_failures));
+        }
+        if let Some(v) = s.min_flexible_free_mb {
+            metrics.push(format!("min flexible_free={v} MB"));
+        }
+        if let Some(v) = s.peak_mmap_count {
+            metrics.push(format!("peak mmap={v}"));
+        }
+        if let Some(v) = s.vk_shown_max {
+            metrics.push(format!("vk_shown={v}"));
+        }
+        if s.parked_fd_count > 0 {
+            metrics.push(format!("fd-pressure hits={}", s.parked_fd_count));
+        }
+        if !metrics.is_empty() {
+            out.push_str(&format!("Telemetry: {}\n", metrics.join(" | ")));
+        }
+        out.push_str(&format!(
+            "Trace coverage: seh={} | warn:file={} | warn:virtual={}\n",
+            s.saw_seh_trace, s.saw_file_warn, s.saw_virtual_warn
+        ));
+
+        let mut hints = Vec::new();
+        if s.drive_letter_mismatch {
+            hints.push("Drive-letter mismatch detected (C:\\ext1 vs canonical D:/E:/F:). Update TrinityXSX to use canonical D:/E:/F: drive handoff.");
+        }
+        if s.max_dmem_failures > 0 {
+            hints.push("PS5 direct memory allocation failed (dmem_failures > 0): game hit UMA/VRAM pressure.");
+        }
+        if s.parked_fd_count > 0 {
+            hints.push("File descriptor pressure detected (parked regular-file / EMFILE).");
+        }
+        if s.saw_crashpad || !s.crash_lines.is_empty() {
+            hints.push("Crash / unhandled exception signature detected (see Crash Signals below).");
+            if !s.saw_seh_trace || !s.saw_file_warn {
+                hints.push("For deeper root-cause details, arm 'Next Launch Diagnostics -> Full trace' for 1 launch, reproduce once, and re-download trinityxsx-logs.zip.");
+            }
+        } else if pc_profile_winedebug == "err+all" && s.err_lines.is_empty() {
+            hints.push("No crash trace captured with default winedebug=err+all. If the game exited unexpectedly, arm 'Next Launch Diagnostics -> Full trace' for 1 launch and reproduce.");
+        }
+        if !hints.is_empty() {
+            out.push_str("\nAutomated Findings & Next Steps:\n");
+            for h in hints {
+                out.push_str(&format!("  * {h}\n"));
+            }
+        }
+        if !s.crash_lines.is_empty() {
+            out.push_str("\nCrash / Exception Signals:\n");
+            for l in &s.crash_lines {
+                out.push_str(&format!("  {l}\n"));
+            }
+        }
+        if !s.file_mem_warns.is_empty() {
+            out.push_str("\nNotable File / Memory Warnings:\n");
+            for l in &s.file_mem_warns {
+                out.push_str(&format!("  {l}\n"));
+            }
+        }
+        if !s.err_lines.is_empty() {
+            out.push_str("\nUnique Wine/Runner Errors:\n");
+            for l in &s.err_lines {
+                out.push_str(&format!("  {l}\n"));
+            }
+        }
+    } else {
+        out.push_str("\nNo PS5 session-*.log files found yet.\n");
+    }
+
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,6 +1705,8 @@ fn read_capped(path: &Path) -> Option<Vec<u8>> {
 
 pub fn build_logs_zip(paths_file: &Path) -> Vec<u8> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    files.push(("report-summary.txt".into(), build_diagnostic_summary(paths_file).into_bytes()));
+
     let mut add = |arc: String, path: &Path| {
         if let Some(bytes) = read_capped(path) {
             files.push((arc, bytes));
@@ -1043,6 +1714,11 @@ pub fn build_logs_zip(paths_file: &Path) -> Vec<u8> {
     };
 
     add("game_paths.txt".into(), paths_file);
+    let storage_root = library::storage_root_dir();
+    for state_name in ["last_exit.txt", "active_launch.txt", "pc_diag_once.txt"] {
+        add(state_name.into(), &storage_root.join(state_name));
+    }
+
     let ps5_root = Path::new("Z:\\data\\homebrew\\PPSA83601");
     if ps5_root.is_dir() {
         add("startup.log".into(), &ps5_root.join("startup.log"));
@@ -1051,22 +1727,16 @@ pub fn build_logs_zip(paths_file: &Path) -> Vec<u8> {
         add("hud_stats.txt".into(), &ps5_root.join("hud_stats.txt"));
         add("TRINITYXSX-BUILD.json".into(), &ps5_root.join("TRINITYXSX-BUILD.json"));
         add("logs/next.txt".into(), &ps5_root.join("logs/next.txt"));
-        if let Ok(rd) = fs::read_dir(ps5_root.join("logs")) {
-            let mut logs: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("session-") && n.ends_with(".log"))
-                })
-                .collect();
-            logs.sort();
-            for p in logs {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    add(format!("logs/{name}"), &p);
-                }
+        add("profiles/profiles.lst".into(), &ps5_root.join("profiles/profiles.lst"));
+        add("profiles/trinityxsx-library.profile".into(), &ps5_root.join("profiles/trinityxsx-library.profile"));
+        let pc_profile = ps5_root.join("profiles/trinityxsx-pc-game.profile");
+        add("profiles/trinityxsx-pc-game.profile".into(), &pc_profile);
+        add("prefix/dosdevices-symlinks.txt".into(), &ps5_root.join("prefix/dosdevices/.pw-symlinks"));
+        add("prefix/drive_c-symlinks.txt".into(), &ps5_root.join("prefix/drive_c/.pw-symlinks"));
+
+        for p in list_session_logs(ps5_root) {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                add(format!("logs/{name}"), &p);
             }
         }
     }
@@ -1087,9 +1757,18 @@ pub fn build_logs_zip(paths_file: &Path) -> Vec<u8> {
         }
     }
 
-    if files.is_empty() {
-        files.push(("README.txt".into(), b"No TrinityXSX diagnostic logs found yet.\n".to_vec()));
+    // Attach up to 3 small recent log/crash text files from the last launched PC game's folder.
+    let pc_profile = ps5_root.join("profiles/trinityxsx-pc-game.profile");
+    if let Ok(prof_text) = fs::read_to_string(&pc_profile) {
+        let meta = parse_profile_summary(&prof_text);
+        let game_dir = resolve_profile_win_path_to_host(&meta.executable)
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| resolve_profile_win_path_to_host(&meta.working_directory));
+        if let Some(dir) = game_dir {
+            files.extend(collect_recent_game_logs(&dir));
+        }
     }
+
     build_zip(&files)
 }
 
@@ -1497,5 +2176,97 @@ mod tests {
         assert!(is_safe_title_id("Microsoft.MinecraftBeta"));
         assert!(!is_safe_title_id("../escape"));
         assert!(!is_safe_title_id("a/b"));
+    }
+
+    #[test]
+    fn save_uploaded_cover_rejects_non_png_and_accepts_valid_png() {
+        let dir = std::env::temp_dir().join(format!("txsx-cover-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(save_uploaded_cover(&dir, b"not a png").is_err());
+        assert!(!dir.join("cover.png").exists());
+
+        // Minimal valid 1x1 RGBA PNG
+        const PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+            0x0d, b'I', b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff,
+            0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+        save_uploaded_cover(&dir, PNG_1X1).unwrap();
+        assert_eq!(fs::read(dir.join("cover.png")).unwrap(), PNG_1X1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summarize_session_log_detects_telemetry_exceptions_and_drive_mismatch() {
+        let log = "\
+Launching profile trinityxsx-pc-game executable=C:\\ext1\\xboxseries\\demo\\bin\\game.exe\n\
+[pw-mem] dmem=4820MB dmem_failures=2 flexible_free=2400MB mmap=95000 vk_shown=12\n\
+[pw-mem] dmem=5120MB dmem_failures=3 flexible_free=1980MB mmap=119600 vk_shown=42\n\
+0024:warn:file:CreateFileW L\"D:\\\\xboxseries\\\\demo\\\\Data\\\\Scripts\\\\init.dat\" not found (c000003a)\n\
+0024:trace:seh:raise (code=e06d7363) name=.?AVEngineException@@\n\
+0024:err:module:import_dll Library missing.dll not found\n\
+crashpad: WriteDump completed\n";
+        let s = summarize_session_log(log);
+        assert!(!s.is_library_session);
+        assert_eq!(s.peak_dmem_mb, Some(5120));
+        assert_eq!(s.max_dmem_failures, 3);
+        assert_eq!(s.min_flexible_free_mb, Some(1980));
+        assert_eq!(s.peak_mmap_count, Some(119600));
+        assert_eq!(s.vk_shown_max, Some(42));
+        assert!(s.saw_crashpad);
+        assert!(s.saw_seh_trace);
+        assert!(s.saw_file_warn);
+        assert!(s.drive_letter_mismatch);
+        assert!(!s.crash_lines.is_empty());
+        assert!(!s.file_mem_warns.is_empty());
+        assert!(!s.err_lines.is_empty());
+
+        let lib_log = "Launching trinityxsx-library (xcl-library.exe)\n[pw-mem] dmem=300MB\n";
+        assert!(summarize_session_log(lib_log).is_library_session);
+    }
+
+    #[test]
+    fn resolve_profile_win_path_and_collect_recent_game_logs() {
+        assert_eq!(
+            resolve_profile_win_path_to_host("D:\\xboxseries\\demo\\bin\\game.exe"),
+            Some(PathBuf::from("Z:\\mnt\\ext1\\xboxseries\\demo\\bin\\game.exe"))
+        );
+        assert_eq!(
+            resolve_profile_win_path_to_host("E:\\xboxseries\\demo\\game.exe"),
+            Some(PathBuf::from("Z:\\mnt\\usb0\\xboxseries\\demo\\game.exe"))
+        );
+        assert_eq!(
+            resolve_profile_win_path_to_host("F:\\xboxseries\\demo\\game.exe"),
+            Some(PathBuf::from("Z:\\data\\xboxseries\\demo\\game.exe"))
+        );
+        assert_eq!(
+            resolve_profile_win_path_to_host("C:\\ext1\\xboxseries\\demo\\game.exe"),
+            Some(PathBuf::from("Z:\\mnt\\ext1\\xboxseries\\demo\\game.exe"))
+        );
+
+        let dir = std::env::temp_dir().join(format!("txsx-gamelogs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("engine.log"), b"ok log").unwrap();
+        fs::write(dir.join("crash_report.txt"), b"crash info").unwrap();
+        fs::write(dir.join("save_error.log"), b"must skip save files").unwrap();
+        fs::write(dir.join("readme.txt"), b"not a crash log").unwrap();
+        fs::write(dir.join("huge.log"), vec![b'x'; MAX_GAME_LOG_BYTES + 16]).unwrap();
+
+        let collected = collect_recent_game_logs(&dir);
+        let names: Vec<&str> = collected.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"game-logs/engine.log"));
+        assert!(names.contains(&"game-logs/crash_report.txt"));
+
+        let zip = build_logs_zip(&dir.join("game_paths.txt"));
+        let entries = extract_zip(&zip).unwrap();
+        assert!(entries.iter().any(|(p, data)| {
+            p == Path::new("report-summary.txt")
+                && String::from_utf8_lossy(data).contains("TrinityXSX Auto-Triage Diagnostic Summary")
+        }));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

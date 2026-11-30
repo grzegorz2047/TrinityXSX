@@ -226,6 +226,96 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
             "Revisa R1 (Ajustes del juego) o L1 (Panel Web → Descargar logs ZIP)"
         }
         (Lang::Es, "Triangle: Dismiss") => "Triángulo: Ocultar",
+        (Lang::Pl, "All") => "Wszystkie",
+        (Lang::Pl, "Favorites") => "Ulubione",
+        (Lang::Pl, "Filter") => "Filtr",
+        (Lang::Pl, "Controls") => "Sterowanie",
+        (Lang::Pl, "No games found") => "Nie znaleziono gier",
+        (Lang::Pl, "No games match filter") => "Brak gier pasujących do filtra",
+        (Lang::Pl, "Press Left/Right to change filter") => "Naciśnij Lewo/Prawo, aby zmienić filtr",
+        (Lang::Pl, "GOG installers ready — press OPTIONS to install") => {
+            "Gotowe instalatory GOG — naciśnij OPTIONS, aby zainstalować"
+        }
+        (Lang::Pl, "Press R1 for executable, PC controls & shader cache") => {
+            "Naciśnij R1: wybór .exe, sterowanie PC i cache shaderów"
+        }
+        (Lang::Pl, "Not enough free space") => "Za mało wolnego miejsca na dysku",
+        (Lang::Pl, "need") => "potrzeba",
+        (Lang::Pl, "available") => "dostępne",
+        (Lang::Pl, "Install Games (GOG & ZIP)") => "Instalator gier (GOG i ZIP)",
+        (Lang::Pl, "Place GOG installers (setup_*.exe + .bin) or .zip archives in /mnt/ext1/xboxseries/installers/") => {
+            "Umieść instalatory GOG (setup_*.exe + .bin) lub archiwa .zip w /mnt/ext1/xboxseries/installers/"
+        }
+        (Lang::Pl, "No installers or ZIP archives found.") => "Nie znaleziono instalatorów ani archiwów ZIP.",
+        (Lang::Pl, "Copy GOG setup_*.exe (+ .bin) or .zip archives to /mnt/ext1/xboxseries/installers/ and press Triangle to rescan.") => {
+            "Skopiuj instalatory GOG (setup_*.exe + .bin) lub archiwa .zip do /mnt/ext1/xboxseries/installers/ i wciśnij Trójkąt."
+        }
+        (Lang::Pl, "Extract ZIP Archive") => "Rozpakuj archiwum ZIP",
+        (Lang::Pl, "Unpacked:") => "Po rozpakowaniu:",
+        (Lang::Pl, "Destination:") => "Folder docelowy:",
+        (Lang::Pl, "Delete .zip after extraction") => "Usuń plik .zip po rozpakowaniu",
+        (Lang::Pl, "Generate game configuration (MicrosoftGame.config & cover)") => {
+            "Wygeneruj konfigurację gry (MicrosoftGame.config i okładka)"
+        }
+        (Lang::Pl, "Start extraction") => "Rozpocznij rozpakowywanie",
+        (Lang::Pl, "Confirm") => "Potwierdź",
+        (Lang::Pl, "Extracted") => "Rozpakowano",
+        (Lang::Pl, "Extracted without config") => "rozpakowano bez generowania konfiguracji",
+        (Lang::Pl, "No executable found — config skipped") => "nie znaleziono pliku .exe — pominięto konfigurację",
+        (Lang::Pt, "Install Games (GOG & ZIP)") => "Instalar jogos (GOG e ZIP)",
+        (Lang::Pt, "Extract ZIP Archive") => "Extrair arquivo ZIP",
+        (Lang::Pt, "Unpacked:") => "Extraído:",
+        (Lang::Pt, "Destination:") => "Destino:",
+        (Lang::Pt, "Delete .zip after extraction") => "Excluir .zip após a extração",
+        (Lang::Pt, "Generate game configuration (MicrosoftGame.config & cover)") => {
+            "Gerar configuração do jogo (MicrosoftGame.config e capa)"
+        }
+        (Lang::Pt, "Start extraction") => "Iniciar extração",
+        (Lang::Pt, "Confirm") => "Confirmar",
+        (Lang::Pt, "Extracted") => "Extraído",
+        (Lang::Es, "Install Games (GOG & ZIP)") => "Instalar juegos (GOG y ZIP)",
+        (Lang::Es, "Extract ZIP Archive") => "Extraer archivo ZIP",
+        (Lang::Es, "Unpacked:") => "Descomprimido:",
+        (Lang::Es, "Destination:") => "Destino:",
+        (Lang::Es, "Delete .zip after extraction") => "Eliminar .zip tras la extracción",
+        (Lang::Es, "Generate game configuration (MicrosoftGame.config & cover)") => {
+            "Generar configuración del juego (MicrosoftGame.config y portada)"
+        }
+        (Lang::Es, "Start extraction") => "Iniciar extracción",
+        (Lang::Es, "Confirm") => "Confirmar",
+        (Lang::Es, "Extracted") => "Extraído",
+        (Lang::Pt, "All") => "Todos",
+        (Lang::Pt, "Favorites") => "Favoritos",
+        (Lang::Pt, "Filter") => "Filtro",
+        (Lang::Pt, "Controls") => "Controles",
+        (Lang::Pt, "No games found") => "Nenhum jogo encontrado",
+        (Lang::Pt, "No games match filter") => "Nenhum jogo corresponde ao filtro",
+        (Lang::Pt, "Press Left/Right to change filter") => "Pressione Esquerda/Direita para trocar o filtro",
+        (Lang::Pt, "GOG installers ready — press OPTIONS to install") => {
+            "Instaladores GOG prontos — pressione OPTIONS para instalar"
+        }
+        (Lang::Pt, "Press R1 for executable, PC controls & shader cache") => {
+            "Pressione R1: executável, controles PC e cache de shaders"
+        }
+        (Lang::Pt, "Not enough free space") => "Espaço livre insuficiente",
+        (Lang::Pt, "need") => "necessário",
+        (Lang::Pt, "available") => "disponível",
+        (Lang::Es, "All") => "Todos",
+        (Lang::Es, "Favorites") => "Favoritos",
+        (Lang::Es, "Filter") => "Filtro",
+        (Lang::Es, "Controls") => "Controles",
+        (Lang::Es, "No games found") => "No se encontraron juegos",
+        (Lang::Es, "No games match filter") => "Ningún juego coincide con el filtro",
+        (Lang::Es, "Press Left/Right to change filter") => "Pulsa Izquierda/Derecha para cambiar el filtro",
+        (Lang::Es, "GOG installers ready — press OPTIONS to install") => {
+            "Instaladores GOG listos — pulsa OPTIONS para instalar"
+        }
+        (Lang::Es, "Press R1 for executable, PC controls & shader cache") => {
+            "Pulsa R1: ejecutable, controles PC y caché de shaders"
+        }
+        (Lang::Es, "Not enough free space") => "Espacio libre insuficiente",
+        (Lang::Es, "need") => "necesario",
+        (Lang::Es, "available") => "disponible",
         (Lang::Pt, "PC keyboard & mouse") => "Teclado e mouse do PC",
         (Lang::Pt, "Off (USB on the PS5 only)") => "Desligado (só USB no PS5)",
         (Lang::Pt, "txin-sender program") => "Programa txin-sender",
@@ -519,8 +609,19 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pl, "Auto uses Gamepad if the game supports controllers, or Stick-as-Mouse otherwise. You can also switch live via the Touchpad menu.") => {
             "Auto wybiera Pad, jeśli gra obsługuje kontroler, lub Mysz na gałce. W grze przełączysz tryb w menu Touchpada."
         }
+        (Lang::Pl, "Next Launch Diagnostics") => "Diagnostyka następnego uruchomienia",
+        (Lang::Pl, "Next launch: Crash trace (+seh)") => "Następny start: Ślad crasha (+seh)",
+        (Lang::Pl, "Next launch: File & Memory trace") => "Następny start: Pliki i pamięć",
+        (Lang::Pl, "Next launch: Full trace") => "Następny start: Pełna diagnostyka",
+        (Lang::Pl, "Arms extra Wine crash/file/memory tracing for the NEXT launch only (resets to Off automatically). Download logs via Web Companion (L1).") => {
+            "Włącza dodatkowe logi crashy/plików/pamięci Wine TYLKO na następny start (potem wyłącza się samo). Pobierz paczkę logów przez Panel WWW (L1)."
+        }
 
         // Portuguese
+        (Lang::Pt, "Next Launch Diagnostics") => "Diagnóstico do próximo início",
+        (Lang::Pt, "Next launch: Crash trace (+seh)") => "Próximo início: Rastro de crash (+seh)",
+        (Lang::Pt, "Next launch: File & Memory trace") => "Próximo início: Arquivos e memória",
+        (Lang::Pt, "Next launch: Full trace") => "Próximo início: Diagnóstico completo",
         (Lang::Pt, "PC Controls") => "Controles (PC)",
         (Lang::Pt, "Executable") => "Executável",
         (Lang::Pt, "Gamepad") => "Controle",
@@ -546,6 +647,10 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pt, "Library updated automatically") => "Lista de jogos atualizada automaticamente",
 
         // Spanish
+        (Lang::Es, "Next Launch Diagnostics") => "Diagnóstico del próximo inicio",
+        (Lang::Es, "Next launch: Crash trace (+seh)") => "Próximo inicio: Traza de fallo (+seh)",
+        (Lang::Es, "Next launch: File & Memory trace") => "Próximo inicio: Archivos y memoria",
+        (Lang::Es, "Next launch: Full trace") => "Próximo inicio: Diagnóstico completo",
         (Lang::Es, "PC Controls") => "Controles (PC)",
         (Lang::Es, "Executable") => "Ejecutable",
         (Lang::Es, "Gamepad") => "Mando",
