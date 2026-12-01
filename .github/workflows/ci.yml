@@ -28,6 +28,8 @@ on:
       - tools/test_compat.py
       - tools/ps5_bench.py
       - tools/test_ps5_bench.py
+      - tools/ps5_deploy_runtime.py
+      - tools/test_ps5_deploy_runtime.py
       - tools/release_guard.py
       - tools/test_release_guard.py
       - tools/test_innoextract_patch.py
@@ -57,6 +59,8 @@ on:
       - tools/test_compat.py
       - tools/ps5_bench.py
       - tools/test_ps5_bench.py
+      - tools/ps5_deploy_runtime.py
+      - tools/test_ps5_deploy_runtime.py
       - tools/release_guard.py
       - tools/test_release_guard.py
       - tools/test_innoextract_patch.py
@@ -93,6 +97,7 @@ jobs:
         run: |
           python3 -m unittest tools.test_compat -v
           python3 -m unittest tools.test_ps5_bench -v
+          python3 -m unittest tools.test_ps5_deploy_runtime -v
           python3 -m unittest tools.test_release_guard -v
           python3 -m unittest tools.test_innoextract_patch -v
           python3 -m unittest tools.test_sync_upstream -v
@@ -116,7 +121,7 @@ jobs:
 
       - name: Syntax-check tools/sync_upstream.py, rebase_patches.py, release_guard.py & standalone build scripts
         run: |
-          python3 -m py_compile tools/sync_upstream.py tools/rebase_patches.py tools/release_guard.py standalone/native/build_launcher.py standalone/native/build_prefix_seed.py
+          python3 -m py_compile tools/sync_upstream.py tools/rebase_patches.py tools/release_guard.py tools/ps5_deploy_runtime.py standalone/native/build_launcher.py standalone/native/build_prefix_seed.py
           bash -n tools/build-standalone-ffpkg.sh
           bash -n tools/setup-sources.sh
           bash -n tools/apply-prospero-win.sh
