@@ -1,4 +1,4 @@
-From 7ab54cebff7a5a45a0a66571a1ee5db919cd9db8 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 10:37:48 +0100
 Subject: [PATCH] D3D12.X: defer CreateReservedResource for 0-page lazy sampled
@@ -25,28 +25,39 @@ Add an opt-in path gated behind `XCL_VRAM_DEFERRED_LAZY=1` (default off):
   recording the original un-clamped SRV descriptor via the existing
   `TrackedSrvs` + `SharedViewEpochs` infrastructure (propagated across
   `CopyDescriptors` / `CopyDescriptorsSimple` and kept keyed on the
-  placeholder handle in `console_heap::NAMES` for release nulling).
+  placeholder handle in `console_heap::NAMES` for release nulling). A
+  copy into a console slot without a shared-heap place cannot be tracked:
+  the texture materializes and that slot gets the real view at once.
 - During `title_textures::upload_all`, scan title memory in place: all-
   zero textures remain deferred and skip upload; on first non-zero texels
   (or any non-SRV GPU operation such as barriers, copies, resolves, or
   non-SRV views), materialize an unadopted reserved backing resource
-  (with committed fallback on OOM), wait for in-flight shared-view
-  submissions to retire once per batch, rewrite tracked SRVs into both
-  the CPU mirror and shared shader-visible heap, and upload texels.
+  (with committed fallback on OOM) and upload texels. Once per title
+  submission, after its uploads, wait for in-flight shared-view
+  submissions to retire and rewrite tracked SRVs into both the CPU
+  mirror and the shared shader-visible heap.
+- Register the placeholder in `placements` when it is placed, like a
+  reserved texture, and never the backing resource: registered when it
+  materialized, an older texture became newer than targets placed over
+  its pages since and superseded them.
 - On final title `Release`, hold the materialized backing resource in
   `late_release` after the placeholder so shared-heap descriptors are
   nulled before the backing resource is destroyed.
 - Report live deferred / materialized counts, estimated 2 MiB VA blocks
-  saved, and SRV rewrite totals in `XCL_ACTIVITY=1` logs.
+  saved, SRV rewrite totals, materializations by cause (upload, barrier,
+  read-only whole-resource barrier, copy, view, descriptor copy, CPU
+  write, GPU write) and the SRV-rewrite waits (count, total and longest
+  ms, timeouts) in `XCL_ACTIVITY=1` logs.
 ---
  crates/xcl/src/hle/d3d12x/console_heap.rs   |   19 +
- crates/xcl/src/hle/d3d12x/late_release.rs   |   23 +
- crates/xcl/src/hle/d3d12x/list_x.rs         |   69 +-
- crates/xcl/src/hle/d3d12x/real.rs           |  343 ++++-
- crates/xcl/src/hle/d3d12x/title_textures.rs |  298 +++-
- crates/xcl/src/hle/d3d12x/vram.rs           | 1500 +++++++++++++++++--
+ crates/xcl/src/hle/d3d12x/late_release.rs   |   21 +
+ crates/xcl/src/hle/d3d12x/list_x.rs         |   55 +-
+ crates/xcl/src/hle/d3d12x/placements.rs     |   12 +
+ crates/xcl/src/hle/d3d12x/real.rs           |  375 +++-
+ crates/xcl/src/hle/d3d12x/title_textures.rs |  297 +++-
+ crates/xcl/src/hle/d3d12x/vram.rs           | 1698 ++++++++++++++++++-
  crates/xcl/src/host.rs                      |    3 +
- 7 files changed, 2116 insertions(+), 139 deletions(-)
+ 8 files changed, 2341 insertions(+), 139 deletions(-)
 
 diff --git a/crates/xcl/src/hle/d3d12x/console_heap.rs b/crates/xcl/src/hle/d3d12x/console_heap.rs
 index 09cf1cc4..47953923 100644
@@ -86,7 +97,7 @@ index 09cf1cc4..47953923 100644
  /// a sampler, or the slot has no place there): what `publish_range` takes for a copy of it.
  pub fn names_of(s: &Slot) -> (usize, usize) {
 diff --git a/crates/xcl/src/hle/d3d12x/late_release.rs b/crates/xcl/src/hle/d3d12x/late_release.rs
-index 570d302a..0ef04b49 100644
+index 570d302a..1170ba22 100644
 --- a/crates/xcl/src/hle/d3d12x/late_release.rs
 +++ b/crates/xcl/src/hle/d3d12x/late_release.rs
 @@ -34,6 +34,9 @@ enum Dead {
@@ -99,7 +110,7 @@ index 570d302a..0ef04b49 100644
  }
  
  struct Batch {
-@@ -300,6 +303,21 @@ pub fn hold_unmap(res: ID3D12Resource) {
+@@ -300,6 +303,20 @@ pub fn hold_unmap(res: ID3D12Resource) {
      start_thread();
  }
  
@@ -110,7 +121,6 @@ index 570d302a..0ef04b49 100644
 +pub fn hold_owned_resource(res: ID3D12Resource) {
 +    let raw = res.into_raw() as usize;
 +    if !enabled() {
-+        super::placements::gone(raw);
 +        unsafe { drop(ID3D12Resource::from_raw(raw as *mut c_void)) };
 +        return;
 +    }
@@ -121,12 +131,11 @@ index 570d302a..0ef04b49 100644
  /// Release what every queue XCL knows of is past: the title's, the tile-mapping one, the
  /// upload ones.
  pub unsafe fn drain_known(seal_now: bool) {
-@@ -343,6 +361,11 @@ pub unsafe fn drain_known(seal_now: bool) {
+@@ -343,6 +360,10 @@ pub unsafe fn drain_known(seal_now: bool) {
                  super::placements::unmap_if_superseded(&r);
                  continue;
              }
 +            Dead::OwnedResource(r) => {
-+                super::placements::gone(r);
 +                drop(ID3D12Resource::from_raw(r as *mut c_void));
 +                continue;
 +            }
@@ -134,35 +143,29 @@ index 570d302a..0ef04b49 100644
          // (its views in the shared heap become null views before the object goes)
          super::real::resource_ending(res);
 diff --git a/crates/xcl/src/hle/d3d12x/list_x.rs b/crates/xcl/src/hle/d3d12x/list_x.rs
-index c3b21db7..2a56049d 100644
+index c3b21db7..1820cf07 100644
 --- a/crates/xcl/src/hle/d3d12x/list_x.rs
 +++ b/crates/xcl/src/hle/d3d12x/list_x.rs
-@@ -6512,6 +6512,37 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
+@@ -6512,6 +6512,31 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
          plane_copies_on(this, &p.to_plane, false);
      }
      if !out.is_empty() {
 +        if super::vram::any_deferred() {
-+            const WRITE_STATES: u32 = (D3D12_RESOURCE_STATE_RENDER_TARGET.0
-+                | D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0
-+                | D3D12_RESOURCE_STATE_DEPTH_WRITE.0
-+                | D3D12_RESOURCE_STATE_STREAM_OUT.0
-+                | D3D12_RESOURCE_STATE_COPY_DEST.0
-+                | D3D12_RESOURCE_STATE_RESOLVE_DEST.0) as u32;
 +            for b in &mut out {
 +                if b[0] == 0 {
 +                    let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
-+                    let map_all = (b[5] | b[6]) & WRITE_STATES != 0;
-+                    let real = super::vram::materialize_deferred_raw_or_self(r, map_all);
++                    let map_all = (b[5] | b[6]) & super::vram::DEFERRED_WRITE_STATES != 0;
++                    let why = super::vram::barrier_why(b[1], b[4], b[5], b[6]);
++                    let real = super::vram::materialize_deferred_raw_or_self(r, map_all, why);
 +                    if real != r {
 +                        b[2] = real as u32;
 +                        b[3] = (real as u64 >> 32) as u32;
-+                        super::placements::note_use(real);
 +                    }
 +                } else if b[0] == 1 {
 +                    for words in b[2..6].chunks_exact_mut(2) {
 +                        let r = (words[0] as u64 | (words[1] as u64) << 32) as usize;
 +                        if r != 0 {
-+                            let real = super::vram::materialize_deferred_raw_or_self(r, false);
++                            let real = super::vram::materialize_deferred_raw_or_self(r, false, super::vram::MaterializeWhy::Barrier);
 +                            if real != r {
 +                                words[0] = real as u32;
 +                                words[1] = (real as u64 >> 32) as u32;
@@ -175,7 +178,7 @@ index c3b21db7..2a56049d 100644
          pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(this, PC_RESOURCE_BARRIER)(this, out.len() as u32, out.as_ptr());
      }
      if let Some(p) = &plane_copies {
-@@ -7132,7 +7163,25 @@ pub(super) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, ds
+@@ -7132,7 +7157,23 @@ pub(super) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, ds
          let n = f.Footprint.RowPitch as u64 * f.Footprint.Height.max(1) as u64 * f.Footprint.Depth.max(1) as u64;
          note_copy_into(this as usize, transmute_copy::<_, usize>(&l.pResource), f.Offset, n);
      }
@@ -184,65 +187,80 @@ index c3b21db7..2a56049d 100644
 +    if super::vram::any_deferred() {
 +        if d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
 +            let r: usize = transmute_copy(&d.pResource);
-+            let real = super::vram::materialize_deferred_raw_or_self(r, true);
++            let real = super::vram::materialize_deferred_raw_or_self(r, true, super::vram::MaterializeWhy::Copy);
 +            if real != r {
 +                std::ptr::write(&mut d.pResource as *mut _ as *mut usize, real);
-+                super::placements::note_use(real);
 +            }
 +        }
 +        if s.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
 +            let r: usize = transmute_copy(&s.pResource);
-+            let real = super::vram::materialize_deferred_raw_or_self(r, false);
++            let real = super::vram::materialize_deferred_raw_or_self(r, false, super::vram::MaterializeWhy::Copy);
 +            if real != r {
 +                std::ptr::write(&mut s.pResource as *mut _ as *mut usize, real);
-+                super::placements::note_use(real);
 +            }
 +        }
 +    }
      if copy_texture_region_realigned(this, &d, x, y, z, &s, bx) {
          std::mem::forget((d, s)); // borrowed resource pointers
          return;
-@@ -7287,7 +7336,9 @@ pub(super) unsafe extern "system" fn resolve_subresource_x(this: *mut c_void, ds
+@@ -7287,7 +7328,9 @@ pub(super) unsafe extern "system" fn resolve_subresource_x(this: *mut c_void, ds
      super::present::note_use(dst, super::present::USE_COPY);
      note_texture_write(this as usize, dst, dst_sub);
      trace_resolve("ResolveSubresource", dst, src, format, "");
 -    pc::<unsafe extern "system" fn(*mut c_void, usize, u32, usize, u32, i32)>(this, PC_RESOLVE_SUBRESOURCE)(this, dst, dst_sub, src, src_sub, format)
-+    let pc_dst = super::vram::materialize_deferred_raw_or_self(dst, true);
-+    let pc_src = super::vram::materialize_deferred_raw_or_self(src, false);
++    let pc_dst = super::vram::materialize_deferred_raw_or_self(dst, true, super::vram::MaterializeWhy::Copy);
++    let pc_src = super::vram::materialize_deferred_raw_or_self(src, false, super::vram::MaterializeWhy::Copy);
 +    pc::<unsafe extern "system" fn(*mut c_void, usize, u32, usize, u32, i32)>(this, PC_RESOLVE_SUBRESOURCE)(this, pc_dst, dst_sub, pc_src, src_sub, format)
  }
  
  /// command list #108 ResolveSubresourceRegion(dst, dst sub, x, y, src, src sub, rect, format,
-@@ -7306,7 +7357,9 @@ pub(super) unsafe extern "system" fn resolve_subresource_region_x(this: *mut c_v
+@@ -7306,7 +7349,9 @@ pub(super) unsafe extern "system" fn resolve_subresource_region_x(this: *mut c_v
      if super::present::trace_frame() {
          trace_resolve("ResolveSubresourceRegion", dst, src, format, &format!(" mode {mode} at ({x}, {y}) rect {:?}", rect.as_ref().map(|r| (r.left, r.top, r.right, r.bottom))));
      }
 -    pc::<unsafe extern "system" fn(*mut c_void, usize, u32, u32, u32, usize, u32, *const windows::Win32::Foundation::RECT, i32, i32)>(this, PC_RESOLVE_SUBRESOURCE_REGION)(this, dst, dst_sub, x, y, src, src_sub, rect, format, mode)
-+    let pc_dst = super::vram::materialize_deferred_raw_or_self(dst, true);
-+    let pc_src = super::vram::materialize_deferred_raw_or_self(src, false);
++    let pc_dst = super::vram::materialize_deferred_raw_or_self(dst, true, super::vram::MaterializeWhy::Copy);
++    let pc_src = super::vram::materialize_deferred_raw_or_self(src, false, super::vram::MaterializeWhy::Copy);
 +    pc::<unsafe extern "system" fn(*mut c_void, usize, u32, u32, u32, usize, u32, *const windows::Win32::Foundation::RECT, i32, i32)>(this, PC_RESOLVE_SUBRESOURCE_REGION)(this, pc_dst, dst_sub, x, y, pc_src, src_sub, rect, format, mode)
  }
  
  /// CopyResource(dst, src) (PC #17; DMA list #13): buffers placed below their console address
-@@ -7336,7 +7389,15 @@ pub(super) unsafe extern "system" fn copy_resource_x(this: *mut c_void, dst: usi
+@@ -7336,7 +7381,9 @@ pub(super) unsafe extern "system" fn copy_resource_x(this: *mut c_void, dst: usi
      let (dd, sd) = (real::buffer_delta(dst), real::buffer_delta(src));
      if dd == 0 && sd == 0 {
          note_copy_into(this as usize, dst, 0, u64::MAX);
 -        return pc::<unsafe extern "system" fn(*mut c_void, usize, usize)>(this, PC_COPY_RESOURCE)(this, dst, src);
-+        let pc_dst = super::vram::materialize_deferred_raw_or_self(dst, true);
-+        let pc_src = super::vram::materialize_deferred_raw_or_self(src, false);
-+        if pc_dst != dst {
-+            super::placements::note_use(pc_dst);
-+        }
-+        if pc_src != src {
-+            super::placements::note_use(pc_src);
-+        }
++        let pc_dst = super::vram::materialize_deferred_raw_or_self(dst, true, super::vram::MaterializeWhy::Copy);
++        let pc_src = super::vram::materialize_deferred_raw_or_self(src, false, super::vram::MaterializeWhy::Copy);
 +        return pc::<unsafe extern "system" fn(*mut c_void, usize, usize)>(this, PC_COPY_RESOURCE)(this, pc_dst, pc_src);
      }
      let n = real::console_buffer(dst).or(real::console_buffer(src)).map_or(0, |b| b.1 as u64);
      copy_buffer_region_inner(this, dst, 0, src, 0, n);
+diff --git a/crates/xcl/src/hle/d3d12x/placements.rs b/crates/xcl/src/hle/d3d12x/placements.rs
+index 5dda38c2..7a2c5dd2 100644
+--- a/crates/xcl/src/hle/d3d12x/placements.rs
++++ b/crates/xcl/src/hle/d3d12x/placements.rs
+@@ -538,6 +538,18 @@ pub(super) unsafe fn unmap_if_superseded(res: &ID3D12Resource) {
+     }
+ }
+ 
++/// Whether `res` is a live placement here: for a test.
++#[cfg(test)]
++pub(super) fn is_live(res: usize) -> bool {
++    REGISTRY.lock().unwrap().as_ref().is_some_and(|r| r.live.contains_key(&res))
++}
++
++/// Whether live placement `res` is superseded: for a test.
++#[cfg(test)]
++pub(super) fn is_superseded(res: usize) -> bool {
++    REGISTRY.lock().unwrap().as_ref().is_some_and(|r| r.superseded(res))
++}
++
+ /// Whether any live target is currently superseded (`SUPERSEDED != 0`).
+ pub(super) fn any_superseded() -> bool {
+     SUPERSEDED.load(Ordering::Relaxed) != 0
 diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
-index d1878b37..3f2735a9 100644
+index d1878b37..5624315d 100644
 --- a/crates/xcl/src/hle/d3d12x/real.rs
 +++ b/crates/xcl/src/hle/d3d12x/real.rs
 @@ -2492,12 +2492,69 @@ unsafe extern "system" fn res_map(this: *mut c_void, sub: u32, range: *const c_v
@@ -305,7 +323,7 @@ index d1878b37..3f2735a9 100644
 -    type F = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_BOX, *const c_void, u32, u32) -> HRESULT;
 -    let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12Resource", "WriteToSubresource")));
 -    let hr = f(this, sub, dst_box, data, row_pitch, depth_pitch);
-+    let hr = if let Some(real_res) = super::vram::materialize_deferred(this as usize, true) {
++    let hr = if let Some(real_res) = super::vram::materialize_deferred(this as usize, true, super::vram::MaterializeWhy::CpuWrite) {
 +        match real_res.WriteToSubresource(sub, dst_box.as_ref().map(|b| b as *const _), data, row_pitch, depth_pitch) {
 +            Ok(()) => S_OK,
 +            Err(e) => e.code().0,
@@ -330,7 +348,7 @@ index d1878b37..3f2735a9 100644
          if !held {
              super::sparse::forget_buffer(this as usize);
          }
-+        deferred_real = super::vram::forget_deferred(this as usize, held);
++        deferred_real = super::vram::forget_deferred(this as usize);
          let recycle = super::vram::forget_for_recycle(this as usize, held);
          // (a held one is gone when `late_release` lets it go)
          if !held {
@@ -353,35 +371,54 @@ index d1878b37..3f2735a9 100644
      }
      n
  }
-@@ -3250,7 +3315,8 @@ unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *mut c_void,
+@@ -2983,9 +3048,18 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty:
+             }
+         }
+     }
++    let mut rebinds = Vec::new();
+     if let Some(copies) = tracked_copies {
++        rebinds = super::vram::untracked_deferred_copies(&copies);
+         super::vram::copy_tracked_srvs(this as usize, &copies);
+     }
++    // (materializing takes `TRACKED_SRV_WRITES` itself)
++    drop(_tracked_write_lock);
++    if !rebinds.is_empty() {
++        if let Some(dev) = ID3D12Device::from_raw_borrowed(&this) {
++            super::vram::rebind_deferred_copies(dev, rebinds);
++        }
++    }
+     true
+ }
+ 
+@@ -3250,7 +3324,8 @@ unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *mut c_void,
          }
      }
      let flags = copy.as_ref().map_or(0, |c| c.Flags.0 as u32);
 -    f(this, res, copy.as_ref().map_or(desc, |c| c as *const _), cpu);
-+    let pc_res = super::vram::materialize_deferred_raw_or_self(res as usize, true) as *mut c_void;
++    let pc_res = super::vram::materialize_deferred_raw_or_self(res as usize, true, super::vram::MaterializeWhy::View) as *mut c_void;
 +    f(this, pc_res, copy.as_ref().map_or(desc, |c| c as *const _), cpu);
      if super::memory_report::tile_telemetry_enabled() && !res.is_null() {
          super::vram::note_touch(res as usize, super::vram::TOUCH_WRITE);
          if let Some((p, bytes)) = super::vram::target_va_bytes(res as usize) {
-@@ -3375,8 +3441,15 @@ unsafe fn dev_create_srv_inner(this: *mut c_void, res: *mut c_void, desc: *const
+@@ -3375,8 +3450,15 @@ unsafe fn dev_create_srv_inner(this: *mut c_void, res: *mut c_void, desc: *const
          copy = Some(v);
      }
      let desc = copy.as_ref().map_or(desc, |c| c as *const _);
 -    let Some(slot) = super::console_heap::slot(cpu) else { return f(this, res, desc, cpu) };
 -    let _tracked_write_lock = super::vram::lock_tracked_srv_write();
 +    let Some(slot) = super::console_heap::slot(cpu) else {
-+        let pc_res = super::vram::materialize_deferred_raw_or_self(res as usize, false) as *mut c_void;
++        let pc_res = super::vram::materialize_deferred_raw_or_self(res as usize, false, super::vram::MaterializeWhy::View) as *mut c_void;
 +        return f(this, pc_res, desc, cpu);
 +    };
 +    // Non-shared console slots cannot be tracked/rewritten via `GLOBAL`; materialize upfront.
 +    if slot.shared_srv == 0 && super::vram::is_deferred(res as usize) {
-+        let _ = super::vram::materialize_deferred(res as usize, false);
++        let _ = super::vram::materialize_deferred(res as usize, false, super::vram::MaterializeWhy::View);
 +    }
 +    let mut tracked_write_lock = super::vram::lock_tracked_srv_write();
      super::vram::clear_tracked_srv(&slot);
      // Raytracing acceleration structure SRV (pResource == NULL, Location == console GPU VA):
      // translated shaders read BVH nodes from UMA (`bvh_intersect`), never from a PC DXR SRV,
-@@ -3437,9 +3510,30 @@ unsafe fn dev_create_srv_inner(this: *mut c_void, res: *mut c_void, desc: *const
+@@ -3437,9 +3519,30 @@ unsafe fn dev_create_srv_inner(this: *mut c_void, res: *mut c_void, desc: *const
          f(this, std::ptr::null_mut(), &null_buf, slot.pc_srv);
          super::console_heap::publish(&slot, false, 0);
      } else {
@@ -390,7 +427,7 @@ index d1878b37..3f2735a9 100644
 +        let mut action = super::vram::resolve_deferred_for_srv(res as usize, desc.as_ref());
 +        if matches!(action, super::vram::DeferredSrvAction::NeedMaterialize) {
 +            drop(tracked_write_lock.take());
-+            let _ = super::vram::materialize_deferred(res as usize, false);
++            let _ = super::vram::materialize_deferred(res as usize, false, super::vram::MaterializeWhy::View);
 +            tracked_write_lock = super::vram::lock_tracked_srv_write();
 +            super::vram::clear_tracked_srv(&slot);
 +            action = super::vram::resolve_deferred_for_srv(res as usize, desc.as_ref());
@@ -414,19 +451,19 @@ index d1878b37..3f2735a9 100644
      super::console_heap::note_resource(&slot, res as usize);
      if res.is_null() || desc.as_ref().is_some_and(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
          super::lut3d::slot_reused(slot.index, cpu, res as usize, || format!("a shader resource view of {res:p} (a buffer or none)"));
-@@ -3845,6 +3939,11 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void,
+@@ -3845,6 +3948,11 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void,
      // call, and the device is removed (0x887A0001)
      let no_uav = rd_opt.is_some_and(|d| d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0);
      let null_desc = null_uav_desc(desc.as_ref(), rd_opt.as_ref());
 +    let pc_res = if !no_uav {
-+        super::vram::materialize_deferred_raw_or_self(res as usize, true) as *mut c_void
++        super::vram::materialize_deferred_raw_or_self(res as usize, true, super::vram::MaterializeWhy::View) as *mut c_void
 +    } else {
 +        res
 +    };
      let pc_uav = |at: u64| {
          if no_uav {
              static N: AtomicU64 = AtomicU64::new(0);
-@@ -3855,7 +3954,7 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void,
+@@ -3855,7 +3963,7 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void,
              }
              f(this, std::ptr::null_mut(), std::ptr::null_mut(), &null_desc, at)
          } else {
@@ -435,7 +472,7 @@ index d1878b37..3f2735a9 100644
          }
      };
      let Some(slot) = super::console_heap::slot(cpu) else { return pc_uav(cpu) };
-@@ -4172,6 +4271,8 @@ fn overrides(kind: Kind) -> Vec<(&'static str, usize)> {
+@@ -4172,6 +4280,8 @@ fn overrides(kind: Kind) -> Vec<(&'static str, usize)> {
              ("SetName", res_set_name as usize),
              ("Map", res_map as usize),
              ("Unmap", res_unmap as usize),
@@ -444,7 +481,7 @@ index d1878b37..3f2735a9 100644
              ("WriteToSubresource", res_write_to_subresource as usize),
          ]),
          Kind::PipelineState => v.push(("Release", pso_release as usize)),
-@@ -4741,6 +4842,95 @@ pub(super) unsafe extern "system" fn dev_create_reserved_resource(this: *mut c_v
+@@ -4741,6 +4851,95 @@ pub(super) unsafe extern "system" fn dev_create_reserved_resource(this: *mut c_v
      reserved_3d(note_reserved(pc_create_reserved_resource(this, a1, a2, a3, riid, ppv), ppv), ppv, a2)
  }
  
@@ -540,17 +577,17 @@ index d1878b37..3f2735a9 100644
  /// CreateReservedResource1
  pub(super) unsafe extern "system" fn dev_create_reserved_resource1(this: *mut c_void, a1: usize, a2: usize, a3: usize, a4: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
      reserved_3d(note_reserved(pc_create_reserved_resource1(this, a1, a2, a3, a4, riid, ppv), ppv), ppv, a2)
-@@ -11705,7 +11895,8 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
+@@ -11705,7 +11904,8 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
          c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::device_x::pc_shader_view_format(rf, c.Format.0 as u32) as i32);
      }
      let desc = copy.as_ref().map_or(desc, |c| c as *const _ as *const c_void);
 -    f(this, res, desc, handle);
-+    let pc_res = super::vram::materialize_deferred_raw_or_self(res as usize, true) as *mut c_void;
++    let pc_res = super::vram::materialize_deferred_raw_or_self(res as usize, true, super::vram::MaterializeWhy::View) as *mut c_void;
 +    f(this, pc_res, desc, handle);
      super::present::note_rtv(handle, res);
      if super::memory_report::tile_telemetry_enabled() && !res.is_null() {
          super::vram::note_touch(res as usize, super::vram::TOUCH_WRITE);
-@@ -12471,6 +12662,7 @@ pub(super) unsafe fn prepare_title_submission(queue: *mut c_void, lists: &[*mut
+@@ -12471,6 +12671,7 @@ pub(super) unsafe fn prepare_title_submission(queue: *mut c_void, lists: &[*mut
      use super::sparse::PreparationOutcome;
      let outcome = super::title_textures::refresh_for(queue, lists);
      if outcome == PreparationOutcome::Ready {
@@ -558,7 +595,7 @@ index d1878b37..3f2735a9 100644
          return;
      }
      stop_if_device_removed();
-@@ -13243,6 +13435,131 @@ mod descriptor_heap_tests {
+@@ -13243,6 +13444,154 @@ mod descriptor_heap_tests {
              assert_eq!((bytes(sc.shared_srv), names_of(&sc).0), (null, GONE), "a copy of the copy");
          }
      }
@@ -637,6 +674,25 @@ index d1878b37..3f2735a9 100644
 +            assert!(super::super::vram::materialized_resource(key).is_none());
 +            let got_desc = placeholder.GetDesc();
 +            assert_eq!((got_desc.Width, got_desc.Height, got_desc.MipLevels), (512, 512, 10));
++            // `placements` knows it from its placement on, by the title's object.
++            assert!(super::super::placements::is_live(key), "deferred placeholder registered when placed");
++
++            // A target placed later over its first page: newer, so the texture materializing
++            // after it must not supersede it.
++            let target_desc = D3D12_RESOURCE_DESC { Width: 64, Height: 64, MipLevels: 1, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..desc };
++            let mut target: Option<ID3D12Resource> = None;
++            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &target_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut target).unwrap();
++            let target = target.unwrap();
++            let target_key = target.as_raw() as usize;
++            let victims = super::super::placements::placed(
++                target_key,
++                0x5000_0000,
++                (0x5000_0000, 0x5000_0000 + 0x1_0000),
++                super::super::placements::Backing::Pages(dev.as_raw() as usize),
++                super::super::placements::Kind::Target,
++                &target_desc,
++            );
++            assert!(victims.is_empty(), "a sampled placeholder is not superseded");
 +
 +            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
 +                Format: desc.Format,
@@ -658,8 +714,10 @@ index d1878b37..3f2735a9 100644
 +            assert_eq!((names_of(&sa).0, names_of(&sb).0), (key, key));
 +
 +            // Materialize and flush deferred SRV rewrites: both original and copied slots update.
-+            let real_res = super::super::vram::materialize_deferred(key, false).expect("materialize");
++            let real_res = super::super::vram::materialize_deferred(key, false, super::super::vram::MaterializeWhy::Upload).expect("materialize");
 +            assert_ne!(real_res.as_raw() as usize, key);
++            assert!(!super::super::placements::is_superseded(target_key), "materializing later must not make the older texture supersede a newer target");
++            assert!(!super::super::placements::is_live(real_res.as_raw() as usize), "the real resource is not a placement of its own");
 +            super::super::vram::flush_deferred_srv_rewrites();
 +
 +            let real_view_a = bytes(sa.pc_srv);
@@ -685,13 +743,15 @@ index d1878b37..3f2735a9 100644
 +            assert_ne!(bytes(sc.shared_srv), real_view_a);
 +            drop(placeholder);
 +            assert!(!super::super::vram::is_deferred(key));
++            super::super::placements::gone(target_key);
++            drop(target);
 +        }
 +    }
  }
  
  #[cfg(test)]
 diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
-index 01d8af88..791215fd 100644
+index 01d8af88..da5c4455 100644
 --- a/crates/xcl/src/hle/d3d12x/title_textures.rs
 +++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
 @@ -3323,24 +3323,75 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
@@ -732,7 +792,7 @@ index 01d8af88..791215fd 100644
 +                            texture_upload::unknown(&d.known);
 +                            continue;
 +                        }
-+                        let Some(real_res) = super::vram::materialize_deferred(title_key, false) else {
++                        let Some(real_res) = super::vram::materialize_deferred(title_key, false, super::vram::MaterializeWhy::Upload) else {
 +                            texture_upload::unknown(&d.known);
 +                            let at = std::time::Instant::now() + RETRY_AFTER;
 +                            RETRY.lock().unwrap().push((at, title_key, d.generation));
@@ -785,7 +845,7 @@ index 01d8af88..791215fd 100644
              }
              if let Some(check_nonzero) = d.fallback_upload_diag {
                  if super::memory_report::enabled() {
-@@ -3362,13 +3413,18 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+@@ -3362,13 +3413,17 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
                      } else {
                          true
                      };
@@ -802,11 +862,10 @@ index 01d8af88..791215fd 100644
 +        if items.is_empty() {
 +            continue;
 +        }
-+        super::vram::flush_deferred_srv_rewrites();
          let p = device as *mut c_void;
          let Some(dev) = ID3D12Device::from_raw_borrowed(&p) else { continue };
          let t_submit = std::time::Instant::now();
-@@ -3401,7 +3457,7 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+@@ -3401,7 +3456,7 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
                      for (k, it) in items.iter().enumerate().filter(|(k, _)| !failed.iter().any(|f| f.0 == *k)) {
                          // (XCL's own queue waits for none of the title's)
                          if texture_upload::sent(&known[k], it.changed.as_deref(), &to, if to.queue == waited { 0 } else { waited }) {
@@ -815,7 +874,7 @@ index 01d8af88..791215fd 100644
                          }
                      }
                      // Batches returning `to == None` submitted no GPU copies (`pieces.is_empty()`),
-@@ -3423,7 +3479,7 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+@@ -3423,7 +3478,7 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
                  known.iter().for_each(texture_upload::forget);
                  // (no memory for a buffer, most likely: again in a moment)
                  let at = std::time::Instant::now() + RETRY_AFTER;
@@ -824,7 +883,7 @@ index 01d8af88..791215fd 100644
              }
          }
      }
-@@ -3469,31 +3525,22 @@ pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, re
+@@ -3469,31 +3524,22 @@ pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, re
      failed.into_iter().next().map_or(Ok(()), |(_, e)| Err(e))
  }
  
@@ -863,7 +922,7 @@ index 01d8af88..791215fd 100644
      }
      let mut present = Vec::with_capacity(mips);
      let mut zero = Vec::with_capacity(mips);
-@@ -3514,6 +3561,33 @@ unsafe fn map_levels_from_memory(
+@@ -3514,6 +3560,33 @@ unsafe fn map_levels_from_memory(
              present.push(i as u32);
          }
      }
@@ -897,7 +956,7 @@ index 01d8af88..791215fd 100644
      super::vram::unmap_levels(r, &zero);
      super::vram::map_levels(r, Some(&present))
  }
-@@ -3587,7 +3661,13 @@ pub unsafe fn probe_gpu_content(res: usize) {
+@@ -3587,7 +3660,13 @@ pub unsafe fn probe_gpu_content(res: usize) {
      }
      let Some((device, va, tex, gpu_written, paged)) = TEXTURES.lock().unwrap().by_res.get(&res).map(|e| (e.device, e.src, Arc::clone(&e.tex), e.gpu_written, e.paged)) else { return };
      let d = device as *mut c_void;
@@ -912,7 +971,7 @@ index 01d8af88..791215fd 100644
      let (Some(dev), Some(r)) = (ID3D12Device::from_raw_borrowed(&d), ID3D12Resource::from_raw_borrowed(&r)) else { return };
      let rd = r.GetDesc();
      let levels = (rd.MipLevels as usize).clamp(1, 16);
-@@ -8065,4 +8145,166 @@ pub(super) mod tests {
+@@ -8065,4 +8144,166 @@ pub(super) mod tests {
          assert!(line.contains("other 1 (5 MB)"), "{line}");
          assert!(line.contains("fallback-detail: array+mips 2 (5 MB), other 4 (4 MB); uploaded 2/6 (pc 5 MB, sent 8 MB), nonzero 1/6 (pc 3 MB)"), "{line}");
      }
@@ -1080,7 +1139,7 @@ index 01d8af88..791215fd 100644
 +    }
  }
 diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
-index 73f38ec8..13e0fb1e 100644
+index 73f38ec8..91f641a3 100644
 --- a/crates/xcl/src/hle/d3d12x/vram.rs
 +++ b/crates/xcl/src/hle/d3d12x/vram.rs
 @@ -155,7 +155,7 @@ static PLACED_TEXTURES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
@@ -1210,7 +1269,50 @@ index 73f38ec8..13e0fb1e 100644
          generation: 0,
          device,
          resource,
-@@ -614,78 +707,101 @@ fn with_exact_tracked_srv_mutations<T>(
+@@ -445,6 +538,42 @@ pub(super) fn copy_tracked_srvs(
+     TRACKED_SRVS.lock().unwrap().get_or_insert_with(Default::default).copy_range(device, &copies);
+ }
+ 
++/// A view copied into a console slot without a shared-heap place (`shared_srv == 0`) is not
++/// tracked (`copy_range`): a copy of a deferred placeholder's view there would keep naming the
++/// 4x4 placeholder after the texture materializes. Returns `(destination pc_srv, placeholder,
++/// view)` for each such copy, read before `copy_tracked_srvs` replaces the destinations' entries;
++/// the caller drops `TRACKED_SRV_WRITES` and hands them to `rebind_deferred_copies`.
++pub(super) fn untracked_deferred_copies(
++    copies: &[(super::console_heap::Slot, super::console_heap::Slot, [u32; 8], [u32; 8])],
++) -> Vec<(u64, usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)> {
++    if !any_deferred() || !srv_tracking_enabled() {
++        return Vec::new();
++    }
++    let found: Vec<_> = {
++        let tracked = TRACKED_SRVS.lock().unwrap();
++        let Some(tracked) = tracked.as_ref() else { return Vec::new() };
++        copies
++            .iter()
++            .filter(|(src, dst, ..)| !dst.sampler && dst.shared_srv == 0 && src.shared_srv != 0)
++            .filter_map(|(src, dst, source_words, _)| {
++                tracked.by_slot.get(&SrvSlot::of(src)).filter(|e| e.words == *source_words).map(|e| (dst.pc_srv, e.resource, e.desc))
++            })
++            .collect()
++    };
++    found.into_iter().filter(|&(_, resource, _)| is_deferred(resource)).collect()
++}
++
++/// The copies `untracked_deferred_copies` found get a view of the real resource: the texture
++/// materializes now (`MaterializeWhy::DescriptorCopy`). The title is writing those slots in this
++/// call, so no GPU work of its reads them.
++pub(super) unsafe fn rebind_deferred_copies(dev: &ID3D12Device, copies: Vec<(u64, usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)>) {
++    for (pc_srv, placeholder, desc) in copies {
++        if let Some(real) = materialize_deferred(placeholder, false, MaterializeWhy::DescriptorCopy) {
++            super::real::native_create_srv(dev, real.as_raw(), desc.as_ref(), pc_srv);
++        }
++    }
++}
++
+ pub(super) fn forget_srv_heap(generation: u64) {
+     if !srv_tracking_enabled() {
+         return;
+@@ -614,78 +743,101 @@ fn with_exact_tracked_srv_mutations<T>(
      )
  }
  
@@ -1370,7 +1472,7 @@ index 73f38ec8..13e0fb1e 100644
      })
      .flatten()
  }
-@@ -715,6 +831,691 @@ fn reconciled_tracked_srvs() -> Vec<(SrvSlot, TrackedSrv)> {
+@@ -715,6 +867,756 @@ fn reconciled_tracked_srvs() -> Vec<(SrvSlot, TrackedSrv)> {
      TRACKED_SRVS.lock().unwrap().as_mut().map_or_else(Vec::new, |tracked| tracked.reconcile_observed(&observed))
  }
  
@@ -1412,6 +1514,40 @@ index 73f38ec8..13e0fb1e 100644
 +/// `[0]` live unmaterialized, `[1]` live materialized, `[2]` created total,
 +/// `[3]` materialized total, `[4]` SRV slots rewritten total, `[5]` destroyed while deferred.
 +static DEFERRED_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
++
++/// What made a deferred placeholder get its real resource (`materialize_deferred`).
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(super) enum MaterializeWhy {
++    /// non-zero texels found in title memory (`title_textures::upload_all`)
++    Upload,
++    /// a transition that writes, names one subresource, or is split; an aliasing barrier
++    Barrier,
++    /// a whole-resource, unsplit transition between read-only states (`barrier_why`): one the
++    /// placeholder could take if the real resource's state were kept in step with it
++    BarrierReadOnly,
++    /// CopyTextureRegion / CopyResource / ResolveSubresource(Region)
++    Copy,
++    /// an SRV the placeholder cannot represent, an SRV in a slot without a shared-heap place,
++    /// a view in a PC-only heap, an RTV / DSV / UAV
++    View,
++    /// a copy of a placeholder SRV into a console slot without a shared-heap place
++    DescriptorCopy,
++    /// WriteToSubresource
++    CpuWrite,
++    /// all levels mapped for a recorded GPU write (`map_levels(.., None)`)
++    GpuWrite,
++}
++
++impl MaterializeWhy {
++    const NAMES: [&'static str; 8] = ["upload", "barrier", "barrier-read-only", "copy", "view", "descriptor-copy", "cpu-write", "gpu-write"];
++}
++
++/// Materializations by `MaterializeWhy` (only the call that created the real resource counts).
++static MATERIALIZE_WHY: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
++/// `flush_deferred_srv_rewrites` waits: `[0]` flushes that ran, `[1]` total wait in µs,
++/// `[2]` longest wait in µs, `[3]` timed out (re-queued for the next submission).
++static REWRITE_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
++
 +/// Placeholder raw keys that materialized and may still have un-rewritten tracked SRVs.
 +static PENDING_DEFERRED_REWRITES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 +static PENDING_DEFERRED_REWRITES_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1435,6 +1571,25 @@ index 73f38ec8..13e0fb1e 100644
 +        return false;
 +    }
 +    DEFERRED.lock().unwrap().as_ref().is_some_and(|m| m.get(&resource).is_some_and(|e| e.materialized.is_none()))
++}
++
++/// Transition states that write the texture: all its levels get pages when it materializes.
++pub(super) const DEFERRED_WRITE_STATES: u32 = (D3D12_RESOURCE_STATE_RENDER_TARGET.0
++    | D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0
++    | D3D12_RESOURCE_STATE_DEPTH_WRITE.0
++    | D3D12_RESOURCE_STATE_STREAM_OUT.0
++    | D3D12_RESOURCE_STATE_COPY_DEST.0
++    | D3D12_RESOURCE_STATE_RESOLVE_DEST.0) as u32;
++
++/// How a transition barrier (`flags`, `subresource`, `before` → `after`) that materializes a
++/// deferred texture is counted. Every transition materializes it: the real resource then sees
++/// all of the title's transitions, so its state stays the one `title_textures` uploads from.
++pub(super) fn barrier_why(flags: u32, subresource: u32, before: u32, after: u32) -> MaterializeWhy {
++    if flags == 0 && subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && (before | after) & DEFERRED_WRITE_STATES == 0 {
++        MaterializeWhy::BarrierReadOnly
++    } else {
++        MaterializeWhy::Barrier
++    }
 +}
 +
 +/// True `D3D12_RESOURCE_DESC` of a deferred placeholder (both before and after materialization)
@@ -1622,8 +1777,9 @@ index 73f38ec8..13e0fb1e 100644
 +/// Materialize the real reserved (or fallback committed) `ID3D12Resource` behind deferred
 +/// placeholder `placeholder_raw`. Safe to call concurrently from multiple threads; never holds
 +/// locks across D3D12 resource creation or OOM reclamation. When `map_all` is true (e.g. GPU
-+/// writes / non-SRV operations), all mip levels are immediately backed with pages.
-+pub(super) unsafe fn materialize_deferred(placeholder_raw: usize, map_all: bool) -> Option<ID3D12Resource> {
++/// writes / non-SRV operations), all mip levels are immediately backed with pages. `why` is
++/// counted only by the call that creates the real resource.
++pub(super) unsafe fn materialize_deferred(placeholder_raw: usize, map_all: bool, why: MaterializeWhy) -> Option<ID3D12Resource> {
 +    if placeholder_raw == 0 || !any_deferred() {
 +        return None;
 +    }
@@ -1784,6 +1940,7 @@ index 73f38ec8..13e0fb1e 100644
 +            DEFERRED_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
 +            DEFERRED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 +            DEFERRED_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            MATERIALIZE_WHY[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 +            let has_srvs = TRACKED_SRVS
 +                .lock()
 +                .unwrap()
@@ -1826,19 +1983,8 @@ index 73f38ec8..13e0fb1e 100644
 +        }
 +    }
 +
-+    if let Some(total) = reserved_total {
-+        let (first, own) = owned_pages(va, console_bytes, total as usize).unwrap_or((va, 0));
-+        for r in super::placements::placed(
-+            candidate_raw,
-+            va,
-+            (first, first + own * PAGE),
-+            super::placements::Backing::Pages(dev_key),
-+            super::placements::Kind::Sampled,
-+            &desc,
-+        ) {
-+            super::late_release::hold_unmap(r);
-+        }
-+    }
++    // (`placements` knows the texture by its placeholder, registered when it was placed: a
++    // registration now would make it newer than textures placed over its pages since)
 +
 +    if has_tracked_srvs {
 +        PENDING_DEFERRED_REWRITES
@@ -1857,19 +2003,20 @@ index 73f38ec8..13e0fb1e 100644
 +
 +/// Resolve `resource` for a PC GPU command or non-SRV view: returns `resource` unchanged when it
 +/// is not deferred, or materializes and returns the backing `ID3D12Resource` raw pointer.
-+pub(super) unsafe fn materialize_deferred_raw_or_self(resource: usize, map_all: bool) -> usize {
++pub(super) unsafe fn materialize_deferred_raw_or_self(resource: usize, map_all: bool, why: MaterializeWhy) -> usize {
 +    if resource == 0 || !any_deferred() {
 +        return resource;
 +    }
-+    match materialize_deferred(resource, map_all) {
++    match materialize_deferred(resource, map_all, why) {
 +        Some(real_res) => real_res.as_raw() as usize,
 +        None => resource,
 +    }
 +}
 +
 +/// Rewrite all tracked SRV slots belonging to recently materialized deferred textures once all
-+/// in-flight GPU submissions touching the shared view heap have retired. Called once per upload
-+/// batch and once in `prepare_title_submission` before executing title command lists.
++/// in-flight GPU submissions touching the shared view heap have retired. Called once per title
++/// submission (`prepare_title_submission`, after its texture uploads) before its command lists
++/// execute: the wait is a stall of the submitting thread, counted in `REWRITE_WAITS`.
 +pub(super) unsafe fn flush_deferred_srv_rewrites() {
 +    if !PENDING_DEFERRED_REWRITES_ANY.load(std::sync::atomic::Ordering::Acquire) {
 +        return;
@@ -1884,6 +2031,7 @@ index 73f38ec8..13e0fb1e 100644
 +        return;
 +    }
 +    let remove_after = !budget_evict_enabled();
++    let started = std::time::Instant::now();
 +    let res = with_quiescent_epochs_wait(
 +        srv_tracking_enabled(),
 +        &SHARED_VIEW_EPOCHS,
@@ -1952,6 +2100,15 @@ index 73f38ec8..13e0fb1e 100644
 +            total_rewritten
 +        },
 +    );
++    if matches!(res, Ok(_) | Err(QuiesceError::TimedOut)) {
++        let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
++        REWRITE_WAITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        REWRITE_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
++        REWRITE_WAITS[2].fetch_max(us, std::sync::atomic::Ordering::Relaxed);
++        if res.is_err() {
++            REWRITE_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        }
++    }
 +    match res {
 +        Ok(n) => {
 +            if n > 0 {
@@ -1988,7 +2145,7 @@ index 73f38ec8..13e0fb1e 100644
 +/// Remove a deferred placeholder entry on final title `Release`. Cleans up its backing `PAGES` /
 +/// `placements` / `PLACED_TEXTURES` entries and returns any materialized `ID3D12Resource` so the
 +/// caller can release it AFTER `placeholder`'s shared-heap descriptors are nulled.
-+pub(super) fn forget_deferred(resource: usize, held: bool) -> Option<ID3D12Resource> {
++pub(super) fn forget_deferred(resource: usize) -> Option<ID3D12Resource> {
 +    if resource == 0 || !any_deferred() {
 +        return None;
 +    }
@@ -2005,16 +2162,15 @@ index 73f38ec8..13e0fb1e 100644
 +    if let Some(textures) = PLACED_TEXTURES.lock().unwrap().as_mut() {
 +        textures.remove(&resource);
 +    }
++    // (as `forget_for_recycle`, which skips it now that it left `PLACED_TEXTURES`; the caller
++    // or `late_release` says when it is `gone`)
++    super::placements::released(resource);
 +    match entry.materialized {
 +        Some(real_res) => {
 +            DEFERRED_STATS[1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
 +            let real_raw = real_res.as_raw() as usize;
 +            if entry.materialized_reserved {
 +                let _ = forget_pages(real_raw, false);
-+                super::placements::released(real_raw);
-+                if !held {
-+                    super::placements::gone(real_raw);
-+                }
 +            } else {
 +                record_texel_remove(&entry.texels);
 +            }
@@ -2047,8 +2203,15 @@ index 73f38ec8..13e0fb1e 100644
 +                .sum()
 +        })
 +        .unwrap_or(0);
++    let why = MaterializeWhy::NAMES
++        .iter()
++        .zip(&MATERIALIZE_WHY)
++        .map(|(name, n)| format!("{name} {}", n.load(std::sync::atomic::Ordering::Relaxed)))
++        .collect::<Vec<_>>()
++        .join(", ");
++    let w = |i: usize| REWRITE_WAITS[i].load(std::sync::atomic::Ordering::Relaxed);
 +    Some(format!(
-+        "deferred lazy textures: live {} deferred (~{}x2M VA saved) + {} materialized; total: {} created, {} materialized, {} srv-rewritten, {} destroyed-deferred",
++        "deferred lazy textures: live {} deferred (~{}x2M VA saved) + {} materialized; total: {} created, {} materialized, {} srv-rewritten, {} destroyed-deferred; materialized by: {why}; srv-rewrite flushes {} ({} ms waited, max {} ms, {} timed out)",
 +        s(0),
 +        saved_2m,
 +        s(1),
@@ -2056,24 +2219,28 @@ index 73f38ec8..13e0fb1e 100644
 +        s(3),
 +        s(4),
 +        s(5),
++        w(0),
++        w(1) / 1000,
++        w(2) / 1000,
++        w(3),
 +    ))
 +}
 +
  /// A texture backed by one of the aliasable D3D12 heaps.
  pub(super) fn is_placed_texture(resource: usize) -> bool {
      PLACED_TEXTURES.lock().unwrap().as_ref().is_some_and(|textures| textures.contains(&resource))
-@@ -744,6 +1545,10 @@ pub(super) fn forget_tracked_after_resource_release(
+@@ -744,6 +1646,10 @@ pub(super) fn forget_tracked_after_resource_release(
  }
  
  fn forget_resource_backing(resource: usize) {
-+    if let Some(real_res) = forget_deferred(resource, false) {
++    if let Some(real_res) = forget_deferred(resource) {
 +        drop(real_res);
 +        return;
 +    }
      let _ = forget_for_recycle(resource, false);
  }
  
-@@ -1300,19 +2105,13 @@ fn pages_eligible(desc: &D3D12_RESOURCE_DESC, tiled_tier: i32) -> (bool, bool, &
+@@ -1300,19 +2206,13 @@ fn pages_eligible(desc: &D3D12_RESOURCE_DESC, tiled_tier: i32) -> (bool, bool, &
      pages_eligible_with_zero(desc, tiled_tier, false)
  }
  
@@ -2095,7 +2262,7 @@ index 73f38ec8..13e0fb1e 100644
      if pages.is_empty() {
          return false;
      }
-@@ -1332,6 +2131,22 @@ fn sampled_pages_eligible(
+@@ -1332,6 +2232,22 @@ fn sampled_pages_eligible(
      })
  }
  
@@ -2118,7 +2285,7 @@ index 73f38ec8..13e0fb1e 100644
  /// A pool tile: (pool heap, tile in it).
  type Tile = (u32, u32);
  
-@@ -1749,6 +2564,21 @@ fn record_texel_insert(texels: &Option<TexelMeta>) {
+@@ -1749,6 +2665,21 @@ fn record_texel_insert(texels: &Option<TexelMeta>) {
      }
  }
  
@@ -2140,7 +2307,7 @@ index 73f38ec8..13e0fb1e 100644
  impl Levels {
      /// Its tiles that have pages.
      fn mapped_tiles(&self) -> u64 {
-@@ -2091,6 +2921,13 @@ struct Pages {
+@@ -2091,6 +3022,13 @@ struct Pages {
      /// True when Tier-1 lazy read-only sampled textures are enabled (either via intact NULL/zero-block
      /// superpages or via an explicit `zero_heap`).
      tier1_lazy_enabled: bool,
@@ -2154,7 +2321,7 @@ index 73f38ec8..13e0fb1e 100644
      /// pages (64 KiB each) per backing pool heap
      pool_pages: u32,
      /// minimum sampled-texture bytes to use reserved pages unless aliasing an existing page
-@@ -2242,6 +3079,8 @@ fn reserve_page_wait(waited: &mut HashMap<usize, u64>, queue: usize, value: u64)
+@@ -2242,6 +3180,8 @@ fn reserve_page_wait(waited: &mut HashMap<usize, u64>, queue: usize, value: u64)
  /// A 4 MiB (64-tile) heap covers up to a 2048x2048 BC7 mip 0 in a single contiguous range so
  /// vkd3d-proton emits whole-subresource binds and the kernel coalesces adjacent tile mappings.
  const ZERO_HEAP_TILES_CHOICES: [u32; 4] = [64, 32, 16, 1];
@@ -2163,7 +2330,7 @@ index 73f38ec8..13e0fb1e 100644
  /// Transient staging upload buffer cap used once at device init to clear the zero heap.
  const ZERO_UPLOAD_BYTES: usize = 1 << 20;
  
-@@ -2279,20 +3118,20 @@ fn fill_zero_tile_ranges(
+@@ -2279,20 +3219,20 @@ fn fill_zero_tile_ranges(
      }
  }
  
@@ -2189,7 +2356,7 @@ index 73f38ec8..13e0fb1e 100644
          let heap_desc = D3D12_HEAP_DESC {
              SizeInBytes: tiles as u64 * PAGE as u64,
              Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-@@ -2361,6 +3200,46 @@ unsafe fn alloc_zero_tile_heap(
+@@ -2361,6 +3301,46 @@ unsafe fn alloc_zero_tile_heap(
      Some((heap, tiles))
  }
  
@@ -2236,7 +2403,7 @@ index 73f38ec8..13e0fb1e 100644
  impl Pages {
      unsafe fn new(dev: &ID3D12Device) -> Option<Pages> {
          let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-@@ -2387,6 +3266,17 @@ impl Pages {
+@@ -2387,6 +3367,17 @@ impl Pages {
              None
          };
          let tier1_lazy_enabled = null_safe || zero_heap.is_some();
@@ -2254,7 +2421,7 @@ index 73f38ec8..13e0fb1e 100644
          let pool_pages = resolved_pool_pages();
          let sampled_min_bytes = sampled_pages_min_bytes_for(
              std::env::var("XCL_VRAM_SAMPLED_PAGES_MIN_KB").ok().as_deref(),
-@@ -2434,6 +3324,8 @@ impl Pages {
+@@ -2434,6 +3425,8 @@ impl Pages {
              tiled_tier,
              zero_heap,
              tier1_lazy_enabled,
@@ -2263,7 +2430,7 @@ index 73f38ec8..13e0fb1e 100644
              pool_pages,
              sampled_min_bytes,
              last_reclaim: std::time::Instant::now(),
-@@ -3037,6 +3929,7 @@ unsafe fn place_on_pages_reason(
+@@ -3037,6 +4030,7 @@ unsafe fn place_on_pages_reason(
      let recycle_key = (!require_aligned && clear.is_null() && tiled.Flags.0 == 0 && reserved_pool_enabled())
          .then(|| ReservedKey::from_desc(&tiled, state));
      let mut pooled = None;
@@ -2271,7 +2438,7 @@ index 73f38ec8..13e0fb1e 100644
      let effective_lazy;
      let mut reject_reason: Option<&'static str> = None;
      let mut fail_kind = CommittedReason::NotReservable;
-@@ -3083,8 +3976,21 @@ unsafe fn place_on_pages_reason(
+@@ -3083,8 +4077,21 @@ unsafe fn place_on_pages_reason(
          } else {
              let ok = *pages.reservable_cache.entry((tiled.Format.0, tiled.SampleDesc.Count)).or_insert_with(|| reservable(dev, &tiled));
              if ok {
@@ -2295,7 +2462,7 @@ index 73f38ec8..13e0fb1e 100644
                  }
              } else {
                  fail_kind = CommittedReason::NotReservable;
-@@ -3099,6 +4005,67 @@ unsafe fn place_on_pages_reason(
+@@ -3099,6 +4106,81 @@ unsafe fn place_on_pages_reason(
          }
          return Err(fail_kind);
      }
@@ -2355,6 +2522,20 @@ index 73f38ec8..13e0fb1e 100644
 +                    DEFERRED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 +                    DEFERRED_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 +                    PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(placeholder_raw);
++                    // In `placements` now, in placement order, by the title's object: older
++                    // targets it supersedes leave the shared pages as for a reserved texture, and
++                    // newer ones over its pages stay newer when it materializes later.
++                    let (first, own) = owned_pages(va, console_bytes, usize::MAX).unwrap_or((va, 0));
++                    for r in super::placements::placed(
++                        placeholder_raw,
++                        va,
++                        (first, first + own * PAGE),
++                        super::placements::Backing::Pages(dev_key),
++                        super::placements::Kind::Sampled,
++                        desc,
++                    ) {
++                        super::late_release::hold_unmap(r);
++                    }
 +                    return Ok(hr);
 +                }
 +            }
@@ -2363,7 +2544,7 @@ index 73f38ec8..13e0fb1e 100644
      let (hr, cached_total) = if let Some((pooled_raw, cached_total)) = pooled {
          type QiFn = unsafe extern "system" fn(*mut c_void, *const windows_sys::core::GUID, *mut *mut c_void) -> HRESULT;
          type RelFn = unsafe extern "system" fn(*mut c_void) -> u32;
-@@ -3265,6 +4232,14 @@ pub(super) unsafe fn unmap_superseded_target(res: &ID3D12Resource) {
+@@ -3265,6 +4347,14 @@ pub(super) unsafe fn unmap_superseded_target(res: &ID3D12Resource) {
  }
  
  unsafe fn unmap_placed(res: &ID3D12Resource, immediate_cool: bool) {
@@ -2378,7 +2559,7 @@ index 73f38ec8..13e0fb1e 100644
      let mut dev: Option<ID3D12Device> = None;
      if res.GetDevice(&mut dev).is_err() {
          return;
-@@ -3312,6 +4287,14 @@ unsafe fn unmap_placed(res: &ID3D12Resource, immediate_cool: bool) {
+@@ -3312,6 +4402,14 @@ unsafe fn unmap_placed(res: &ID3D12Resource, immediate_cool: bool) {
  
  /// Re-map a previously unmapped placed texture when the newer placement shadowing it is released.
  pub(super) unsafe fn remap_if_unmapped(res: &ID3D12Resource) -> bool {
@@ -2393,7 +2574,7 @@ index 73f38ec8..13e0fb1e 100644
      let mut dev: Option<ID3D12Device> = None;
      if res.GetDevice(&mut dev).is_err() {
          return false;
-@@ -3399,19 +4382,7 @@ fn forget_pages(resource: usize, held: bool) -> Option<RecycleInfo> {
+@@ -3399,19 +4497,7 @@ fn forget_pages(resource: usize, held: bool) -> Option<RecycleInfo> {
                  }
              }
          }
@@ -2414,7 +2595,7 @@ index 73f38ec8..13e0fb1e 100644
          if t.mapped {
              pages.release_tiles(t.used, t.used_extra, now, false);
              for (used, used_extra) in take_level_tiles(t.levels.as_mut()) {
-@@ -4216,6 +5187,17 @@ pub(super) unsafe fn place_pages_with_reason(
+@@ -4216,6 +5302,17 @@ pub(super) unsafe fn place_pages_with_reason(
  /// by this call - the queue the texture is used on next has to wait for that (`before_execute`),
  /// and what the pages held before is another texture's.
  pub(super) unsafe fn map_levels(res: &ID3D12Resource, levels: Option<&[u32]>) -> Vec<u32> {
@@ -2422,7 +2603,7 @@ index 73f38ec8..13e0fb1e 100644
 +    let deferred_real = if is_deferred(orig_key) {
 +        match materialized_resource(orig_key) {
 +            Some(real_res) => Some(real_res),
-+            None if levels.is_none() => materialize_deferred(orig_key, false),
++            None if levels.is_none() => materialize_deferred(orig_key, false, MaterializeWhy::GpuWrite),
 +            None => return Vec::new(),
 +        }
 +    } else {
@@ -2432,7 +2613,7 @@ index 73f38ec8..13e0fb1e 100644
      let key = res.as_raw() as usize;
      let mut g = PAGES.lock().unwrap();
      for (&dev_key, pages) in g.iter_mut() {
-@@ -4322,7 +5304,8 @@ static LEVELS_GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
+@@ -4322,7 +5419,8 @@ static LEVELS_GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
  /// The tiles of texture `resource` (lazy levels) that have pages: for a test.
  #[cfg(test)]
  pub(super) fn mapped_level_tiles(resource: usize) -> Option<u64> {
@@ -2442,7 +2623,7 @@ index 73f38ec8..13e0fb1e 100644
  }
  
  /// Record which mip levels of placed sampled texture `resource` an SRV can sample.
-@@ -4334,9 +5317,48 @@ pub(super) fn note_srv(resource: usize, desc: Option<&D3D12_SHADER_RESOURCE_VIEW
+@@ -4334,9 +5432,48 @@ pub(super) fn note_srv(resource: usize, desc: Option<&D3D12_SHADER_RESOURCE_VIEW
          return;
      }
      let record_touch = super::memory_report::tile_telemetry_enabled();
@@ -2492,7 +2673,7 @@ index 73f38ec8..13e0fb1e 100644
          if record_touch {
              t.touch_mask |= TOUCH_SRV;
          }
-@@ -4357,9 +5379,20 @@ pub(super) fn note_touch(resource: usize, bits: u8) {
+@@ -4357,9 +5494,20 @@ pub(super) fn note_touch(resource: usize, bits: u8) {
      if !super::memory_report::tile_telemetry_enabled() || resource == 0 || bits == 0 || !is_placed_texture(resource) {
          return;
      }
@@ -2514,7 +2695,7 @@ index 73f38ec8..13e0fb1e 100644
              t.touch_mask |= bits;
              return;
          }
-@@ -4371,6 +5404,17 @@ pub(super) fn target_va_bytes(resource: usize) -> Option<(usize, usize)> {
+@@ -4371,6 +5519,17 @@ pub(super) fn target_va_bytes(resource: usize) -> Option<(usize, usize)> {
      if resource == 0 || !is_placed_texture(resource) {
          return None;
      }
@@ -2532,7 +2713,7 @@ index 73f38ec8..13e0fb1e 100644
      let g = PAGES.lock().unwrap();
      for pages in g.values().flatten() {
          if let Some(t) = pages.targets.get(&resource) {
-@@ -4383,12 +5427,14 @@ pub(super) fn target_va_bytes(resource: usize) -> Option<(usize, usize)> {
+@@ -4383,12 +5542,14 @@ pub(super) fn target_va_bytes(resource: usize) -> Option<(usize, usize)> {
  
  /// Whether `resource` is a texture whose levels get their pages one by one (`map_levels`).
  pub(super) fn has_lazy_levels(resource: usize) -> bool {
@@ -2549,7 +2730,7 @@ index 73f38ec8..13e0fb1e 100644
  }
  
  /// Bitmask of mip levels currently backed by private pool pages for a lazy-level texture
-@@ -4396,9 +5442,10 @@ pub(super) fn has_unmapped_levels(resource: usize) -> bool {
+@@ -4396,9 +5557,10 @@ pub(super) fn has_unmapped_levels(resource: usize) -> bool {
  /// Skipping subresources with bit 0 in `texture_upload` prevents copies from touching unmapped
  /// tiles or the Tier-1 shared zero tile and avoids staging megabytes of zero mips.
  pub(super) fn mapped_level_mask(resource: usize) -> Option<u64> {
@@ -2561,7 +2742,7 @@ index 73f38ec8..13e0fb1e 100644
          let lv = t.levels.as_ref()?;
          let mut mask = 0u64;
          for (k, group) in lv.groups.iter().enumerate() {
-@@ -7232,4 +8279,269 @@ mod tests {
+@@ -7232,4 +8394,352 @@ mod tests {
          let target = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..tex2d };
          assert_eq!(classify_skipped_pages_reason(&target, false, true, 100, 8192, u64::MAX), CommittedReason::TargetFlags);
      }
@@ -2826,8 +3007,91 @@ index 73f38ec8..13e0fb1e 100644
 +
 +        // Clean up synthetic test entries.
 +        forget_srv_heap(777);
-+        assert!(forget_deferred(deferred_res, false).is_none());
++        assert!(forget_deferred(deferred_res).is_none());
 +        PLACED_TEXTURES.lock().unwrap().as_mut().map(|s| s.remove(&regular_placed));
++        assert!(!is_deferred(deferred_res));
++    }
++
++    #[test]
++    fn deferred_barrier_reasons_and_untracked_descriptor_copies() {
++        let _lock = VRAM_TEST_LOCK.lock().unwrap();
++        let prev_deferred = DEFERRED_LAZY_FOR_TEST.swap(true, std::sync::atomic::Ordering::SeqCst);
++        let prev_evict = SRV_TRACKING_FOR_TEST.swap(false, std::sync::atomic::Ordering::SeqCst);
++        struct Reset(bool, bool);
++        impl Drop for Reset {
++            fn drop(&mut self) {
++                DEFERRED_LAZY_FOR_TEST.store(self.0, std::sync::atomic::Ordering::SeqCst);
++                SRV_TRACKING_FOR_TEST.store(self.1, std::sync::atomic::Ordering::SeqCst);
++            }
++        }
++        let _reset = Reset(prev_deferred, prev_evict);
++        assert_eq!(MaterializeWhy::NAMES.len(), MaterializeWhy::GpuWrite as usize + 1);
++
++        let deferred_res = 0xD000_3000usize;
++        PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(deferred_res);
++        DEFERRED.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(
++            deferred_res,
++            DeferredEntry {
++                dev_key: 0x1,
++                va: 0x4100_0000,
++                desc: D3D12_RESOURCE_DESC::default(),
++                initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
++                console_bytes: Some(1 << 20),
++                placeholder_array: 1,
++                materialized: None,
++                materialized_reserved: false,
++                texels: None,
++                touch_mask: 0,
++            },
++        );
++        DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        DEFERRED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        DEFERRED_STATS[2].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++
++        // Transitions are counted apart when they only read: whole resource, unsplit.
++        let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        let ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32;
++        let both = (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) as u32;
++        assert_eq!(barrier_why(0, all, 0, ps), MaterializeWhy::BarrierReadOnly);
++        assert_eq!(barrier_why(0, all, ps, both), MaterializeWhy::BarrierReadOnly);
++        assert_eq!(barrier_why(0, 3, both, ps), MaterializeWhy::Barrier);
++        assert_eq!(barrier_why(D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 as u32, all, both, ps), MaterializeWhy::Barrier);
++        assert_eq!(barrier_why(0, all, both, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32), MaterializeWhy::Barrier);
++        assert_eq!(barrier_why(0, all, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, ps), MaterializeWhy::Barrier);
++
++        // A tracked view of the placeholder copied into a slot without a shared-heap place is
++        // found (that copy is not tracked); copies into shared slots and copies of stale words
++        // are not.
++        let make_slot = |k: u32, shared: bool| super::super::console_heap::Slot {
++            generation: 778,
++            at: 0x1000 + (k as usize) * 32,
++            index: 100 + 2 * k,
++            pc_srv: 0x2000 + (k as u64) * 64,
++            pc_uav: 0x2000 + (k as u64) * 64 + 32,
++            pc_gpu_uav: 0,
++            sampler: false,
++            shared_srv: if shared { 0x3000 + (k as u64) * 64 } else { 0 },
++            k,
++            remaining: 8,
++        };
++        let words = [100, 1, 2, 0x8000_0000, 0, 0, 0, 0];
++        track_srv(0x1, deferred_res, &make_slot(0, true), None, words);
++        let copies = [
++            (make_slot(0, true), make_slot(1, true), words, words),
++            (make_slot(0, true), make_slot(2, false), words, words),
++            (make_slot(0, true), make_slot(3, false), [7; 8], words),
++        ];
++        let found = untracked_deferred_copies(&copies);
++        assert_eq!(found.iter().map(|&(pc, res, _)| (pc, res)).collect::<Vec<_>>(), vec![(make_slot(2, false).pc_srv, deferred_res)]);
++
++        let summary = deferred_lazy_summary().expect("deferred summary");
++        assert!(summary.contains("materialized by: upload "), "{summary}");
++        assert!(summary.contains(", barrier-read-only "), "{summary}");
++        assert!(summary.contains("srv-rewrite flushes"), "{summary}");
++
++        forget_srv_heap(778);
++        assert!(forget_deferred(deferred_res).is_none());
++        assert!(untracked_deferred_copies(&copies).is_empty(), "nothing deferred: nothing to rebind");
 +        assert!(!is_deferred(deferred_res));
 +    }
  }
@@ -2845,6 +3109,3 @@ index 3f21e641..9d66e276 100644
                  if let Some(sparse_line) = crate::hle::d3d12x::sparse::tile_activity_breakdown() {
                      crate::xlog_info!("{sparse_line}");
                  }
--- 
-2.48.1.windows.1
-
