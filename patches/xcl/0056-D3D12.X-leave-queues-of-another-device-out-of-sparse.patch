@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 11:26:27 +0100
+Subject: [PATCH] D3D12.X: leave queues of another device out of sparse submit
+ preparation
+
+XCL's queue hooks sit on the D3D12 runtime's shared vtables, so a queue of
+any device runs `prepare_title_submission`, and `sparse::before_execute`
+made it wait on the sparse windows' fence. A queue of another device (a
+second adapter of a machine with two GPUs, or a library's own device)
+cannot wait on that fence: `ID3D12CommandQueue::Wait` fails with
+E_INVALIDARG, the preparation reports RetryRequired three times and the
+title is ended (0x80004005) before its submission.
+
+Its lists cannot reach the windows' resources either, so there is nothing
+to upload or wait for on that queue: `before_execute_locked` now returns
+Ready for a queue whose device is not the state's (compared by IUnknown
+identity; unknown devices keep the old path), and logs it once. The
+windows' journals stay for the next submit on their own device.
+
+Found on an RTX 3060 Laptop with a second adapter: the full GPU lib suite
+was ended after ~1156 of 2975 tests when
+`gpu_sparse_vram_descriptors_buffers_and_xmem` had built the sparse state
+on XCL's device (adapter LUID 65907) and
+`bind::tests::gpu_two_pass_indirect_commands_keep_their_own_records`
+submitted on a device of the default adapter (LUID 64759). Reproduces on
+the upstream pin without TrinityXSX patches. With this change the suite
+runs to completion.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/sparse.rs | 58 +++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index 64d2e10d..fa9d10cf 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -4535,6 +4535,19 @@ impl State {
+         }
+     }
+ 
++    /// Whether `queue` was made by the device the windows live on. A queue of another device (a
++    /// second adapter, or a library's device of its own) cannot reach the windows' resources, and a
++    /// wait on `fence` there fails (E_INVALIDARG): its submits have nothing of the windows to wait
++    /// for. (False only when both devices are known and differ.)
++    unsafe fn serves_queue(&self, queue: &ID3D12CommandQueue) -> bool {
++        let mut dev: Option<windows::core::IUnknown> = None;
++        if queue.GetDevice(&mut dev).is_err() {
++            return true;
++        }
++        let (Some(dev), Ok(own)) = (dev, self.dev.cast::<windows::core::IUnknown>()) else { return true };
++        dev.as_raw() == own.as_raw()
++    }
++
+     /// Acquire the next upload command slot, or return a ticket to wait for without `STATE`.
+     unsafe fn begin_slot(&mut self) -> BeginSlot {
+         let next_slot = self.next_slot;
+@@ -9374,6 +9387,15 @@ unsafe fn before_execute_locked(
+         note_transfer_metrics(look.as_deref_mut(), metric_runs.as_ref());
+         return PreparationOutcome::Ready;
+     };
++    if !s.serves_queue(queue) {
++        // (the windows' journals stay for the next submit on their own device)
++        static TOLD: AtomicBool = AtomicBool::new(false);
++        if !TOLD.swap(true, Ordering::Relaxed) {
++            crate::xlog_info!("sparse windows: a queue of another D3D12 device submitted; its lists cannot reach the windows, so nothing is uploaded or waited for there");
++        }
++        note_transfer_metrics(look.as_deref_mut(), metric_runs.as_ref());
++        return PreparationOutcome::Ready;
++    }
+     if MIRROR_ASKING.swap(false, Ordering::AcqRel) {
+         s.asks.append(&mut MIRROR_ASKS.lock().unwrap());
+     }
+@@ -12317,6 +12339,42 @@ mod tests {
+         s.slots.push(UploadSlot { alloc, list, fence_val });
+     }
+ 
++    /// A submit on a queue of another device (another adapter of a machine with two GPUs) does not
++    /// wait on the windows' fence: that wait fails, and the title was stopped for it.
++    #[test]
++    fn a_queue_of_another_device_is_not_served() {
++        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
++        use windows::Win32::Graphics::Dxgi::*;
++
++        unsafe {
++            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
++            let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP");
++            let mut dev: Option<ID3D12Device> = None;
++            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).expect("WARP D3D12 device");
++            let dev = dev.expect("WARP D3D12 device");
++            let s = new_state(&dev, Vec::new()).expect("state");
++            assert!(s.serves_queue(&s.queue), "the state's own queue");
++            let same: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("queue");
++            assert!(s.serves_queue(&same), "another queue of the state's device");
++
++            let mut other: Option<ID3D12Device> = None;
++            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut other).is_err() {
++                crate::gpu::recomp::runner::skip_test("no GPU");
++                return;
++            }
++            let other = other.expect("D3D12 device");
++            let identity = |d: &ID3D12Device| d.cast::<windows::core::IUnknown>().expect("IUnknown").as_raw();
++            if identity(&other) == identity(&dev) {
++                crate::gpu::recomp::runner::skip_test("no D3D12 device apart from WARP");
++                return;
++            }
++            let foreign: ID3D12CommandQueue = other.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("queue");
++            assert!(!s.serves_queue(&foreign), "a queue of another device");
++            // (what the submit would do without the check: the wait the title was stopped for)
++            assert!(super::super::real::native_queue_wait(&foreign, &s.fence, s.value + 1).is_err(), "a wait on another device's fence fails");
++        }
++    }
++
+     #[test]
+     fn begin_slot_skips_a_busy_head_for_a_ready_slot() {
+         use windows_sys::Win32::System::Memory::MEM_RELEASE;
