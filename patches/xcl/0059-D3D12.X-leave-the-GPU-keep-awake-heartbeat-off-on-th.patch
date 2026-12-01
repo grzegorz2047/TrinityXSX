@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:14:46 +0100
+Subject: [PATCH] D3D12.X: leave the GPU keep-awake heartbeat off on the PS5 by
+ default
+
+`gpu_awake` enables its async-compute heartbeat automatically on AMD
+adapters. The PS5's RADV under Wine reports AMD (vendor 0x1002), so the
+heartbeat ran there too, keeping up to two 64-thread, 400k-step compute
+dispatches in flight while the title submits. On the PS5 that work
+competes with the title for the GPU instead of keeping clocks up.
+
+A retail title on the PS5, 60 s bench in its menu, both runs with
+XCL_VRAM_PAGES_TIER1=0:
+- heartbeat on (default): 33.45 fps avg, p50 25.3 ms, p99 136.5 ms,
+  36 frames over 100 ms
+- XCL_GPU_AWAKE=0: 47.65 fps avg, p50 17.0 ms, p99 39.3 ms, 19 frames
+  over 100 ms
+
+`XCL_GPU_AWAKE` unset/auto now leaves it off when the adapter is the
+PS5 under Wine (`vram::adapter_is_ps5`, made `pub(super)`) and logs that
+once; `XCL_GPU_AWAKE=1` still forces it on there. Other AMD hosts are
+unchanged. The unit test covers the PS5 case.
+---
+ crates/xcl/src/hle/d3d12x/gpu_awake.rs | 34 +++++++++++++++++---------
+ crates/xcl/src/hle/d3d12x/real.rs      |  2 +-
+ crates/xcl/src/hle/d3d12x/vram.rs      |  2 +-
+ 3 files changed, 24 insertions(+), 14 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/gpu_awake.rs b/crates/xcl/src/hle/d3d12x/gpu_awake.rs
+index 141385f0..8531be5a 100644
+--- a/crates/xcl/src/hle/d3d12x/gpu_awake.rs
++++ b/crates/xcl/src/hle/d3d12x/gpu_awake.rs
+@@ -10,7 +10,9 @@
+ //! Controlled by `XCL_GPU_AWAKE`:
+ //! - `0` / `off` / `false`: disabled
+ //! - `1` / `on` / `true`: forced on
+-//! - unset / `auto` / other: enabled automatically on AMD adapters (`vendor_id == 0x1002`)
++//! - unset / `auto` / other: enabled automatically on AMD adapters (`vendor_id == 0x1002`), except
++//!   the PS5's RADV under Wine (`vram::adapter_is_ps5`): there the heartbeat's compute work competes
++//!   with the title for the GPU (a retail title's menu: 33.5 fps with it, 47.7 without, p99 137 → 39 ms)
+ 
+ use std::ffi::c_void;
+ use std::mem::ManuallyDrop;
+@@ -71,11 +73,11 @@ fn parse_mode(val: Option<&str>) -> Mode {
+     }
+ }
+ 
+-fn should_enable(mode: Mode, vendor_id: u32) -> bool {
++fn should_enable(mode: Mode, vendor_id: u32, ps5: bool) -> bool {
+     match mode {
+         Mode::Off => false,
+         Mode::On => true,
+-        Mode::Auto => vendor_id == AMD_VENDOR_ID,
++        Mode::Auto => vendor_id == AMD_VENDOR_ID && !ps5,
+     }
+ }
+ 
+@@ -106,13 +108,17 @@ pub(super) fn stop() {
+ }
+ 
+ /// Start the GPU keep-awake heartbeat thread if enabled by `XCL_GPU_AWAKE` (auto-enabled on AMD
+-/// `vendor_id == 0x1002`). Idempotent via `OnceLock`.
++/// `vendor_id == 0x1002`, but not on the PS5: `adapter`, the adapter's name). Idempotent via `OnceLock`.
+ ///
+ /// # Safety
+ /// `device` must be a valid live `ID3D12Device`.
+-pub(super) unsafe fn start(device: &ID3D12Device, vendor_id: u32) {
++pub(super) unsafe fn start(device: &ID3D12Device, vendor_id: u32, adapter: &str) {
+     let mode = configured_mode();
+-    if !should_enable(mode, vendor_id) {
++    let ps5 = crate::util::under_wine() && super::vram::adapter_is_ps5(adapter);
++    if !should_enable(mode, vendor_id, ps5) {
++        if mode == Mode::Auto && ps5 {
++            crate::xlog_info!("D3D12.X: GPU keep-awake heartbeat off on the PS5 (XCL_GPU_AWAKE=1 to force it on)");
++        }
+         return;
+     }
+     let dev_clone = device.clone();
+@@ -395,12 +401,16 @@ mod tests {
+         }
+ 
+         // Auto enables only for AMD (0x1002); On/Off override regardless of vendor.
+-        assert!(should_enable(Mode::Auto, AMD_VENDOR_ID));
+-        assert!(!should_enable(Mode::Auto, 0x10DE)); // NVIDIA
+-        assert!(!should_enable(Mode::Auto, 0x8086)); // Intel
+-        assert!(!should_enable(Mode::Off, AMD_VENDOR_ID));
+-        assert!(should_enable(Mode::On, 0x10DE));
+-        assert!(should_enable(Mode::On, 0x8086));
++        assert!(should_enable(Mode::Auto, AMD_VENDOR_ID, false));
++        assert!(!should_enable(Mode::Auto, 0x10DE, false)); // NVIDIA
++        assert!(!should_enable(Mode::Auto, 0x8086, false)); // Intel
++        assert!(!should_enable(Mode::Off, AMD_VENDOR_ID, false));
++        assert!(should_enable(Mode::On, 0x10DE, false));
++        assert!(should_enable(Mode::On, 0x8086, false));
++        // The PS5's RADV reports AMD, but Auto leaves the heartbeat off there; On still forces it.
++        assert!(!should_enable(Mode::Auto, AMD_VENDOR_ID, true));
++        assert!(should_enable(Mode::On, AMD_VENDOR_ID, true));
++        assert!(!should_enable(Mode::Off, AMD_VENDOR_ID, true));
+     }
+ 
+     #[test]
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 0cb3d665..b07f1080 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -1055,7 +1055,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
+         let crate::gpu::adapter::Device { device, name, warp, level, vendor } =
+             crate::gpu::adapter::create_device(&factory, &list)?;
+         if !warp {
+-            super::gpu_awake::start(&device, vendor);
++            super::gpu_awake::start(&device, vendor, &name);
+             if level != D3D_FEATURE_LEVEL_12_0 {
+                 crate::xlog_warn!("D3D12: no adapter gives feature level 12_0 – {name}");
+             }
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 7d9cd4a1..44566c06 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -2199,7 +2199,7 @@ fn tier1_null_tiles_safe_for(env: Option<&str>, ps5: bool) -> bool {
+ 
+ /// The PS5's RADV through vkd3d-proton: its adapter is named "PS5"
+ /// (`real::adapter_name`: "PS5 (8160 MiB VRAM), feature level 11_0").
+-fn adapter_is_ps5(name: &str) -> bool {
++pub(super) fn adapter_is_ps5(name: &str) -> bool {
+     name == "PS5" || name.starts_with("PS5 (")
+ }
+ 
