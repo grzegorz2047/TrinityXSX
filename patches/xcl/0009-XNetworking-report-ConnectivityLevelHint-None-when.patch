@@ -8,10 +8,10 @@ Subject: [PATCH] XNetworking: report ConnectivityLevelHint::None when
  1 file changed, 16 insertions(+)
 
 diff --git a/crates/xcl/src/hle/xgameruntime/networking.rs b/crates/xcl/src/hle/xgameruntime/networking.rs
-index 39e9078..e445b22 100644
+index eefcc988..c001073f 100644
 --- a/crates/xcl/src/hle/xgameruntime/networking.rs
 +++ b/crates/xcl/src/hle/xgameruntime/networking.rs
-@@ -593,6 +593,22 @@ pub unsafe extern "system" fn XNetworkingGetConnectivityHint(out: *mut XNetworki
+@@ -611,6 +611,22 @@ pub unsafe extern "system" fn XNetworkingGetConnectivityHint(out: *mut XNetworki
      if out.is_null() {
          return E_INVALIDARG;
      }

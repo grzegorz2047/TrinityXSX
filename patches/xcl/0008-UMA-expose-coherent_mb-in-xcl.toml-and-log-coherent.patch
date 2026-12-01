@@ -10,7 +10,7 @@ Subject: [PATCH] UMA: expose coherent_mb in xcl.toml and log coherent
  3 files changed, 18 insertions(+)
 
 diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
-index 8a25cc3..29a023d 100644
+index 8a25cc3a..29a023d7 100644
 --- a/crates/xcl/src/config.rs
 +++ b/crates/xcl/src/config.rs
 @@ -28,6 +28,10 @@ pub struct Config {
@@ -33,10 +33,10 @@ index 8a25cc3..29a023d 100644
              log_to_stderr: true,
              exe: String::new(),
 diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
-index 46efac5..b5734f3 100644
+index b4a57447..12a8d139 100644
 --- a/crates/xcl/src/hle/d3d12x/real.rs
 +++ b/crates/xcl/src/hle/d3d12x/real.rs
-@@ -1987,6 +1987,16 @@ unsafe fn place_console_texture(this: *mut c_void, desc: usize, state: usize, cl
+@@ -2010,6 +2010,16 @@ unsafe fn place_console_texture(this: *mut c_void, desc: usize, state: usize, cl
      let align = (align as usize).max(0x1_0000);
      let bytes = (size as usize).div_ceil(align) * align;
      if u.size().saturating_sub(u.used()) < bytes + COHERENT_KEPT {
@@ -54,7 +54,7 @@ index 46efac5..b5734f3 100644
      }
      let p = u.alloc(bytes, align)? as usize;
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 90b9e05..13d1e7a 100644
+index 126d12eb..d9d09023 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
 @@ -86,6 +86,9 @@ pub fn host_main(boot_path: &Path) -> i32 {

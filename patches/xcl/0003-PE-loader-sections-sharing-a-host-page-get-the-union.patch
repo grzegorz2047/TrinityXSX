@@ -8,7 +8,7 @@ Subject: [PATCH] PE loader: sections sharing a host page get the union
  1 file changed, 130 insertions(+), 6 deletions(-)
 
 diff --git a/crates/xcl/src/loader.rs b/crates/xcl/src/loader.rs
-index bb38bb8..9dfe414 100644
+index 27e47736..cff6f04c 100644
 --- a/crates/xcl/src/loader.rs
 +++ b/crates/xcl/src/loader.rs
 @@ -37,10 +37,75 @@ fn cache_dir() -> PathBuf {
@@ -110,7 +110,7 @@ index bb38bb8..9dfe414 100644
          }
          windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(
              windows_sys::Win32::System::Threading::GetCurrentProcess(),
-@@ -427,6 +495,62 @@ pub fn on_tls_event(reason: u32) {
+@@ -441,6 +509,62 @@ pub fn on_tls_event(reason: u32) {
  mod tests {
      use super::*;
  

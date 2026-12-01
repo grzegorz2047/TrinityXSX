@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 07:33:26 +0100
+Subject: [PATCH] Memory: fall back to checked direct copies when
+ current-process NtWriteVirtualMemory is unavailable under Wine
+
+Wine's NtWriteVirtualMemory has no GetCurrentProcess() fast path and always delegates to wineserver ptrace. On environments where ptrace is stubbed or restricted (such as PS5), every WriteProcessMemory/NtWriteVirtualMemory(GetCurrentProcess(), ...) call fails with STATUS_ACCESS_DENIED (ERROR_ACCESS_DENIED). In title_textures::write_changed_pages this silently failed texture writeback on fence completion, permanently freezing ID3D12Fence::GetCompletedValue() and preventing upload-heap reclamation until OOM; it also broke DirectStorage sparse/parallel destination writes. Centralize checked current-process writes in util::write_current_process_checked / pages_writable: keep NtWriteVirtualMemory on Windows (falling back only on STATUS_ACCESS_DENIED after verifying page writability), and under Wine verify committed writable non-guard pages via VirtualQuery (or coherent UMA window membership) before copying directly.
+---
+ crates/xcl/src/hle/d3d12x/title_textures.rs |  58 ++++-
+ crates/xcl/src/hle/dstorage.rs              |   8 +-
+ crates/xcl/src/hle/dstorage/parallel.rs     |  18 +-
+ crates/xcl/src/util.rs                      | 230 ++++++++++++++++++++
+ 4 files changed, 284 insertions(+), 30 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index d809b1c2..aad8c2da 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -4042,11 +4042,16 @@ fn changed_page_runs(at: usize, old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
+ /// so publishing large GPU-written textures does not pay a per-4 KiB syscall and instruction-cache
+ /// flush while holding `TEXTURES`.
+ unsafe fn write_changed_pages(at: usize, old: &[u8], new: &[u8]) -> bool {
+-    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+     use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD};
+-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+-    if old.len() != new.len() { return false }
+-    let proc = GetCurrentProcess();
++    if old.len() != new.len() || (!new.is_empty() && (at == 0 || at.checked_add(new.len()).is_none())) {
++        return false;
++    }
++    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, new.len())) {
++        for (offset, run_end) in changed_page_runs(at, old, new) {
++            std::ptr::copy_nonoverlapping(new[offset..run_end].as_ptr(), (at + offset) as *mut u8, run_end - offset);
++        }
++        return true;
++    }
+     let mut region_end = 0usize;
+     for (mut offset, run_end) in changed_page_runs(at, old, new) {
+         while offset < run_end {
+@@ -4066,11 +4071,10 @@ unsafe fn write_changed_pages(at: usize, old: &[u8], new: &[u8]) -> bool {
+                 }
+             }
+             let chunk_end = run_end.min(region_end.saturating_sub(at));
+-            let len = chunk_end - offset;
+-            let mut written = 0;
+-            if WriteProcessMemory(proc, address as *const c_void, new[offset..chunk_end].as_ptr() as *const c_void, len, &mut written) == 0
+-                || written != len
+-            {
++            let slice = &new[offset..chunk_end];
++            if crate::util::under_wine() {
++                std::ptr::copy_nonoverlapping(slice.as_ptr(), address as *mut u8, slice.len());
++            } else if !crate::util::write_current_process_checked(address, slice) {
+                 return false;
+             }
+             offset = chunk_end;
+@@ -7223,6 +7227,42 @@ pub(super) mod tests {
+         }
+     }
+ 
++    #[test]
++    fn write_changed_pages_updates_writable_pages_and_leaves_guard_pages_alone() {
++        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE};
++        unsafe {
++            let base = VirtualAlloc(std::ptr::null(), 3 << 12, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
++            assert_ne!(base, 0);
++            std::ptr::write_bytes(base as *mut u8, 0x22, 3 << 12);
++            let mut old = 0;
++            assert_ne!(VirtualProtect((base + (1 << 12)) as *const c_void, 1 << 12, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
++            assert_ne!(VirtualProtect((base + (2 << 12)) as *const c_void, 1 << 12, PAGE_READONLY, &mut old), 0);
++
++            // Only page 0 changed: succeeds without touching guard or read-only pages.
++            let old_buf = vec![0x22u8; 3 << 12];
++            let mut new_buf = old_buf.clone();
++            new_buf[64] = 0x99;
++            assert!(write_changed_pages(base, &old_buf, &new_buf));
++            assert_eq!(*((base + 64) as *const u8), 0x99);
++
++            // Change on the guard page fails and preserves PAGE_GUARD.
++            let mut guard_buf = new_buf.clone();
++            guard_buf[1 << 12] = 0xAA;
++            assert!(!write_changed_pages(base, &new_buf, &guard_buf));
++            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++            VirtualQuery((base + (1 << 12)) as *const c_void, &mut m, std::mem::size_of_val(&m));
++            assert_ne!(m.Protect & PAGE_GUARD, 0, "guard page must remain intact");
++
++            // Change on the read-only page fails cleanly.
++            let mut ro_buf = new_buf.clone();
++            ro_buf[2 << 12] = 0xBB;
++            assert!(!write_changed_pages(base, &new_buf, &ro_buf));
++            assert_eq!(*((base + (2 << 12)) as *const u8), 0x22);
++
++            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
++        }
++    }
++
+     #[test]
+     fn title_queue_upload_states_are_leased_and_serialized_per_queue() {
+         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+diff --git a/crates/xcl/src/hle/dstorage.rs b/crates/xcl/src/hle/dstorage.rs
+index 92cd2e86..81b705ed 100644
+--- a/crates/xcl/src/hle/dstorage.rs
++++ b/crates/xcl/src/hle/dstorage.rs
+@@ -834,13 +834,7 @@ fn in_sparse_memory(p: usize, n: usize) -> bool {
+ 
+ /// The bytes into the title's memory; false when the memory is not there (a write that faults).
+ unsafe fn write_title(p: usize, bytes: &[u8]) -> bool {
+-    #[link(name = "ntdll", kind = "raw-dylib")]
+-    extern "system" {
+-        fn NtWriteVirtualMemory(process: HANDLE, at: *mut c_void, data: *const c_void, len: usize, done: *mut usize) -> i32;
+-    }
+-    let mut done = 0usize;
+-    let st = NtWriteVirtualMemory(windows_sys::Win32::System::Threading::GetCurrentProcess(), p as *mut c_void, bytes.as_ptr().cast(), bytes.len(), &mut done);
+-    st >= 0 && done == bytes.len()
++    crate::util::write_current_process_checked(p, bytes)
+ }
+ 
+ /// Where the CPU reads or writes `[p, p + n)` of the title's memory for a request: a GPU view of
+diff --git a/crates/xcl/src/hle/dstorage/parallel.rs b/crates/xcl/src/hle/dstorage/parallel.rs
+index c645beb5..ddc64fb7 100644
+--- a/crates/xcl/src/hle/dstorage/parallel.rs
++++ b/crates/xcl/src/hle/dstorage/parallel.rs
+@@ -4,13 +4,11 @@
+ use super::{cpu_range, in_sparse_memory, note_request, read_exact_at, writable, Entry, FileInner, QueueInner, Request, E_ABORT, E_ACCESS_VIOLATION, E_FILE_HANDLE, E_ZLIB_DATA};
+ use crate::util::{HRESULT, S_OK};
+ use std::collections::{HashMap, VecDeque};
+-use std::ffi::c_void;
+ #[cfg(test)]
+ use std::sync::atomic::AtomicUsize;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+-use windows_sys::Win32::Foundation::{E_OUTOFMEMORY, HANDLE};
+-use windows_sys::Win32::System::Threading::GetCurrentProcess;
++use windows_sys::Win32::Foundation::E_OUTOFMEMORY;
+ 
+ /// Decode a zlib stream into a caller-provided contiguous buffer with no output growth.
+ /// Miniz validates the zlib checksum and uses an inline DecompressorOxide as its codec state.
+@@ -480,18 +478,10 @@ impl<'a> Pipeline<'a> {
+     }
+ }
+ 
+-#[link(name = "ntdll", kind = "raw-dylib")]
+-extern "system" {
+-    fn NtWriteVirtualMemory(process: HANDLE, at: *mut c_void, data: *const c_void, len: usize, done: *mut usize) -> i32;
+-}
+-
+ fn write_destination(at: usize, bytes: &[u8]) -> bool {
+-    let mut done = 0;
+-    // Use the current-process handle so an access fault is returned as a status.
+-    let status = unsafe {
+-        NtWriteVirtualMemory(GetCurrentProcess(), at as *mut c_void, bytes.as_ptr().cast(), bytes.len(), &mut done)
+-    };
+-    status >= 0 && done == bytes.len()
++    // Use the checked current-process writer so an access fault returns false on Windows and
++    // avoids Wine's ptrace-based NtWriteVirtualMemory when ptrace is unavailable.
++    unsafe { crate::util::write_current_process_checked(at, bytes) }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/xcl/src/util.rs b/crates/xcl/src/util.rs
+index a7609fe3..e3007518 100644
+--- a/crates/xcl/src/util.rs
++++ b/crates/xcl/src/util.rs
+@@ -132,6 +132,103 @@ pub fn under_wine() -> bool {
+     })
+ }
+ 
++/// NTSTATUS returned by Wine's `NtWriteVirtualMemory` when `wineserver` cannot use `ptrace`
++/// (e.g. restricted environments or stubbed `ptrace`), even for `GetCurrentProcess()`.
++const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
++
++/// Whether every page covering `[at, at + len)` is committed, writable, and not a guard page.
++pub unsafe fn pages_writable(at: usize, len: usize) -> bool {
++    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD};
++    if len == 0 {
++        return true;
++    }
++    let Some(limit) = at.checked_add(len) else { return false };
++    if at == 0 {
++        return false;
++    }
++    let mut p = at;
++    while p < limit {
++        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++        if VirtualQuery(p as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 || m.RegionSize == 0 {
++            return false;
++        }
++        if m.State != MEM_COMMIT || m.Protect & 0xCC == 0 || m.Protect & PAGE_GUARD != 0 {
++            return false;
++        }
++        let end = (m.BaseAddress as usize).saturating_add(m.RegionSize);
++        if end <= p {
++            return false;
++        }
++        p = end.min(limit);
++    }
++    true
++}
++
++unsafe fn nt_write_current_process(at: usize, bytes: &[u8]) -> (i32, usize) {
++    use windows_sys::Win32::Foundation::HANDLE;
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    #[link(name = "ntdll", kind = "raw-dylib")]
++    extern "system" {
++        fn NtWriteVirtualMemory(process: HANDLE, at: *mut c_void, data: *const c_void, len: usize, done: *mut usize) -> i32;
++    }
++    let mut done = 0usize;
++    let status = NtWriteVirtualMemory(GetCurrentProcess(), at as *mut c_void, bytes.as_ptr().cast(), bytes.len(), &mut done);
++    (status, done)
++}
++
++unsafe fn write_current_process_with(
++    at: usize,
++    bytes: &[u8],
++    wine: bool,
++    try_nt_write: impl FnOnce(usize, &[u8]) -> (i32, usize),
++    check_writable: impl FnOnce(usize, usize) -> bool,
++    direct_copy: impl FnOnce(usize, &[u8]),
++) -> bool {
++    if bytes.is_empty() {
++        return true;
++    }
++    if at == 0 || at.checked_add(bytes.len()).is_none() {
++        return false;
++    }
++    if !wine {
++        let (status, done) = try_nt_write(at, bytes);
++        if status >= 0 && done == bytes.len() {
++            return true;
++        }
++        if status != STATUS_ACCESS_DENIED {
++            return false;
++        }
++    }
++    if !check_writable(at, bytes.len()) {
++        return false;
++    }
++    direct_copy(at, bytes);
++    true
++}
++
++/// Copy `bytes` into the current process at `at`, returning `false` if `[at, at + bytes.len())`
++/// is not committed writable memory.
++///
++/// On native Windows, uses `NtWriteVirtualMemory(GetCurrentProcess(), ...)` so concurrent unmaps
++/// return an error status rather than faulting. Under Wine, `NtWriteVirtualMemory` always calls
++/// `wineserver` `ptrace` even for `GetCurrentProcess()` and fails with `STATUS_ACCESS_DENIED`
++/// whenever `ptrace` is unavailable or restricted; in that case (or on `STATUS_ACCESS_DENIED`),
++/// verify page writability via `VirtualQuery` (leaving read-only, no-access, uncommitted, and
++/// guard pages untouched) and copy directly.
++pub unsafe fn write_current_process_checked(at: usize, bytes: &[u8]) -> bool {
++    write_current_process_with(
++        at,
++        bytes,
++        under_wine(),
++        |addr, data| nt_write_current_process(addr, data),
++        |addr, len| {
++            crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(addr, len))
++                || pages_writable(addr, len)
++        },
++        |addr, data| std::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()),
++    )
++}
++
+ /// Normalised DLL key: lower-case file name, ".dll" appended when no extension.
+ pub fn dll_key(name: &str) -> String {
+     let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+@@ -494,4 +591,137 @@ mod tests {
+             assert_eq!(buf[5], 0);
+         }
+     }
++
++    #[test]
++    fn pages_writable_and_checked_write_respect_page_protections() {
++        use windows_sys::Win32::System::Memory::{
++            VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION,
++            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
++            PAGE_READWRITE,
++        };
++        unsafe {
++            let base = VirtualAlloc(std::ptr::null(), 5 << 12, MEM_RESERVE, PAGE_NOACCESS) as usize;
++            assert_ne!(base, 0);
++            // Pages 0..4 committed RW; page 4 stays reserved (uncommitted).
++            assert_ne!(VirtualAlloc(base as *const c_void, 4 << 12, MEM_COMMIT, PAGE_READWRITE), std::ptr::null_mut());
++            std::ptr::write_bytes(base as *mut u8, 0x11, 4 << 12);
++            let mut old = 0;
++            assert_ne!(VirtualProtect((base + (1 << 12)) as *const c_void, 1 << 12, PAGE_READONLY, &mut old), 0);
++            assert_ne!(VirtualProtect((base + (2 << 12)) as *const c_void, 1 << 12, PAGE_NOACCESS, &mut old), 0);
++            assert_ne!(VirtualProtect((base + (3 << 12)) as *const c_void, 1 << 12, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
++
++            // pages_writable accepts committed RW and rejects RO, NOACCESS, GUARD, uncommitted, and 0/overflow.
++            assert!(pages_writable(base, 1 << 12));
++            assert!(pages_writable(0, 0));
++            assert!(!pages_writable(0, 4));
++            assert!(!pages_writable(usize::MAX - 2, 8));
++            assert!(!pages_writable(base + (1 << 12), 16));
++            assert!(!pages_writable(base + (2 << 12), 16));
++            assert!(!pages_writable(base + (3 << 12), 16));
++            assert!(!pages_writable(base + (4 << 12), 16));
++            assert!(!pages_writable(base + (1 << 12) - 4, 8)); // spans RW -> RO
++
++            // write_current_process_checked writes committed RW and rejects RO, NOACCESS, uncommitted.
++            let payload = [0xA5u8, 0x5A, 0x3C, 0xC3];
++            assert!(write_current_process_checked(base + 16, &payload));
++            assert_eq!(std::slice::from_raw_parts((base + 16) as *const u8, payload.len()), &payload);
++            assert!(!write_current_process_checked(base + (1 << 12), &payload));
++            assert_eq!(*((base + (1 << 12)) as *const u8), 0x11);
++            assert!(!write_current_process_checked(base + (2 << 12), &payload));
++            assert!(!write_current_process_checked(base + (4 << 12), &payload));
++            assert!(!write_current_process_checked(0, &payload));
++            assert!(write_current_process_checked(0, &[]));
++
++            // Simulated Wine path rejects guard page without consuming PAGE_GUARD.
++            let wine_guard = write_current_process_with(
++                base + (3 << 12),
++                &payload,
++                true,
++                |_, _| panic!("Wine path must not invoke NtWriteVirtualMemory"),
++                |addr, len| pages_writable(addr, len),
++                |addr, data| std::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()),
++            );
++            assert!(!wine_guard);
++            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++            assert_ne!(VirtualQuery((base + (3 << 12)) as *const c_void, &mut m, std::mem::size_of_val(&m)), 0);
++            assert_ne!(m.Protect & PAGE_GUARD, 0, "guard page must remain intact");
++
++            // Simulated Wine path copies into verified RW memory.
++            let payload2 = [0xDEu8, 0xAD, 0xBE, 0xEF];
++            let wine_ok = write_current_process_with(
++                base + 32,
++                &payload2,
++                true,
++                |_, _| panic!("Wine path must not invoke NtWriteVirtualMemory"),
++                |addr, len| pages_writable(addr, len),
++                |addr, data| std::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()),
++            );
++            assert!(wine_ok);
++            assert_eq!(std::slice::from_raw_parts((base + 32) as *const u8, payload2.len()), &payload2);
++
++            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
++        }
++    }
++
++    #[test]
++    fn write_current_process_fallback_handles_status_access_denied() {
++        let mut dst = [0u8; 4];
++        let src = [1u8, 2, 3, 4];
++        let addr = dst.as_mut_ptr() as usize;
++
++        // Non-Wine STATUS_ACCESS_DENIED falls back to checked direct copy when writable.
++        let ok = unsafe {
++            write_current_process_with(
++                addr,
++                &src,
++                false,
++                |_, _| (STATUS_ACCESS_DENIED, 0),
++                |_, _| true,
++                |a, d| std::ptr::copy_nonoverlapping(d.as_ptr(), a as *mut u8, d.len()),
++            )
++        };
++        assert!(ok);
++        assert_eq!(dst, src);
++
++        // Non-Wine STATUS_ACCESS_DENIED refuses copy if pages are not writable.
++        let mut copied = false;
++        let denied_unwritable = unsafe {
++            write_current_process_with(
++                addr,
++                &src,
++                false,
++                |_, _| (STATUS_ACCESS_DENIED, 0),
++                |_, _| false,
++                |_, _| copied = true,
++            )
++        };
++        assert!(!denied_unwritable);
++        assert!(!copied);
++
++        // Non-Wine non-ACCESS_DENIED failure (e.g. STATUS_ACCESS_VIOLATION) does not fall back.
++        let av = unsafe {
++            write_current_process_with(
++                addr,
++                &src,
++                false,
++                |_, _| (0xC000_0005u32 as i32, 0),
++                |_, _| panic!("must not fall back after STATUS_ACCESS_VIOLATION"),
++                |_, _| panic!("must not copy after STATUS_ACCESS_VIOLATION"),
++            )
++        };
++        assert!(!av);
++
++        // Partial write does not fall back or report success.
++        let partial = unsafe {
++            write_current_process_with(
++                addr,
++                &src,
++                false,
++                |_, _| (0, 2),
++                |_, _| panic!("must not fall back after partial write"),
++                |_, _| panic!("must not copy after partial write"),
++            )
++        };
++        assert!(!partial);
++    }
+ }

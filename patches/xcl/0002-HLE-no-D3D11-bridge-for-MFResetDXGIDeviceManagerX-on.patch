@@ -8,7 +8,7 @@ Subject: [PATCH] HLE: no D3D11 bridge for MFResetDXGIDeviceManagerX on
  1 file changed, 55 insertions(+)
 
 diff --git a/crates/xcl/src/hle/mfplat.rs b/crates/xcl/src/hle/mfplat.rs
-index b0e757b..c37a470 100644
+index b0e757ba..c37a4705 100644
 --- a/crates/xcl/src/hle/mfplat.rs
 +++ b/crates/xcl/src/hle/mfplat.rs
 @@ -160,6 +160,22 @@ unsafe fn create_d3d11_bridge(luid: Option<LUID>) -> Result<IUnknown, String> {

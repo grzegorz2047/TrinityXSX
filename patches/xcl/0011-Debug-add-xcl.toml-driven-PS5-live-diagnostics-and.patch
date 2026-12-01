@@ -9,17 +9,17 @@ Subject: [PATCH] Debug: add xcl.toml-driven PS5 live diagnostics and
  crates/xcl/src/hle/gameinput.rs              |  24 ++-
  crates/xcl/src/hle/netoff.rs                 |   9 +
  crates/xcl/src/hle/xgameruntime/api.rs       |  10 +-
- crates/xcl/src/hle/xgameruntime/mod.rs       |  41 ++++-
+ crates/xcl/src/hle/xgameruntime/mod.rs       |  39 +++-
  crates/xcl/src/hle/xgameruntime/taskqueue.rs |  16 ++
  crates/xcl/src/host.rs                       |   5 +
  crates/xcl/src/lib.rs                        |   1 +
  crates/xcl/src/log.rs                        |   2 +-
  crates/xcl/src/vfs_hooks.rs                  |   5 +
- 11 files changed, 305 insertions(+), 5 deletions(-)
+ 11 files changed, 304 insertions(+), 4 deletions(-)
  create mode 100644 crates/xcl/src/debug_tools.rs
 
 diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
-index 29a023d..a3bd31d 100644
+index 29a023d7..a3bd31dd 100644
 --- a/crates/xcl/src/config.rs
 +++ b/crates/xcl/src/config.rs
 @@ -84,6 +84,18 @@ pub struct Config {
@@ -56,7 +56,7 @@ index 29a023d..a3bd31d 100644
  }
 diff --git a/crates/xcl/src/debug_tools.rs b/crates/xcl/src/debug_tools.rs
 new file mode 100644
-index 0000000..29568f8
+index 00000000..29568f84
 --- /dev/null
 +++ b/crates/xcl/src/debug_tools.rs
 @@ -0,0 +1,179 @@
@@ -240,7 +240,7 @@ index 0000000..29568f8
 +    }
 +}
 diff --git a/crates/xcl/src/hle/gameinput.rs b/crates/xcl/src/hle/gameinput.rs
-index efd4e67..1bfb5a5 100644
+index efd4e674..1bfb5a51 100644
 --- a/crates/xcl/src/hle/gameinput.rs
 +++ b/crates/xcl/src/hle/gameinput.rs
 @@ -320,6 +320,20 @@ pub fn poll() -> GamepadState {
@@ -282,7 +282,7 @@ index efd4e67..1bfb5a5 100644
          return S_OK;
      }
 diff --git a/crates/xcl/src/hle/netoff.rs b/crates/xcl/src/hle/netoff.rs
-index 4a0dcae..44bd894 100644
+index 26888c5e..82e5cacd 100644
 --- a/crates/xcl/src/hle/netoff.rs
 +++ b/crates/xcl/src/hle/netoff.rs
 @@ -88,6 +88,15 @@ pub fn ordinals() -> Vec<(u16, &'static str)> {
@@ -302,10 +302,10 @@ index 4a0dcae..44bd894 100644
      if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
          crate::xlog_info!("XCL_NETWORK=0: {what} fails (no network)");
 diff --git a/crates/xcl/src/hle/xgameruntime/api.rs b/crates/xcl/src/hle/xgameruntime/api.rs
-index b7a3881..436b1de 100644
+index 070d1bc3..62dce247 100644
 --- a/crates/xcl/src/hle/xgameruntime/api.rs
 +++ b/crates/xcl/src/hle/xgameruntime/api.rs
-@@ -1296,7 +1296,7 @@ unsafe extern "system" fn find_user(id: u64, out: *mut *mut c_void) -> HRESULT {
+@@ -1330,7 +1330,7 @@ unsafe extern "system" fn find_user(id: u64, out: *mut *mut c_void) -> HRESULT {
  }
  
  /// The local user has every privilege (no Xbox Live to deny one).
@@ -314,7 +314,7 @@ index b7a3881..436b1de 100644
      if has.is_null() {
          return E_INVALIDARG;
      }
-@@ -1304,6 +1304,14 @@ unsafe extern "system" fn XUserCheckPrivilege(_user: *mut c_void, _options: u32,
+@@ -1338,6 +1338,14 @@ unsafe extern "system" fn XUserCheckPrivilege(_user: *mut c_void, _options: u32,
      if !reasons.is_null() {
          *reasons = 0;
      }
@@ -330,37 +330,36 @@ index b7a3881..436b1de 100644
  }
  
 diff --git a/crates/xcl/src/hle/xgameruntime/mod.rs b/crates/xcl/src/hle/xgameruntime/mod.rs
-index 04ffe80..68e4ce7 100644
+index 79384c35..097707f8 100644
 --- a/crates/xcl/src/hle/xgameruntime/mod.rs
 +++ b/crates/xcl/src/hle/xgameruntime/mod.rs
-@@ -894,15 +894,36 @@ struct AssociationCall {
-     change: DeviceAssociationChange,
- }
- 
--unsafe extern "system" fn association_call(rec: *mut c_void, _canceled: bool) {
-+unsafe extern "system" fn association_call(rec: *mut c_void, canceled: bool) {
-     let r = Box::from_raw(rec as *mut AssociationCall);
-+    let trace = crate::debug_tools::trace_input();
-+    if trace {
-+        crate::xlog_info!(
-+            "[INPUT] XUser association_call ENTER: cb={} ctx={:#x} canceled={canceled} old_user={} new_user={} dev={:?}",
-+            crate::modules::describe_address(r.cb),
-+            r.ctx,
-+            r.change.old_user,
-+            r.change.new_user,
-+            std::str::from_utf8(&r.change.device_id).unwrap_or("?").trim_end()
-+        );
-+    }
-     let f: unsafe extern "system" fn(*mut c_void, *const DeviceAssociationChange) = std::mem::transmute(r.cb);
-     f(r.ctx as *mut c_void, &r.change);
-+    if trace {
-+        crate::xlog_info!("[INPUT] XUser association_call RETURNED");
-+    }
- }
- 
+@@ -925,8 +925,22 @@ unsafe extern "system" fn association_call(rec: *mut c_void, canceled: bool) {
+         }
+     };
+     if run {
++        let trace = crate::debug_tools::trace_input();
++        if trace {
++            crate::xlog_info!(
++                "[INPUT] XUser association_call ENTER: cb={} ctx={:#x} canceled={canceled} old_user={} new_user={} dev={:?}",
++                crate::modules::describe_address(call.cb),
++                call.ctx,
++                call.change.old_user,
++                call.change.new_user,
++                std::str::from_utf8(&call.change.device_id).unwrap_or("?").trim_end()
++            );
++        }
+         let f: unsafe extern "system" fn(*mut c_void, *const DeviceAssociationChange) = std::mem::transmute(call.cb);
+         f(call.ctx as *mut c_void, &call.change);
++        if trace {
++            crate::xlog_info!("[INPUT] XUser association_call RETURNED");
++        }
+         *call.state.lock().unwrap() = CallState::Done;
+         call.done.notify_all();
+     }
+@@ -936,6 +950,13 @@ unsafe extern "system" fn association_call(rec: *mut c_void, canceled: bool) {
  /// The title's association callback gets the gamepad → user association, on its queue's
  /// completion port.
- unsafe fn notify_association(queue: usize, ctx: usize, cb: usize) {
+ unsafe fn notify_association(token: u64, queue: usize, ctx: usize, cb: usize) {
 +    if crate::debug_tools::trace_input() {
 +        let modes = taskqueue::queue_modes(queue as *mut c_void);
 +        crate::xlog_info!(
@@ -368,10 +367,10 @@ index 04ffe80..68e4ce7 100644
 +            crate::modules::describe_address(cb)
 +        );
 +    }
-     let rec = Box::into_raw(Box::new(AssociationCall { cb, ctx, change: gamepad_association() }));
-     let hr = xasync::submit_callback(queue as *mut c_void, PORT_COMPLETION, rec as *mut c_void, association_call as usize);
-     if hr < 0 {
-@@ -959,10 +980,26 @@ fn user_signed_in() {
+     let call = std::sync::Arc::new(AssociationCall {
+         token,
+         cb,
+@@ -1030,10 +1051,26 @@ fn user_signed_in() {
  }
  
  /// Associate every input device with the local signed-in user.
@@ -400,10 +399,10 @@ index 04ffe80..68e4ce7 100644
      *out = user_ptr();
      S_OK
 diff --git a/crates/xcl/src/hle/xgameruntime/taskqueue.rs b/crates/xcl/src/hle/xgameruntime/taskqueue.rs
-index e5565ad..1267ae3 100644
+index d1852f2c..3a2bf0b9 100644
 --- a/crates/xcl/src/hle/xgameruntime/taskqueue.rs
 +++ b/crates/xcl/src/hle/xgameruntime/taskqueue.rs
-@@ -100,6 +100,22 @@ pub struct QueueHandle {
+@@ -102,6 +102,22 @@ pub struct QueueHandle {
  
  const MAGIC: u64 = 0x5843_4C51_5545_5545; // "XCLQUEUE"
  
@@ -427,7 +426,7 @@ index e5565ad..1267ae3 100644
  // shared worker pool + timer
  // ---------------------------------------------------------------------------------------
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 13d1e7a..0bc5916 100644
+index d9d09023..a9119bda 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
 @@ -95,6 +95,10 @@ pub fn host_main(boot_path: &Path) -> i32 {
@@ -440,8 +439,8 @@ index 13d1e7a..0bc5916 100644
 +    crate::debug_tools::init(&boot.config);
      crate::hle::netoff::install_getnameinfo_guard();
      crate::state::set_boot(boot.clone());
-     if let Err(e) = crate::hle::d3d12x::present::preparation::before_guest(&boot) {
-@@ -322,6 +326,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
+     crate::ram_budget::start();
+@@ -323,6 +327,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
          }
      };
      unsafe { crate::hle::kernelx::adopt_title_hooks(&main) };
@@ -450,7 +449,7 @@ index 13d1e7a..0bc5916 100644
      let code = crate::loader::run_main(&main);
      crate::xlog_info!("game entry point returned code {code}");
 diff --git a/crates/xcl/src/lib.rs b/crates/xcl/src/lib.rs
-index df5aada..4dfe94a 100644
+index 335c09e7..55702076 100644
 --- a/crates/xcl/src/lib.rs
 +++ b/crates/xcl/src/lib.rs
 @@ -10,6 +10,7 @@ pub mod log;
@@ -462,7 +461,7 @@ index df5aada..4dfe94a 100644
  pub mod eh;
  pub mod gpu;
 diff --git a/crates/xcl/src/log.rs b/crates/xcl/src/log.rs
-index 7f5d1f1..81f9eb5 100644
+index 7f5d1f18..81f9eb52 100644
 --- a/crates/xcl/src/log.rs
 +++ b/crates/xcl/src/log.rs
 @@ -79,7 +79,7 @@ pub fn write(level: Level, args: std::fmt::Arguments<'_>) {
@@ -475,7 +474,7 @@ index 7f5d1f1..81f9eb5 100644
              }
          }
 diff --git a/crates/xcl/src/vfs_hooks.rs b/crates/xcl/src/vfs_hooks.rs
-index 437951d..14f76b8 100644
+index 06efde64..98c29a5e 100644
 --- a/crates/xcl/src/vfs_hooks.rs
 +++ b/crates/xcl/src/vfs_hooks.rs
 @@ -68,6 +68,11 @@ static O_CREATE_FILE_2: AtomicUsize = AtomicUsize::new(0);

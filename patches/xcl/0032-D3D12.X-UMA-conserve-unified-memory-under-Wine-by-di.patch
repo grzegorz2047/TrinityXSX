@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:31:34 +0100
+Subject: [PATCH] D3D12.X/UMA: conserve unified memory under Wine by disabling
+ speculative PSO build-ahead
+
+On unified-memory Wine hosts without swap (such as 12 GiB consoles),
+Wine synthesizes a large pagefile in GlobalMemoryStatusEx, causing
+big_compile_commit_free(8 GiB) to always succeed and letting
+xcl-pso-ahead speculatively translate tens of thousands of unused
+shaders and compile 4096 unused Vulkan pipelines (~1.6-2.5 GiB of shared
+RAM+VRAM) right before world textures finish loading.
+
+- Default XCL_PSO_AHEAD to 0 under Wine (still 4096 on Windows and
+  overridable via XCL_PSO_AHEAD=<n>), and skip retaining unused Warm
+  closures when ahead_cap() == 0. Pipelines used in earlier runs
+  (used::rank), on-demand binds, and spared compute pipelines still
+  compile normally.
+- Bound big_compile_commit_free under Wine by real free physical memory
+  (ullAvailPhys.min(ullAvailPageFile)).
+- Cap each in-memory DriverBlobs cache to 32 MiB under Wine (64 MiB
+  total vs 768 MiB on Windows).
+- Tighten coherent UMA headroom above a recorded title GPU-heap need
+  (uma_coherent*.txt) from 512 MiB to 256 MiB under Wine while keeping
+  the 512 MiB / coherent_mb floor when no title need is recorded.
+---
+ crates/xcl/src/gpu/uma.rs              | 33 ++++++++++++++++++++++---
+ crates/xcl/src/hle/d3d12x/pso_async.rs | 23 +++++++++++++----
+ crates/xcl/src/hle/d3d12x/real.rs      | 34 +++++++++++++++++++++++++-
+ 3 files changed, 80 insertions(+), 10 deletions(-)
+
+diff --git a/crates/xcl/src/gpu/uma.rs b/crates/xcl/src/gpu/uma.rs
+index 17501aee..7741746d 100644
+--- a/crates/xcl/src/gpu/uma.rs
++++ b/crates/xcl/src/gpu/uma.rs
+@@ -1121,18 +1121,36 @@ fn total_physical() -> Option<u64> {
+     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+ }
+ 
+-fn resolve_coherent_hint(
++/// Headroom added above a recorded title GPU-heap need (`uma_coherent*.txt`) on unified-memory
++/// Wine hosts: still comfortably covers XCL's own coherent allocations plus `kernelx`'s 96 MiB
++/// keep margin while reclaiming 256 MiB of idle committed memory compared to `RUNTIME_COMMITTED_CAP`.
++const WINE_COHERENT_HEADROOM: usize = 256 << 20;
++
++fn resolve_coherent_hint_for(
+     cap: usize,
+     title: usize,
+     min_floor: usize,
+     free_commit: usize,
+     commit_need: usize,
++    under_wine: bool,
+ ) -> (usize, bool) {
+     let floor = RUNTIME_COMMITTED_CAP.max(min_floor);
+     if title > 0 && free_commit < commit_need {
+         return (floor.min(cap), true);
+     }
+-    ((title + RUNTIME_COMMITTED_CAP).max(floor).min(cap), false)
++    let headroom = if under_wine && title > 0 { WINE_COHERENT_HEADROOM } else { RUNTIME_COMMITTED_CAP };
++    ((title + headroom).max(floor).min(cap), false)
++}
++
++#[cfg(test)]
++fn resolve_coherent_hint(
++    cap: usize,
++    title: usize,
++    min_floor: usize,
++    free_commit: usize,
++    commit_need: usize,
++) -> (usize, bool) {
++    resolve_coherent_hint_for(cap, title, min_floor, free_commit, commit_need, false)
+ }
+ 
+ /// Bytes the coherent window(s) are made with for a runtime layout of `windows` windows.
+@@ -1152,13 +1170,14 @@ pub fn coherent_hint_for(windows: usize) -> usize {
+     // and textures (WDDM charges commit for each video-memory allocation too) and the window
+     // itself – a retail game took ~18 GB; with less free it runs without (its GPU heaps outside
+     // unified memory: no image) rather than taking the system's commit
+-    let commit_need = if crate::util::under_wine() {
++    let under_wine = crate::util::under_wine();
++    let commit_need = if under_wine {
+         title.saturating_add(2 << 30)
+     } else {
+         NEEDS_FOR_COHERENT_HEAPS
+     };
+     let avail = free_commit();
+-    let (chosen, low_commit) = resolve_coherent_hint(cap, title, min_floor, avail, commit_need);
++    let (chosen, low_commit) = resolve_coherent_hint_for(cap, title, min_floor, avail, commit_need, under_wine);
+     if low_commit {
+         crate::xlog_warn!(
+             "UMA: {} MB of commit free, under {} MB: the title's GPU heaps stay outside unified memory (a larger page file gives them the coherent window)",
+@@ -1906,5 +1925,11 @@ mod auto_cap_tests {
+         );
+         // Low commit falls back to the floor (clamped to cap) and flags the warning.
+         assert_eq!(resolve_coherent_hint(cap, need, floor_1g, 1usize << 30, commit_need), (floor_1g, true));
++        // Under Wine with a recorded title need, headroom tightens to 256 MiB while keeping the floor when title == 0.
++        assert_eq!(resolve_coherent_hint_for(cap, 0, floor_1g, ok_commit, commit_need, true), (floor_1g, false));
++        assert_eq!(
++            resolve_coherent_hint_for(cap, need, floor_1g, ok_commit, commit_need, true),
++            (need + WINE_COHERENT_HEADROOM, false),
++        );
+     }
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/pso_async.rs b/crates/xcl/src/hle/d3d12x/pso_async.rs
+index 99f1d58b..aaf38f7a 100644
+--- a/crates/xcl/src/hle/d3d12x/pso_async.rs
++++ b/crates/xcl/src/hle/d3d12x/pso_async.rs
+@@ -4498,6 +4498,7 @@ fn submit_as(
+     record: u64,
+ ) {
+     debug_assert!(compute || compute_key.is_none());
++    let warm = (ahead_cap() > 0).then_some(warm).flatten();
+     let kind = PipelineKind::submitted(compute, super::console_list::enabled());
+     // (false: an earlier submit of the same compute build made it and decided where it goes)
+     let mut created = true;
+@@ -4924,16 +4925,25 @@ impl Backlog {
+ }
+ 
+ /// Lazy pipelines no earlier run used that the driver builds ahead of their first use
+-/// (`XCL_PSO_AHEAD`, default 4096; 0: none, and none translated ahead either – only those of
+-/// earlier runs are built ahead then). Each pipeline built keeps ~400 KB in the driver whether
+-/// the title uses it or not: a retail game made ~51 000 and used few.
++/// (`XCL_PSO_AHEAD`, default 4096 on Windows, 0 under Wine; 0: none, and none translated ahead
++/// either – only those of earlier runs are built ahead then). Each pipeline built keeps ~400 KB
++/// in the driver whether the title uses it or not: a retail game made ~51 000 and used few.
++/// On unified-memory Wine hosts (such as 12 GiB consoles without swap), speculatively translating
++/// tens of thousands of unused shaders and building 4 096 unused pipelines exhausts ~2 GiB of
++/// shared RAM+VRAM before world textures finish loading.
+ fn ahead_cap() -> usize {
+     static V: OnceLock<usize> = OnceLock::new();
+-    *V.get_or_init(|| ahead_cap_of(std::env::var("XCL_PSO_AHEAD").ok().as_deref()))
++    *V.get_or_init(|| ahead_cap_for(std::env::var("XCL_PSO_AHEAD").ok().as_deref(), crate::util::under_wine()))
+ }
+ 
++fn ahead_cap_for(v: Option<&str>, under_wine: bool) -> usize {
++    let default = if under_wine { 0 } else { 4096 };
++    v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default)
++}
++
++#[cfg(test)]
+ fn ahead_cap_of(v: Option<&str>) -> usize {
+-    v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096)
++    ahead_cap_for(v, false)
+ }
+ 
+ /// Commit that must be free for building ahead pipelines no earlier run used: the 6 GB DXC's
+@@ -12681,6 +12691,9 @@ mod backlog_tests {
+         assert_eq!(ahead_cap_of(Some(" 0 ")), 0, "XCL_PSO_AHEAD=0: off");
+         assert_eq!(ahead_cap_of(Some("100")), 100);
+         assert_eq!(ahead_cap_of(Some("lots")), 4096);
++        assert_eq!(ahead_cap_for(None, true), 0, "under Wine: default off to conserve unified memory");
++        assert_eq!(ahead_cap_for(Some("256"), true), 256, "under Wine: explicit XCL_PSO_AHEAD overrides default");
++        assert_eq!(ahead_cap_for(Some("lots"), true), 0, "under Wine: unparseable value keeps 0 default");
+     }
+ 
+     #[test]
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 859bb8a5..effc1f89 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -5818,12 +5818,25 @@ fn big_compile_headroom(dxil_len: usize) -> u64 {
+     (3u64 << 30).max(dxil_len as u64 * 512)
+ }
+ 
++fn big_compile_avail_for(avail_phys: u64, avail_pagefile: u64, under_wine: bool) -> u64 {
++    if under_wine {
++        // Wine synthesizes a large pagefile even on unified-memory hosts without swap; bound
++        // speculative compiler admission by real free physical memory as well.
++        avail_phys.min(avail_pagefile)
++    } else {
++        avail_pagefile
++    }
++}
++
+ /// That much commit is free (true when that is not known).
+ pub(super) fn big_compile_commit_free(need: u64) -> bool {
+     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+-    unsafe { GlobalMemoryStatusEx(&mut m) == 0 || m.ullAvailPageFile >= need }
++    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
++        return true;
++    }
++    big_compile_avail_for(m.ullAvailPhys, m.ullAvailPageFile, crate::util::under_wine()) >= need
+ }
+ 
+ /// The driver compiles of a split program's pieces (`largest`: the biggest one's DXIL) that go
+@@ -5905,6 +5918,12 @@ mod big_compile_tests {
+         assert_eq!(headroom_for(1 << 20, true), 3 << 29);
+         // a giant program keeps a headroom that grows with it
+         assert_eq!(headroom_for(32 << 20, true), (32u64 << 20) * 256);
++        // under Wine, synthetic swap must not mask tight physical memory
++        assert_eq!(big_compile_avail_for(1 << 30, 20 << 30, false), 20 << 30);
++        assert_eq!(big_compile_avail_for(1 << 30, 20 << 30, true), 1 << 30);
++        assert_eq!(driver_blob_ram_limit(COMPUTE_BLOBS_MAX, false), COMPUTE_BLOBS_MAX);
++        assert_eq!(driver_blob_ram_limit(COMPUTE_BLOBS_MAX, true), DRIVER_BLOBS_WINE_CAP);
++        assert_eq!(driver_blob_ram_limit(1024, true), 1024);
+     }
+ 
+     #[test]
+@@ -7305,6 +7324,7 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
+     /// Admit the exact disk generation accepted by the driver without copying it. Holding both
+     /// locks excludes a builder reservation between the presence check and insertion.
+     fn admit(&self, key: K, blob: std::sync::Arc<Vec<u8>>, limit: usize) -> bool {
++        let limit = driver_blob_ram_limit(limit, crate::util::under_wine());
+         let mut blobs = self.blobs.lock().unwrap();
+         let mut keeping = self.keeping.lock().unwrap();
+         let (active, persisted) = keeping.get_or_insert_with(|| (HashSet::new(), HashMap::new()));
+@@ -7322,6 +7342,7 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
+     }
+ 
+     fn finish(&self, key: K, blob: Option<std::sync::Arc<Vec<u8>>>, limit: usize, persisted: bool) {
++        let limit = driver_blob_ram_limit(limit, crate::util::under_wine());
+         let mut generation = None;
+         if let Some(blob) = blob {
+             let mut guard = self.blobs.lock().unwrap();
+@@ -7384,6 +7405,17 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
+ /// across ordinary compute and both two-pass PSOs.
+ static COMPUTE_BLOBS: DriverBlobs<(u64, usize, i32)> = DriverBlobs::new();
+ const COMPUTE_BLOBS_MAX: usize = 512 << 20;
++/// Cap each in-memory driver blob cache under Wine so unified-memory hosts do not retain
++/// hundreds of MiB of duplicated `GetCachedBlob` copies alongside live Vulkan pipelines.
++const DRIVER_BLOBS_WINE_CAP: usize = 32 << 20;
++
++fn driver_blob_ram_limit(limit: usize, under_wine: bool) -> usize {
++    if under_wine {
++        limit.min(DRIVER_BLOBS_WINE_CAP)
++    } else {
++        limit
++    }
++}
+ /// smaller programs mostly compile in milliseconds: not kept in memory (a slow build only on
+ /// disk: `keep_driver_blob_at`)
+ const COMPUTE_BLOB_MIN_DXIL: usize = 16 << 10;
