@@ -11,7 +11,7 @@ Subject: [PATCH] xcl run: --in-process runs the host in the launcher's
  4 files changed, 122 insertions(+), 7 deletions(-)
 
 diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
-index eb20edb..78382ed 100644
+index 624bee86..2917da93 100644
 --- a/crates/xcl/src/hle/kernelx.rs
 +++ b/crates/xcl/src/hle/kernelx.rs
 @@ -96,6 +96,9 @@ pub fn exports() -> Vec<(&'static str, usize)> {
@@ -24,7 +24,7 @@ index eb20edb..78382ed 100644
          FreeLibrary,
          FreeLibraryWhenCallbackReturns,
          DisableThreadLibraryCalls,
-@@ -3206,6 +3209,57 @@ pub unsafe extern "system" fn GetModuleFileNameA(h: usize, buf: *mut u8, size: u
+@@ -3215,6 +3218,57 @@ pub unsafe extern "system" fn GetModuleFileNameA(h: usize, buf: *mut u8, size: u
      }
  }
  
@@ -83,7 +83,7 @@ index eb20edb..78382ed 100644
      if modules::find_mapped_by_base(h).is_some() || modules::hle_name_by_handle(h).is_some() {
          return 1;
 diff --git a/crates/xcl/src/launcher.rs b/crates/xcl/src/launcher.rs
-index c328c22..da7b7e4 100644
+index c328c227..da7b7e4f 100644
 --- a/crates/xcl/src/launcher.rs
 +++ b/crates/xcl/src/launcher.rs
 @@ -287,14 +287,19 @@ fn quote(a: &str) -> String {
@@ -139,7 +139,7 @@ index c328c22..da7b7e4 100644
      use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
      use windows_sys::Win32::System::Threading::{
 diff --git a/crates/xcl/src/main.rs b/crates/xcl/src/main.rs
-index 4c19f01..f24932a 100644
+index 8e57d1f8..1c8d2a7e 100644
 --- a/crates/xcl/src/main.rs
 +++ b/crates/xcl/src/main.rs
 @@ -24,6 +24,9 @@ Usage:
@@ -152,7 +152,7 @@ index 4c19f01..f24932a 100644
    xcl inspect <file.exe|file.dll> [--json]
        Analysis without running: imports and what XCL has for them (HLE / Windows / stub).
    xcl disasm <file> [--offset N] [--length N] [--all] [--hex] [--fssm FILE]
-@@ -69,12 +72,14 @@ fn main() {
+@@ -71,12 +74,14 @@ fn main() {
  
      let args: Vec<String> = std::env::args().skip(1).collect();
      let code = match args.first().map(String::as_str) {
@@ -171,7 +171,7 @@ index 4c19f01..f24932a 100644
          Some("inspect") if args.len() >= 2 => {
              let json = args.iter().any(|a| a == "--json");
 diff --git a/crates/xcl/tests/e2e.rs b/crates/xcl/tests/e2e.rs
-index b0a00f5..c290a68 100644
+index b0a00f5c..c290a682 100644
 --- a/crates/xcl/tests/e2e.rs
 +++ b/crates/xcl/tests/e2e.rs
 @@ -140,6 +140,44 @@ fn launcher_uses_configured_exe_in_an_ambiguous_folder() {

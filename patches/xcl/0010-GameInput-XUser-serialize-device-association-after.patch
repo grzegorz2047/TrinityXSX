@@ -10,7 +10,7 @@ Subject: [PATCH] GameInput/XUser: serialize device association after
  3 files changed, 68 insertions(+), 12 deletions(-)
 
 diff --git a/crates/xcl/src/hle/gameinput.rs b/crates/xcl/src/hle/gameinput.rs
-index fa5e78e..efd4e67 100644
+index fa5e78e6..efd4e674 100644
 --- a/crates/xcl/src/hle/gameinput.rs
 +++ b/crates/xcl/src/hle/gameinput.rs
 @@ -1008,6 +1008,16 @@ fn start_poller() -> bool {
@@ -57,10 +57,10 @@ index fa5e78e..efd4e67 100644
      }
      S_OK
 diff --git a/crates/xcl/src/hle/xgameruntime/api.rs b/crates/xcl/src/hle/xgameruntime/api.rs
-index 5e56995..b7a3881 100644
+index de93e559..070d1bc3 100644
 --- a/crates/xcl/src/hle/xgameruntime/api.rs
 +++ b/crates/xcl/src/hle/xgameruntime/api.rs
-@@ -964,11 +964,13 @@ unsafe extern "system" fn empty_result(b: *mut XAsyncBlock) -> HRESULT {
+@@ -998,11 +998,13 @@ unsafe extern "system" fn empty_result(b: *mut XAsyncBlock) -> HRESULT {
      XAsyncGetStatus(b, false)
  }
  
@@ -76,7 +76,7 @@ index 5e56995..b7a3881 100644
  }
  
 diff --git a/crates/xcl/src/hle/xgameruntime/mod.rs b/crates/xcl/src/hle/xgameruntime/mod.rs
-index a521773..04ffe80 100644
+index cbfa2624..79384c35 100644
 --- a/crates/xcl/src/hle/xgameruntime/mod.rs
 +++ b/crates/xcl/src/hle/xgameruntime/mod.rs
 @@ -847,12 +847,42 @@ pub struct DeviceAssociationChange {
@@ -99,19 +99,19 @@ index a521773..04ffe80 100644
 +    if !USER_SIGNED_IN.load(Ordering::Acquire) || crate::hle::gameinput::device_enum_pending() {
 +        return;
 +    }
-+    let pending: Vec<(usize, usize, usize)> = {
++    let pending: Vec<(u64, usize, usize, usize)> = {
 +        let mut g = ASSOCIATION_CALLBACKS.lock().unwrap();
 +        let mut out = Vec::new();
 +        for entry in g.iter_mut() {
 +            if !entry.4 {
 +                entry.4 = true;
-+                out.push((entry.1, entry.2, entry.3));
++                out.push((entry.0, entry.1, entry.2, entry.3));
 +            }
 +        }
 +        out
 +    };
-+    for (q, ctx, cb) in pending {
-+        unsafe { notify_association(q, ctx, cb) };
++    for (t, q, ctx, cb) in pending {
++        unsafe { notify_association(t, q, ctx, cb) };
 +    }
 +}
 +
@@ -124,14 +124,14 @@ index a521773..04ffe80 100644
  /// The association a device gets when it becomes the signed-in user's: none → the user.
  pub fn gamepad_association() -> DeviceAssociationChange {
      DeviceAssociationChange { device_id: crate::hle::gameinput::gamepad_device_id(), old_user: 0, new_user: LOCAL_ID }
-@@ -894,11 +924,20 @@ pub unsafe extern "system" fn XUserRegisterForDeviceAssociationChanged(queue: *m
+@@ -937,11 +967,20 @@ pub unsafe extern "system" fn XUserRegisterForDeviceAssociationChanged(queue: *m
      }
      let t = NEXT_ASSOCIATION_TOKEN.fetch_add(1, Ordering::Relaxed);
      *token = t;
 -    ASSOCIATION_CALLBACKS.lock().unwrap().push((t, queue as usize, ctx as usize, cb));
 -    crate::xlog_info!("XUser: device association callback #{t:#x} registered (queue {queue:?}){}", if USER_SIGNED_IN.load(Ordering::Acquire) { "" } else { " – before the user is signed in" });
 -    if USER_SIGNED_IN.load(Ordering::Acquire) {
--        notify_association(queue as usize, ctx as usize, cb);
+-        notify_association(t, queue as usize, ctx as usize, cb);
 -    }
 +    ASSOCIATION_CALLBACKS.lock().unwrap().push((t, queue as usize, ctx as usize, cb, false));
 +    let signed_in = USER_SIGNED_IN.load(Ordering::Acquire);
@@ -150,13 +150,13 @@ index a521773..04ffe80 100644
      S_OK
  }
  
-@@ -916,10 +955,7 @@ fn user_signed_in() {
+@@ -987,10 +1026,7 @@ fn user_signed_in() {
          return;
      }
      crate::xlog_info!("XUser: the local user reached the title (XUserAddResult); {} device association callback(s)", ASSOCIATION_CALLBACKS.lock().unwrap().len());
 -    let calls: Vec<_> = ASSOCIATION_CALLBACKS.lock().unwrap().clone();
--    for (_, q, ctx, cb) in calls {
--        unsafe { notify_association(q, ctx, cb) };
+-    for (t, q, ctx, cb) in calls {
+-        unsafe { notify_association(t, q, ctx, cb) };
 -    }
 +    flush_association_callbacks();
  }

@@ -18,14 +18,14 @@ or swapped DLL, even with the same version resource, still gets a new
 identity. The ~24 MiB are read once per process, at the first shader.
 Existing caches miss once after this change.
 ---
- crates/xcl/src/gpu/recomp/dxc.rs | 90 +++++++++++++++++++++++---------
- 1 file changed, 65 insertions(+), 25 deletions(-)
+ crates/xcl/src/gpu/recomp/dxc.rs | 91 +++++++++++++++++++++++---------
+ 1 file changed, 66 insertions(+), 25 deletions(-)
 
 diff --git a/crates/xcl/src/gpu/recomp/dxc.rs b/crates/xcl/src/gpu/recomp/dxc.rs
-index a5c381e..e42eaff 100644
+index 9c039994..73ae287c 100644
 --- a/crates/xcl/src/gpu/recomp/dxc.rs
 +++ b/crates/xcl/src/gpu/recomp/dxc.rs
-@@ -1088,33 +1088,43 @@ fn compile_with(c: &IDxcCompiler3, src: &str, entry: &str, profile: &str, extra:
+@@ -1098,39 +1098,50 @@ fn compile_with(c: &IDxcCompiler3, src: &str, entry: &str, profile: &str, extra:
  
  pub(super) fn toolchain_identity() -> &'static str {
      static IDENTITY: OnceLock<String> = OnceLock::new();
@@ -93,9 +93,16 @@ index a5c381e..e42eaff 100644
 +    format!("{h:016x}")
  }
  
- /// FNV-1a 64 of the inputs that determine the DXIL.
-@@ -1688,6 +1698,36 @@ mod cache_tests {
-         assert_ne!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-a/signer-b"));
+ /// Generated sources shorter than this are keyed without comments and indentation. Above this
+ /// threshold source length also selects DXC optimization flags, so the exact text stays in the key.
+ const KEY_CODE_LINES_BELOW: usize = 1024 * 1024 - 64 * 1024;
+ 
++/// FNV-1a 64 of the inputs that determine the DXIL.
+ fn cache_key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str) -> u64 {
+     key_for_toolchain(src, entry, profile, toolchain, src.len() < KEY_CODE_LINES_BELOW && code_lines_keyable(src))
+ }
+@@ -1895,6 +1906,36 @@ mod cache_tests {
+         let _ = std::fs::remove_dir_all(dir);
      }
  
 +    #[test]

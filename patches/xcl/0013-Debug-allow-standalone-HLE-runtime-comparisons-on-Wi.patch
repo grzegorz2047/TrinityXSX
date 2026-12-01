@@ -9,7 +9,7 @@ Subject: [PATCH] Debug: allow standalone HLE runtime comparisons on Windows
  2 files changed, 38 insertions(+), 2 deletions(-)
 
 diff --git a/crates/xcl/src/hle/xgameruntime/api.rs b/crates/xcl/src/hle/xgameruntime/api.rs
-index 436b1de..369c59a 100644
+index 62dce247..d6630657 100644
 --- a/crates/xcl/src/hle/xgameruntime/api.rs
 +++ b/crates/xcl/src/hle/xgameruntime/api.rs
 @@ -136,6 +136,10 @@ static PC: OnceLock<Option<Pc>> = OnceLock::new();
@@ -24,7 +24,7 @@ index 436b1de..369c59a 100644
          let h = LoadLibraryExW(crate::util::wide("xgameruntime.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
          if h.is_null() {
 diff --git a/crates/xcl/src/hle/xgameruntime/xasync.rs b/crates/xcl/src/hle/xgameruntime/xasync.rs
-index d358dc5..4ac78af 100644
+index d358dc59..4ac78afe 100644
 --- a/crates/xcl/src/hle/xgameruntime/xasync.rs
 +++ b/crates/xcl/src/hle/xgameruntime/xasync.rs
 @@ -34,6 +34,13 @@ const BLOCK_MAGIC: u32 = 0x5841_5359; // "XASY"

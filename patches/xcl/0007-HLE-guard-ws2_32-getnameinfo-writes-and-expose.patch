@@ -10,7 +10,7 @@ Subject: [PATCH] HLE: guard ws2_32!getnameinfo writes and expose
  3 files changed, 64 insertions(+)
 
 diff --git a/crates/xcl/src/config.rs b/crates/xcl/src/config.rs
-index acd0e76..8a25cc3 100644
+index acd0e76f..8a25cc3a 100644
 --- a/crates/xcl/src/config.rs
 +++ b/crates/xcl/src/config.rs
 @@ -75,6 +75,11 @@ pub struct Config {
@@ -35,10 +35,10 @@ index acd0e76..8a25cc3 100644
      }
  }
 diff --git a/crates/xcl/src/hle/netoff.rs b/crates/xcl/src/hle/netoff.rs
-index 3f17342..4a0dcae 100644
+index 5bdbb2ff..26888c5e 100644
 --- a/crates/xcl/src/hle/netoff.rs
 +++ b/crates/xcl/src/hle/netoff.rs
-@@ -125,6 +125,56 @@ static O_GETADDRINFO_W: AtomicUsize = AtomicUsize::new(0);
+@@ -126,6 +126,56 @@ static O_GETADDRINFO_W: AtomicUsize = AtomicUsize::new(0);
  static O_GETADDRINFO_EX: AtomicUsize = AtomicUsize::new(0);
  /// trampolines of hooks whose original is never called
  static O_UNUSED: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
@@ -96,7 +96,7 @@ index 3f17342..4a0dcae 100644
  unsafe fn orig_connect(s: usize, name: *const u8, len: i32) -> i32 {
      match O_CONNECT.load(Ordering::Acquire) {
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index f76e9a7..90b9e05 100644
+index 50ef5302..126d12eb 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
 @@ -86,6 +86,13 @@ pub fn host_main(boot_path: &Path) -> i32 {
@@ -111,5 +111,5 @@ index f76e9a7..90b9e05 100644
 +    }
 +    crate::hle::netoff::install_getnameinfo_guard();
      crate::state::set_boot(boot.clone());
+     crate::ram_budget::start();
      if let Err(e) = crate::hle::d3d12x::present::preparation::before_guest(&boot) {
-         crate::xlog_error!("Shader preparation: {e}");

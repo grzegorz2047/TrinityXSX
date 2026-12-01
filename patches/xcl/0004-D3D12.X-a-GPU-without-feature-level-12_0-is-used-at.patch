@@ -6,12 +6,12 @@ Subject: [PATCH] D3D12.X: a GPU without feature level 12_0 is used at
 ---
  crates/xcl/src/gpu/adapter.rs       | 41 +++++++++++++++++++++++++++++
  crates/xcl/src/gpu/adapter_tests.rs | 25 +++++++++++++++++-
- crates/xcl/src/hle/d3d12x/real.rs   | 29 +++++---------------
+ crates/xcl/src/hle/d3d12x/real.rs   | 31 +++++++---------------
  crates/xcl/src/preflight.rs         | 21 +++------------
- 4 files changed, 75 insertions(+), 41 deletions(-)
+ 4 files changed, 77 insertions(+), 41 deletions(-)
 
 diff --git a/crates/xcl/src/gpu/adapter.rs b/crates/xcl/src/gpu/adapter.rs
-index cd0b61f..ac8a1c1 100644
+index cd0b61fd..ac8a1c1b 100644
 --- a/crates/xcl/src/gpu/adapter.rs
 +++ b/crates/xcl/src/gpu/adapter.rs
 @@ -14,6 +14,7 @@
@@ -70,7 +70,7 @@ index cd0b61f..ac8a1c1 100644
  pub fn no_match(factory: &IDXGIFactory6, sel: &Selector) -> String {
      let have: Vec<String> = hardware(factory).iter().enumerate().map(|(i, (_, d))| format!("{i} = {}", name(d))).collect();
 diff --git a/crates/xcl/src/gpu/adapter_tests.rs b/crates/xcl/src/gpu/adapter_tests.rs
-index 70fc209..e8bbf1c 100644
+index 70fc209a..e8bbf1cc 100644
 --- a/crates/xcl/src/gpu/adapter_tests.rs
 +++ b/crates/xcl/src/gpu/adapter_tests.rs
 @@ -1,4 +1,4 @@
@@ -107,10 +107,10 @@ index 70fc209..e8bbf1c 100644
 +    assert_eq!(first_device(&[] as &[&'static str], &LEVELS, create), None);
 +}
 diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
-index bd9cd73..46efac5 100644
+index a9dad2dd..b4a57447 100644
 --- a/crates/xcl/src/hle/d3d12x/real.rs
 +++ b/crates/xcl/src/hle/d3d12x/real.rs
-@@ -962,35 +962,20 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
+@@ -981,36 +981,23 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
          // `XCL_DRED=1` (`create_device` does it too; this call only puts the log line before the device)
          crate::gpu::agility::enable_dred_once();
          let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("DXGI: {e}"))?;
@@ -128,6 +128,7 @@ index bd9cd73..46efac5 100644
              }
 -            for (adapter, desc) in list {
 -                if let Ok(dev) = crate::gpu::agility::create_device(&adapter, D3D_FEATURE_LEVEL_12_0) {
+-                    super::gpu_awake::start(&dev, desc.VendorId);
 -                    device = Some(dev);
 -                    vendor = desc.VendorId;
 -                    name = format!("{} ({} MiB VRAM)", crate::gpu::adapter::name(&desc), desc.DedicatedVideoMemory >> 20);
@@ -143,18 +144,20 @@ index bd9cd73..46efac5 100644
 -                    .map_err(|e| format!("D3D12 device (WARP): {e}"))?;
 -                name = "WARP (software renderer)".into();
 -                d
--            }
--        };
 +        let crate::gpu::adapter::Device { device, name, warp, level, vendor } =
 +            crate::gpu::adapter::create_device(&factory, &list)?;
-+        if !warp && level != D3D_FEATURE_LEVEL_12_0 {
-+            crate::xlog_warn!("D3D12: no adapter gives feature level 12_0 – {name}");
++        if !warp {
++            super::gpu_awake::start(&device, vendor);
++            if level != D3D_FEATURE_LEVEL_12_0 {
++                crate::xlog_warn!("D3D12: no adapter gives feature level 12_0 – {name}");
+             }
+-        };
 +        }
          driver_cache::note_vendor(vendor);
          ADAPTER_VENDOR.store(vendor, Ordering::Release);
          if debug {
 diff --git a/crates/xcl/src/preflight.rs b/crates/xcl/src/preflight.rs
-index 230a29b..ab85908 100644
+index 230a29bf..ab859083 100644
 --- a/crates/xcl/src/preflight.rs
 +++ b/crates/xcl/src/preflight.rs
 @@ -100,34 +100,19 @@ pub fn checks(f: &Found) -> Vec<Check> {

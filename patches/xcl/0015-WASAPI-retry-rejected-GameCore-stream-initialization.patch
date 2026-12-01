@@ -12,7 +12,7 @@ Subject: [PATCH] WASAPI: retry rejected GameCore stream initialization
  create mode 100644 crates/xcl/src/hle/wasapi.rs
 
 diff --git a/crates/xcl/Cargo.toml b/crates/xcl/Cargo.toml
-index 83cc661..da3b55a 100644
+index 83cc661b..da3b55a1 100644
 --- a/crates/xcl/Cargo.toml
 +++ b/crates/xcl/Cargo.toml
 @@ -44,6 +44,8 @@ features = [
@@ -25,7 +25,7 @@ index 83cc661..da3b55a 100644
      "Win32_System_Threading",
      "Win32_UI_WindowsAndMessaging",
 diff --git a/crates/xcl/src/hle/mod.rs b/crates/xcl/src/hle/mod.rs
-index 1555d4d..45ed51f 100644
+index 1555d4d8..45ed51f8 100644
 --- a/crates/xcl/src/hle/mod.rs
 +++ b/crates/xcl/src/hle/mod.rs
 @@ -26,6 +26,7 @@ pub mod netoff;
@@ -38,7 +38,7 @@ index 1555d4d..45ed51f 100644
  pub mod xg;
 diff --git a/crates/xcl/src/hle/wasapi.rs b/crates/xcl/src/hle/wasapi.rs
 new file mode 100644
-index 0000000..a82c264
+index 00000000..a82c2640
 --- /dev/null
 +++ b/crates/xcl/src/hle/wasapi.rs
 @@ -0,0 +1,148 @@
@@ -191,10 +191,10 @@ index 0000000..a82c264
 +    }
 +}
 diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
-index 0bc5916..4649aea 100644
+index a9119bda..cb3d23a1 100644
 --- a/crates/xcl/src/host.rs
 +++ b/crates/xcl/src/host.rs
-@@ -277,6 +277,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
+@@ -278,6 +278,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
      crate::stubs::init_db(&boot.config.stub_returns);
      crate::hle::init(&boot.config);
      crate::hle::kernelx::fine_timer();

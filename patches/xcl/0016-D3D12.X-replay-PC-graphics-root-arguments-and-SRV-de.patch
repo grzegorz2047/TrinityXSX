@@ -10,7 +10,7 @@ Subject: [PATCH] D3D12.X: replay PC graphics root arguments and SRV descriptor
  3 files changed, 136 insertions(+), 14 deletions(-)
 
 diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
-index b50b835..27d9e1f 100644
+index 0c064f8f..7b1ccf9f 100644
 --- a/crates/xcl/src/hle/d3d12x/bind.rs
 +++ b/crates/xcl/src/hle/d3d12x/bind.rs
 @@ -19,6 +19,16 @@ use windows::Win32::Graphics::Direct3D12::*;
@@ -97,15 +97,15 @@ index b50b835..27d9e1f 100644
          s.pso = pso;
          s.heaps = heaps;
          std::mem::replace(&mut s.resolution, resolution)
-@@ -1454,6 +1470,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
-         s.args_gfx = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+@@ -1503,6 +1519,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
+         }
          s.layout_gfx = layout;
          s.rs_gfx = rs as usize;
 +        s.pc_gfx_ops.clear();
      });
  }
  
-@@ -1462,6 +1479,10 @@ pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void,
+@@ -1511,6 +1528,10 @@ pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void,
      let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
      let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
      put_in(this, true, i, 0, &(handle as u32).to_le_bytes());
@@ -116,7 +116,7 @@ index b50b835..27d9e1f 100644
  }
  
  /// #38 SetGraphicsRoot32BitConstant (PC #34)
-@@ -1469,6 +1490,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_constant(this: *mut c_voi
+@@ -1518,6 +1539,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_constant(this: *mut c_voi
      let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
      let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
      put_in(this, true, i, offset, &value.to_le_bytes());
@@ -124,7 +124,7 @@ index b50b835..27d9e1f 100644
  }
  
  /// #40 SetGraphicsRoot32BitConstants (PC #36)
-@@ -1476,18 +1498,86 @@ pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_vo
+@@ -1525,18 +1547,86 @@ pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_vo
      let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
      let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
      if !data.is_null() {
@@ -215,7 +215,7 @@ index b50b835..27d9e1f 100644
  }
  
  /// `XCL_TRACE_ADDRESSES=1`: root descriptor addresses of console code – in unified memory
-@@ -3312,9 +3402,14 @@ fn draw_pipeline(resolved: usize, bound_unbuilt: bool) -> DrawPipeline {
+@@ -3361,9 +3451,14 @@ fn draw_pipeline(resolved: usize, bound_unbuilt: bool) -> DrawPipeline {
  /// translated draw left, XCL's ABI or a two-pass one), except on a bundle, which takes its
  /// caller's.
  unsafe fn bind_title_root_signature(this: *mut c_void, list: &ID3D12GraphicsCommandList) -> bool {
@@ -232,7 +232,7 @@ index b50b835..27d9e1f 100644
          return true;
      }
      super::list_x::tracked_list_type(this) == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE)
-@@ -4193,7 +4288,8 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ID3D12GraphicsCommandList
+@@ -4243,7 +4338,8 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ID3D12GraphicsCommandList
          if super::pso_async::is_pending(pso) {
              super::list_x::note_dropped_draw(this);
          }
@@ -243,7 +243,7 @@ index b50b835..27d9e1f 100644
              note_no_root_signature();
              return None;
 diff --git a/crates/xcl/src/hle/d3d12x/console_heap.rs b/crates/xcl/src/hle/d3d12x/console_heap.rs
-index 3c9dd50..16b4f15 100644
+index 3c9dd506..16b4f150 100644
 --- a/crates/xcl/src/hle/d3d12x/console_heap.rs
 +++ b/crates/xcl/src/hle/d3d12x/console_heap.rs
 @@ -973,6 +973,32 @@ pub fn start(obj: usize) -> Option<u64> {
@@ -280,10 +280,10 @@ index 3c9dd50..16b4f15 100644
  #[derive(Clone, Copy, Debug)]
  pub struct Slot {
 diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
-index b5734f3..6a9b1cc 100644
+index 12a8d139..ec794b2c 100644
 --- a/crates/xcl/src/hle/d3d12x/real.rs
 +++ b/crates/xcl/src/hle/d3d12x/real.rs
-@@ -1618,9 +1618,9 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
+@@ -1641,9 +1641,9 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
                  (36, b::set_graphics_root_table as usize),
                  (38, b::set_graphics_root_constant as usize),
                  (40, b::set_graphics_root_constants as usize),

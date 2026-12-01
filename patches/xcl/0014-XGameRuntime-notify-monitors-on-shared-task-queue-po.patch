@@ -8,7 +8,7 @@ Subject: [PATCH] XGameRuntime: notify monitors on shared task queue ports
  1 file changed, 83 insertions(+), 8 deletions(-)
 
 diff --git a/crates/xcl/src/hle/xgameruntime/taskqueue.rs b/crates/xcl/src/hle/xgameruntime/taskqueue.rs
-index 1267ae3..daad912 100644
+index 3a2bf0b9..b99bc7a3 100644
 --- a/crates/xcl/src/hle/xgameruntime/taskqueue.rs
 +++ b/crates/xcl/src/hle/xgameruntime/taskqueue.rs
 @@ -65,6 +65,7 @@ pub struct Port {
@@ -42,7 +42,7 @@ index 1267ae3..daad912 100644
  }
  
  struct QueueState {
-@@ -215,23 +230,35 @@ static NEXT_MONITOR_TOKEN: AtomicU64 = AtomicU64::new(1);
+@@ -217,23 +232,35 @@ static NEXT_MONITOR_TOKEN: AtomicU64 = AtomicU64::new(1);
  
  impl Queue {
      pub fn new(work_mode: u32, completion_mode: u32) -> Arc<Queue> {
@@ -50,7 +50,7 @@ index 1267ae3..daad912 100644
 +        let q = Arc::new(Queue {
              ports: [Port::new(work_mode), Port::new(completion_mode)],
              owns_ports: true,
-             state: Mutex::new(QueueState { terminated: false, inflight: [0, 0] }),
+             state: Mutex::new(QueueState { terminated: false, termination_cb_pending: 0, inflight: [0, 0] }),
              idle_cv: Condvar::new(),
              monitors: Mutex::new(Vec::new()),
 -        })
@@ -64,7 +64,7 @@ index 1267ae3..daad912 100644
 +        let q = Arc::new(Queue {
              ports: [work, completion],
              owns_ports: false,
-             state: Mutex::new(QueueState { terminated: false, inflight: [0, 0] }),
+             state: Mutex::new(QueueState { terminated: false, termination_cb_pending: 0, inflight: [0, 0] }),
              idle_cv: Condvar::new(),
              monitors: Mutex::new(Vec::new()),
 -        })
@@ -82,7 +82,7 @@ index 1267ae3..daad912 100644
      }
  
      pub fn is_terminated(&self) -> bool {
-@@ -296,7 +323,7 @@ pub fn submit_now(q: &Arc<Queue>, port: u32, item: Item) -> bool {
+@@ -306,7 +333,7 @@ fn submit(q: &Arc<Queue>, port: u32, item: Item, terminating: bool) -> bool {
                  }
                  state.inflight[port as usize] += 1;
              }
@@ -91,7 +91,7 @@ index 1267ae3..daad912 100644
              // SAFETY: Caller guarantees `item.cb` is a valid `XTaskQueueCallback` for `item.ctx`.
              unsafe { q.execute(port, item) };
          }
-@@ -308,7 +335,7 @@ pub fn submit_now(q: &Arc<Queue>, port: u32, item: Item) -> bool {
+@@ -321,7 +348,7 @@ fn submit(q: &Arc<Queue>, port: u32, item: Item, terminating: bool) -> bool {
                  }
                  state.inflight[port as usize] += 1;
              }
@@ -100,7 +100,7 @@ index 1267ae3..daad912 100644
              let q2 = q.clone();
              spawn(Box::new(move || unsafe { q2.execute(port, item) }));
          }
-@@ -324,7 +351,7 @@ pub fn submit_now(q: &Arc<Queue>, port: u32, item: Item) -> bool {
+@@ -340,7 +367,7 @@ fn submit(q: &Arc<Queue>, port: u32, item: Item, terminating: bool) -> bool {
                  }
                  items.push_back(QueuedItem { item, queue: q.clone(), port });
              }
@@ -109,16 +109,16 @@ index 1267ae3..daad912 100644
              if !p.running.swap(true, Ordering::AcqRel) {
                  let p2 = p.clone();
                  spawn(Box::new(move || drain_serialized(p2)));
-@@ -343,7 +370,7 @@ pub fn submit_now(q: &Arc<Queue>, port: u32, item: Item) -> bool {
-                 items.push_back(QueuedItem { item, queue: q.clone(), port });
+@@ -366,7 +393,7 @@ fn submit(q: &Arc<Queue>, port: u32, item: Item, terminating: bool) -> bool {
+             } else {
+                 p.cv.notify_one();
              }
-             p.cv.notify_one();
 -            q.notify_monitors(port);
 +            p.notify_monitors();
          }
      }
      true
-@@ -915,6 +942,54 @@ mod tests {
+@@ -1024,6 +1051,54 @@ mod tests {
          }
      }
  
