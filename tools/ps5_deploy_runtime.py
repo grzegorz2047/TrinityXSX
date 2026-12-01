@@ -25,6 +25,7 @@ from pathlib import Path
 LEGACY_REMOTE = "/data/prospero-win/prefix/drive_c/XCL/xcl.exe"
 STANDALONE_REMOTE = "/data/homebrew/PPSA83601/prefix/drive_c/XCL/xcl-library.exe"
 STANDALONE_WEB_PORT = 8360
+STANDALONE_LIBRARY_MARKER = b"TrinityXSX: library window opened"
 
 
 def port_open(host: str, port: int, timeout: float = 1.5) -> bool:
@@ -72,6 +73,8 @@ def deploy(
     data = binary.read_bytes()
     if len(data) < 64 or not data.startswith(b"MZ"):
         raise ValueError(f"Expected a Windows PE executable (MZ header): {binary}")
+    if remote == STANDALONE_REMOTE and STANDALONE_LIBRARY_MARKER not in data:
+        raise ValueError(f"Expected an XCL executable containing the TrinityXSX library: {binary}")
     if web_port is not None and not force and port_checker(host, web_port):
         raise RuntimeError(
             f"TrinityXSX appears to be running ({host}:{web_port} is open). "

@@ -8,7 +8,8 @@ from tools import ps5_deploy_runtime as dr
 
 
 FAKE_PE_OLD = b"MZ" + b"\x11" * 126
-FAKE_PE_NEW = b"MZ" + b"\x22" * 254
+FAKE_PE_NEW = b"MZ" + b"\x22" * 126 + dr.STANDALONE_LIBRARY_MARKER + b"\x00" * 64
+FAKE_PE_NO_LIB = b"MZ" + b"\x33" * 254
 
 
 class FakeFTP:
@@ -146,6 +147,22 @@ class DeployRuntimeTests(unittest.TestCase):
             bad.write_bytes(b"ELF" + b"\x00" * 100)
             with self.assertRaises(ValueError):
                 dr.deploy("127.0.0.1", 2121, bad, root / "deploy-bad")
+
+    def test_standalone_rejects_pe_without_library_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            no_lib = root / "xcl.exe"
+            no_lib.write_bytes(FAKE_PE_NO_LIB)
+            with self.assertRaises(ValueError):
+                dr.deploy(
+                    "127.0.0.1",
+                    2121,
+                    no_lib,
+                    root / "deploy-no-lib",
+                    remote=dr.STANDALONE_REMOTE,
+                    web_port=dr.STANDALONE_WEB_PORT,
+                    port_checker=lambda _h, _p: False,
+                )
 
     def test_default_binary_prefers_local_worktree_in_standalone(self):
         with tempfile.TemporaryDirectory() as tmp:
