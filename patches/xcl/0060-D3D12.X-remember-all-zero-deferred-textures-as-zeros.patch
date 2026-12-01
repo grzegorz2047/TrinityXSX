@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:14:47 +0100
+Subject: [PATCH] D3D12.X: remember all-zero deferred textures as zeros instead
+ of rescanning
+
+A deferred texture (0055/0058) whose levels upload_all finds all zero
+stays on its placeholder. It used to call `texture_upload::unknown`,
+which drops the per-page content hashes, so the next write anywhere on
+the texture made `changed()` report `Change::All` and upload_all
+scanned every level of it again (`scan_present_levels` ->
+`range_all_zero`, a VirtualQuery region walk per chunk under Wine). On
+the PS5 a streaming retail title keeps writing near thousands of such
+textures: single pre-submit looks took 2.4-8.3 s of "other active work"
+(thread dumps in `scan_present_levels`), and the title's frames
+stopped.
+
+- `texture_upload::all_zero` records the texture's pages as known zeros
+  (the hash of zero bytes per page, partial edge pages over their
+  in-texture length, as `changed()` hashes them). Later looks hash only
+  the written pages: zeros are no change, a non-zero byte is.
+- A deferred texture with no real resource yet, or one that got it from
+  a view, barrier or copy (`DeferredEntry::whole_upload_due`), still
+  goes up whole and is counted whole in the batch
+  (`vram::deferred_upload_whole`): its pages were known as zeros only
+  while it was on its placeholder, and a resource made by a view can
+  hold another texture's bytes.
+
+Tests: the page-compare test checks that known zeros stay unchanged by
+zero writes and change only the written page on a non-zero byte; the
+real-GPU deferred upload test checks that the all-zero scan leaves the
+texture known as zeros (fails with the old `unknown`); the WARP tests
+check `deferred_upload_whole` before materialization, after an upload
+materialization and after a view materialization.
+---
+ crates/xcl/src/hle/d3d12x/real.rs           | 13 +++++++--
+ crates/xcl/src/hle/d3d12x/texture_upload.rs | 29 +++++++++++++++++++++
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 23 +++++++++++++---
+ crates/xcl/src/hle/d3d12x/vram.rs           | 29 +++++++++++++++++++++
+ 4 files changed, 89 insertions(+), 5 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index b07f1080..39719d13 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -13559,7 +13559,10 @@ mod descriptor_heap_tests {
+             assert_eq!((names_of(&sa).0, names_of(&sb).0), (key, key));
+ 
+             // Materialize and flush deferred SRV rewrites: both original and copied slots update.
++            // (no real resource yet: its next upload is of all of it, whatever pages were written)
++            assert!(super::super::vram::deferred_upload_whole(key));
+             let real_res = super::super::vram::materialize_deferred(key, false, super::super::vram::MaterializeWhy::Upload).expect("materialize");
++            assert!(!super::super::vram::deferred_upload_whole(key), "materialized by its upload: later uploads go by written pages");
+             assert_ne!(real_res.as_raw() as usize, key);
+             assert!(!super::super::placements::is_superseded(target_key), "materializing later must not make the older texture supersede a newer target");
+             assert!(!super::super::placements::is_live(real_res.as_raw() as usize), "the real resource is not a placement of its own");
+@@ -13723,7 +13726,13 @@ mod descriptor_heap_tests {
+ 
+             // Materialize directly as committed: must skip CreateReservedResource and keep
+             // LEVEL_STATS[0] unchanged while rewriting all tracked SRVs.
+-            let real_res = super::super::vram::materialize_deferred(key, false, super::super::vram::MaterializeWhy::Upload).expect("materialize committed");
++            // Materialized by a view, not an upload: its new memory holds what it held, so its next
++            // upload is of all of it even when only a few pages were written.
++            assert!(super::super::vram::deferred_upload_whole(key));
++            let real_res = super::super::vram::materialize_deferred(key, false, super::super::vram::MaterializeWhy::View).expect("materialize committed");
++            assert!(super::super::vram::deferred_upload_whole(key), "materialized by a view: the next upload is whole");
++            super::super::vram::deferred_uploaded_whole(key);
++            assert!(!super::super::vram::deferred_upload_whole(key));
+             let real_key = real_res.as_raw() as usize;
+             assert_ne!(real_key, key);
+             assert_eq!(super::super::vram::materialized_is_reserved(key), Some(false), "small texture must materialize directly as committed");
+@@ -13744,7 +13753,7 @@ mod descriptor_heap_tests {
+             let summary = super::super::vram::deferred_lazy_summary().expect("deferred summary");
+             assert!(summary.contains("small->committed: live 0 deferred"), "{summary}");
+             assert!(summary.contains("+ 1 committed ("), "{summary}");
+-            assert!(summary.contains("committed by: upload 1,"), "small materializations are counted with the small ones: {summary}");
++            assert!(summary.contains("committed by: upload 0, barrier 0, barrier-read-only 0, copy 0, view 1,"), "small materializations are counted with the small ones: {summary}");
+             assert!(summary.contains("; materialized by: upload 0,"), "and not with the large ones: {summary}");
+             assert!(
+                 super::super::vram::deferred_small_committed_bytes_for(dev.as_raw() as usize) >= 128 * 1024,
+diff --git a/crates/xcl/src/hle/d3d12x/texture_upload.rs b/crates/xcl/src/hle/d3d12x/texture_upload.rs
+index e368c2bb..58ee7682 100644
+--- a/crates/xcl/src/hle/d3d12x/texture_upload.rs
++++ b/crates/xcl/src/hle/d3d12x/texture_upload.rs
+@@ -119,6 +119,25 @@ pub(super) fn all_sent(known: &Known, src: usize, size: usize) {
+     k.again = None;
+ }
+ 
++/// All of a texture's `size` bytes at `src` were just found to be zeros and nothing went up (a
++/// deferred texture stays on its placeholder, which reads zeros): from here on its written pages
++/// are compared against zeros, so a look reads only those, and only a non-zero byte in one of them
++/// makes it due again. (`unknown` would make every later write anywhere on it read all of it again.)
++pub(super) fn all_zero(known: &Known, src: usize, size: usize) {
++    static ZEROS: [u8; PAGE] = [0; PAGE];
++    let (first, end) = (src / PAGE * PAGE, src + size);
++    let hashes = (0..pages_of(src, size))
++        .map(|k| {
++            let p = first + k * PAGE;
++            let (at, to) = (p.max(src), (p + PAGE).min(end));
++            content_hash(&ZEROS[..to - at])
++        })
++        .collect();
++    let mut k = known.lock().unwrap();
++    k.hashes = hashes;
++    k.again = None;
++}
++
+ /// Nothing is known about what the PC texture holds: its next upload is of all of it.
+ pub(super) fn forget(known: &Known) {
+     let mut k = known.lock().unwrap();
+@@ -1004,6 +1023,16 @@ mod tests {
+         assert_eq!(unsafe { changed(&[Written { src, size, dirty: &dirty[2..3], known: &known, pages: None }], false) }.0, vec![Change::Parts(vec![(0x800, PAGE + 0x800)])]);
+         forget(&known);
+         assert_eq!(look(&dirty[2..3]).0, vec![Change::All]);
++        // found to be zeros (a deferred texture left on its placeholder): written pages that still
++        // hold zeros change nothing, and a non-zero byte is a change of only its page
++        mem.iter_mut().for_each(|b| *b = 0);
++        let base_now = (mem.as_mut_ptr() as usize).next_multiple_of(PAGE);
++        assert_eq!(base_now, base);
++        all_zero(&known, src, size);
++        assert_eq!(look(&dirty).0, vec![Change::None], "zeros, as found");
++        write(src + 2 * PAGE + 7, 9);
++        assert_eq!(look(&dirty).0, vec![Change::Parts(vec![(PAGE + 0x800, 2 * PAGE + 0x800)])]);
++        assert_eq!(look(&dirty).0, vec![Change::None]);
+         // nothing taken for what the PC texture holds: all of it at the next write, and what was to
+         // go up again stays
+         all_sent(&known, src, size);
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index 9e6fa4cc..8afe8ece 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -3315,6 +3315,10 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+             texture_upload::Change::Parts(_) if d.target || !upload_parts() => None,
+             texture_upload::Change::Parts(p) => Some(p),
+         };
++        // A deferred texture with no real resource yet, or one that got it from a view, a barrier
++        // or a copy, goes up whole (its pages were known as zeros only while it was on its
++        // placeholder: `texture_upload::all_zero`), and is counted so in the batch.
++        let changed = changed.filter(|_| !super::vram::deferred_upload_whole(d.res.as_raw() as usize));
+         let size = d.tex.size() as usize;
+         // (whole blocks go up, and whole volumes)
+         const BLOCK: usize = 0x1_0000;
+@@ -3339,6 +3343,9 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+                 match super::vram::materialized_resource(title_key) {
+                     Some(real_res) => {
+                         upload_res = real_res;
++                        if changed.is_none() {
++                            super::vram::deferred_uploaded_whole(title_key);
++                        }
+                         let real_key = upload_res.as_raw() as usize;
+                         if super::vram::level_pages() && super::vram::has_lazy_levels(real_key) {
+                             if !map_levels_from_memory(&upload_res, d.src, &d.tex, d.pages.as_deref()).is_empty() {
+@@ -3352,8 +3359,12 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+                         let scan = scan_present_levels(d.src, &d.tex, d.pages.as_deref());
+                         if scan.as_ref().is_some_and(|(present, _, _)| present.is_empty()) {
+                             // All mip levels are currently zero: keep this texture on its shared
+-                            // 4x4 placeholder (0 RADV VA, 0 CPU page tables) and skip upload.
+-                            texture_upload::unknown(&d.known);
++                            // 4x4 placeholder (0 RADV VA, 0 CPU page tables) and skip upload. Its
++                            // pages are known as zeros from here on, so later writes elsewhere on
++                            // it are compared page by page instead of scanning all of it again
++                            // (a streaming title's looks spent seconds re-scanning thousands of
++                            // such textures region by region).
++                            texture_upload::all_zero(&d.known, d.src, d.tex.size() as usize);
+                             continue;
+                         }
+                         let Some(real_res) = super::vram::materialize_deferred(title_key, false, super::vram::MaterializeWhy::Upload) else {
+@@ -8416,6 +8427,7 @@ pub(super) mod tests {
+             assert!(TEXTURES.lock().unwrap().by_res.contains_key(&key));
+ 
+             // 1. All-zero upload keeps the small texture on its placeholder.
++            let zero_known: texture_upload::Known = Default::default();
+             let due_zero = Due {
+                 res: res.clone(),
+                 device: dev.as_raw() as usize,
+@@ -8424,7 +8436,7 @@ pub(super) mod tests {
+                 states: vec![D3D12_RESOURCE_STATE_COMMON],
+                 whole: true,
+                 again: texture_upload::Change::None,
+-                known: Default::default(),
++                known: Arc::clone(&zero_known),
+                 target: false,
+                 pages: None,
+                 generation: 1,
+@@ -8432,6 +8444,11 @@ pub(super) mod tests {
+             };
+             upload_all(vec![due_zero], &[], 0x1000, Some(&queue));
+             assert!(super::super::vram::materialized_resource(key).is_none(), "all-zero small upload must stay deferred");
++            // ... and its pages are known as zeros: a later write of zeros anywhere on it is no
++            // change (no new scan of all of it), a non-zero byte is a change of its page only
++            let pages: Vec<usize> = (0..size.div_ceil(0x1000)).map(|k| mem + k * 0x1000).collect();
++            let look = || texture_upload::changed(&[texture_upload::Written { src: mem, size, dirty: &pages, known: &zero_known, pages: None }], true).0.remove(0);
++            assert_eq!(look(), texture_upload::Change::None, "known as zeros after the all-zero scan");
+ 
+             // 2. Non-zero write materializes directly as a committed resource and uploads accurately.
+             let level0 = &surface.chain.levels[0];
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 44566c06..89e977e8 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -946,6 +946,10 @@ struct DeferredEntry {
+     texels: Option<TexelMeta>,
+     /// `TOUCH_*` bitmask observed while still deferred.
+     touch_mask: u8,
++    /// Materialized by something other than an upload (a view, a barrier, a copy): its pages may
++    /// hold another texture's bytes, so its next upload must be of all of it even when only a few
++    /// of its pages were written (`deferred_upload_whole`).
++    whole_upload_due: bool,
+ }
+ 
+ unsafe impl Send for DeferredEntry {}
+@@ -1077,6 +1081,26 @@ pub(super) fn deferred_desc(resource: usize) -> Option<D3D12_RESOURCE_DESC> {
+ 
+ /// Real materialized `ID3D12Resource` behind `resource`, or `None` if not deferred or still on its
+ /// 4x4 placeholder.
++/// Whether the next upload of deferred texture `resource` must be of all of it whatever pages were
++/// written: it has no real resource yet (getting one sends all of it), or it got one other than by
++/// an upload (`DeferredEntry::whole_upload_due`).
++pub(super) fn deferred_upload_whole(resource: usize) -> bool {
++    if resource == 0 || !any_deferred() {
++        return false;
++    }
++    DEFERRED.lock().unwrap().as_ref().and_then(|m| m.get(&resource)).is_some_and(|e| e.materialized.is_none() || e.whole_upload_due)
++}
++
++/// All of deferred texture `resource` is going up (`deferred_upload_whole` is answered).
++pub(super) fn deferred_uploaded_whole(resource: usize) {
++    if resource == 0 || !any_deferred() {
++        return;
++    }
++    if let Some(e) = DEFERRED.lock().unwrap().as_mut().and_then(|m| m.get_mut(&resource)) {
++        e.whole_upload_due = false;
++    }
++}
++
+ pub(super) fn materialized_resource(resource: usize) -> Option<ID3D12Resource> {
+     if resource == 0 || !any_deferred() {
+         return None;
+@@ -1463,6 +1487,7 @@ pub(super) unsafe fn materialize_deferred(placeholder_raw: usize, map_all: bool,
+         } else {
+             entry.materialized = Some(candidate_res.clone());
+             entry.materialized_reserved = is_reserved;
++            entry.whole_upload_due = why != MaterializeWhy::Upload;
+             let meta = if is_reserved {
+                 Some((entry.texels.take(), entry.touch_mask))
+             } else {
+@@ -4378,6 +4403,7 @@ unsafe fn place_on_pages_reason(
+                             materialized_reserved: false,
+                             texels,
+                             touch_mask: 0,
++                            whole_upload_due: false,
+                         },
+                     );
+                     DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+@@ -8861,6 +8887,7 @@ mod tests {
+                 materialized_reserved: false,
+                 texels: None,
+                 touch_mask: 0,
++                whole_upload_due: false,
+             },
+         );
+         DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+@@ -8936,6 +8963,7 @@ mod tests {
+                 materialized_reserved: false,
+                 texels: None,
+                 touch_mask: 0,
++                whole_upload_due: false,
+             },
+         );
+         DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+@@ -9061,6 +9089,7 @@ mod tests {
+                 materialized_reserved: false,
+                 texels: None,
+                 touch_mask: 0,
++                whole_upload_due: false,
+             },
+         );
+         DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
