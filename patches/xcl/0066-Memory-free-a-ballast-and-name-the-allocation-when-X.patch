@@ -1,0 +1,494 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:32:32 +0100
+Subject: [PATCH] Memory: free a ballast and name the allocation when XCL's
+ heap runs out
+
+On the PS5 every committed page comes out of the one pool of direct memory that the title,
+Wine, XCL and the GPU driver share. When it runs out, an allocation of XCL's fails and Rust
+ends the process with only "memory allocation of N bytes failed": a PS5 run ended that way at
+200 s with 712208 bytes, and nothing said who asked for them.
+
+XCL's global allocator is now the system's behind a wrapper (alloc_guard.rs). While memory is
+plentiful the dmem governor commits and touches a 32 MB ballast (XCL_DMEM_BALLAST_MB, 0 for
+none; only when the governor acts, so not with XCL_DMEM_GOVERNOR=log or off). At the first
+failed allocation the wrapper frees it and asks again; the governor's thread then logs that it
+happened. When an allocation fails for good, the wrapper writes its size and the return
+addresses as module+offset to stderr from a buffer on the stack, before Rust's own message.
+Nothing on the failure path allocates.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/alloc_guard.rs         | 367 ++++++++++++++++++++++++++
+ crates/xcl/src/hle/d3d12x/governor.rs |  34 ++-
+ crates/xcl/src/lib.rs                 |   5 +
+ 3 files changed, 404 insertions(+), 2 deletions(-)
+ create mode 100644 crates/xcl/src/alloc_guard.rs
+
+diff --git a/crates/xcl/src/alloc_guard.rs b/crates/xcl/src/alloc_guard.rs
+new file mode 100644
+index 00000000..79d492e7
+--- /dev/null
++++ b/crates/xcl/src/alloc_guard.rs
+@@ -0,0 +1,367 @@
++//! XCL's global allocator: the system's, plus what happens when it fails.
++//!
++//! On the PS5 every committed page comes out of one pool of direct memory that the title, Wine,
++//! XCL and the GPU driver share. When it runs out, an allocation of XCL's fails and Rust ends the
++//! process with only "memory allocation of N bytes failed". This wrapper:
++//! - keeps a ballast (committed and touched while memory is plentiful, `set_ballast`) and frees
++//!   it at the first failure, then asks again, so one failure is not the end;
++//! - says what failed and where from (return addresses as module+offset, written to stderr from
++//!   a buffer on the stack: the heap is what just failed).
++//!
++//! Nothing here allocates on the failure path.
++
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++
++/// What the wrapper does when the inner allocator fails (a seam for the tests).
++pub trait OnFailure {
++    /// Give memory back so the allocation can be asked again: true when something was freed now.
++    fn release(&self) -> bool;
++    /// The allocation of `layout` failed; `retried`: asked again after `release`; `ok`: and got it.
++    fn failed(&self, layout: Layout, retried: bool, ok: bool);
++}
++
++/// The system allocator behind `OnFailure`.
++pub struct XclAlloc<A, H> {
++    pub inner: A,
++    pub hook: H,
++}
++
++impl<A: GlobalAlloc, H: OnFailure> XclAlloc<A, H> {
++    #[cold]
++    #[inline(never)]
++    fn after_failure(&self, layout: Layout, again: impl FnOnce() -> *mut u8) -> *mut u8 {
++        let retried = self.hook.release();
++        let p = if retried { again() } else { std::ptr::null_mut() };
++        self.hook.failed(layout, retried, !p.is_null());
++        p
++    }
++}
++
++unsafe impl<A: GlobalAlloc, H: OnFailure> GlobalAlloc for XclAlloc<A, H> {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        let p = unsafe { self.inner.alloc(layout) };
++        if !p.is_null() {
++            return p;
++        }
++        self.after_failure(layout, || unsafe { self.inner.alloc(layout) })
++    }
++
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        let p = unsafe { self.inner.alloc_zeroed(layout) };
++        if !p.is_null() {
++            return p;
++        }
++        self.after_failure(layout, || unsafe { self.inner.alloc_zeroed(layout) })
++    }
++
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++        unsafe { self.inner.dealloc(ptr, layout) }
++    }
++
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++        let p = unsafe { self.inner.realloc(ptr, layout, new_size) };
++        if !p.is_null() {
++            return p;
++        }
++        // (a failed realloc leaves `ptr` as it was, so it can be asked again)
++        let wanted = Layout::from_size_align(new_size, layout.align()).unwrap_or(layout);
++        self.after_failure(wanted, || unsafe { self.inner.realloc(ptr, layout, new_size) })
++    }
++}
++
++/// The ballast: (address, bytes) of a committed region, 0 when there is none (any more).
++static BALLAST_AT: AtomicUsize = AtomicUsize::new(0);
++static BALLAST_LEN: AtomicUsize = AtomicUsize::new(0);
++/// Allocations that failed and were then got after freeing the ballast, and their sizes.
++static RECOVERED: AtomicU64 = AtomicU64::new(0);
++static RECOVERED_BYTES: AtomicU64 = AtomicU64::new(0);
++
++/// The process's hook: frees the ballast and reports.
++pub struct Ballast;
++
++impl OnFailure for Ballast {
++    fn release(&self) -> bool {
++        let at = BALLAST_AT.swap(0, Ordering::AcqRel);
++        if at == 0 {
++            return false;
++        }
++        unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) != 0 }
++    }
++
++    fn failed(&self, layout: Layout, retried: bool, ok: bool) {
++        if ok {
++            // (the governor's thread logs it: logging allocates)
++            RECOVERED.fetch_add(1, Ordering::Relaxed);
++            RECOVERED_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
++            return;
++        }
++        let mut frames = [std::ptr::null_mut(); 12];
++        let n = unsafe {
++            windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
++        } as usize;
++        let mut line = StackText::<1024>::new();
++        report(&mut line, layout, retried, BALLAST_LEN.load(Ordering::Relaxed), &frames[..n], module_of);
++        write_stderr(line.as_bytes());
++    }
++}
++
++/// Commit `bytes` now, touch them, and keep them to give back at the first failed allocation.
++/// Once: a second call does nothing.
++pub fn set_ballast(bytes: usize) -> bool {
++    use windows_sys::Win32::System::Memory::*;
++    if BALLAST_LEN.load(Ordering::Relaxed) != 0 {
++        return false;
++    }
++    let at = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
++    if at == 0 {
++        return false;
++    }
++    // (memory that is only committed may not be there yet: touch every page)
++    for off in (0..bytes).step_by(4096) {
++        unsafe { std::ptr::write_volatile((at + off) as *mut u8, 1) };
++    }
++    BALLAST_LEN.store(bytes, Ordering::Relaxed);
++    BALLAST_AT.store(at, Ordering::Release);
++    true
++}
++
++/// (allocations got after freeing the ballast, their bytes) so far.
++pub fn recovered() -> (u64, u64) {
++    (RECOVERED.load(Ordering::Relaxed), RECOVERED_BYTES.load(Ordering::Relaxed))
++}
++
++/// Whether the ballast is still held.
++pub fn ballast_held() -> bool {
++    BALLAST_AT.load(Ordering::Relaxed) != 0
++}
++
++/// The line said when an allocation fails for good: its size and the return addresses, as
++/// module+offset when `module_of` knows the module (its base and file name).
++fn report<W: std::fmt::Write>(
++    w: &mut W,
++    layout: Layout,
++    retried: bool,
++    ballast: usize,
++    frames: &[*mut std::ffi::c_void],
++    module_of: impl Fn(usize, &mut dyn FnMut(usize, &[u16])) -> bool,
++) {
++    let _ = write!(w, "xcl: memory: allocating {} bytes (align {}) failed", layout.size(), layout.align());
++    let _ = if retried {
++        write!(w, " again after freeing the {} MiB ballast", ballast >> 20)
++    } else if ballast != 0 {
++        write!(w, " and the {} MiB ballast is already spent", ballast >> 20)
++    } else {
++        write!(w, " (no ballast)")
++    };
++    let _ = write!(w, "; called from");
++    for &f in frames {
++        let addr = f as usize;
++        let mut named = false;
++        module_of(addr, &mut |base, path| {
++            let name = path.rsplit(|&c| c == b'\\' as u16 || c == b'/' as u16).next().unwrap_or(path);
++            let _ = w.write_char(' ');
++            for c in char::decode_utf16(name.iter().copied()) {
++                let _ = w.write_char(c.unwrap_or('?'));
++            }
++            let _ = write!(w, "+{:#x}", addr - base);
++            named = true;
++        });
++        if !named {
++            let _ = write!(w, " {addr:#x}");
++        }
++    }
++    let _ = w.write_char('\n');
++}
++
++/// The module holding `addr`: calls `f` with its base and file name.
++fn module_of(addr: usize, f: &mut dyn FnMut(usize, &[u16])) -> bool {
++    use windows_sys::Win32::System::LibraryLoader::*;
++    let mut h = std::ptr::null_mut();
++    let found = unsafe {
++        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut h)
++    };
++    if found == 0 || h.is_null() {
++        return false;
++    }
++    let mut path = [0u16; 260];
++    let len = unsafe { GetModuleFileNameW(h, path.as_mut_ptr(), path.len() as u32) } as usize;
++    f(h as usize, &path[..len.min(path.len())]);
++    true
++}
++
++fn write_stderr(bytes: &[u8]) {
++    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
++    unsafe {
++        let h = GetStdHandle(STD_ERROR_HANDLE);
++        let mut done = 0u32;
++        windows_sys::Win32::Storage::FileSystem::WriteFile(h, bytes.as_ptr(), bytes.len() as u32, &mut done, std::ptr::null_mut());
++    }
++}
++
++/// Text in a fixed buffer; what does not fit is cut off.
++struct StackText<const N: usize> {
++    buf: [u8; N],
++    len: usize,
++}
++
++impl<const N: usize> StackText<N> {
++    fn new() -> Self {
++        StackText { buf: [0; N], len: 0 }
++    }
++
++    fn as_bytes(&self) -> &[u8] {
++        &self.buf[..self.len]
++    }
++}
++
++impl<const N: usize> std::fmt::Write for StackText<N> {
++    fn write_str(&mut self, s: &str) -> std::fmt::Result {
++        let room = N - self.len;
++        // (cut at a character boundary)
++        let mut take = s.len().min(room);
++        while !s.is_char_boundary(take) {
++            take -= 1;
++        }
++        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
++        self.len += take;
++        Ok(())
++    }
++}
++
++/// XCL's allocator.
++pub type Global = XclAlloc<System, Ballast>;
++pub const GLOBAL: Global = XclAlloc { inner: System, hook: Ballast };
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cell::Cell;
++    use std::fmt::Write as _;
++
++    /// The system allocator, failing the next `fail` asks.
++    struct Flaky {
++        fail: AtomicUsize,
++    }
++
++    unsafe impl GlobalAlloc for Flaky {
++        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
++            if self.fail.load(Ordering::Relaxed) > 0 {
++                self.fail.fetch_sub(1, Ordering::Relaxed);
++                return std::ptr::null_mut();
++            }
++            unsafe { System.alloc(l) }
++        }
++        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
++            unsafe { System.dealloc(p, l) }
++        }
++        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
++            if self.fail.load(Ordering::Relaxed) > 0 {
++                self.fail.fetch_sub(1, Ordering::Relaxed);
++                return std::ptr::null_mut();
++            }
++            unsafe { System.realloc(p, l, n) }
++        }
++    }
++
++    /// A ballast that can be freed `left` times; what was reported.
++    #[derive(Default)]
++    struct Spy {
++        left: Cell<u32>,
++        releases: Cell<u32>,
++        reports: Cell<Option<(usize, bool, bool)>>,
++    }
++
++    impl OnFailure for Spy {
++        fn release(&self) -> bool {
++            self.releases.set(self.releases.get() + 1);
++            let left = self.left.get();
++            self.left.set(left.saturating_sub(1));
++            left > 0
++        }
++        fn failed(&self, l: Layout, retried: bool, ok: bool) {
++            self.reports.set(Some((l.size(), retried, ok)));
++        }
++    }
++
++    fn guard(fail: usize, ballasts: u32) -> XclAlloc<Flaky, Spy> {
++        let hook = Spy::default();
++        hook.left.set(ballasts);
++        XclAlloc { inner: Flaky { fail: AtomicUsize::new(fail) }, hook }
++    }
++
++    #[test]
++    fn a_failed_allocation_frees_the_ballast_and_asks_again() {
++        let g = guard(1, 1);
++        let l = Layout::from_size_align(712_208, 16).unwrap();
++        let p = unsafe { g.alloc(l) };
++        assert!(!p.is_null(), "got it the second time");
++        assert_eq!(g.hook.releases.get(), 1);
++        assert_eq!(g.hook.reports.get(), Some((712_208, true, true)));
++        unsafe { g.dealloc(p, l) };
++    }
++
++    #[test]
++    fn with_the_ballast_spent_a_failure_is_reported_and_not_asked_again() {
++        let g = guard(2, 1);
++        let l = Layout::from_size_align(4096, 8).unwrap();
++        assert!(unsafe { g.alloc(l) }.is_null(), "the retry fails too");
++        assert_eq!(g.hook.reports.get(), Some((4096, true, false)));
++        let g = guard(1, 0);
++        assert!(unsafe { g.alloc(l) }.is_null());
++        assert_eq!(g.hook.releases.get(), 1, "asked for ballast once");
++        assert_eq!(g.hook.reports.get(), Some((4096, false, false)), "no second ask without ballast");
++    }
++
++    #[test]
++    fn a_failed_realloc_keeps_the_bytes_and_is_asked_again() {
++        let g = guard(0, 1);
++        let l = Layout::from_size_align(64, 8).unwrap();
++        let p = unsafe { g.alloc(l) };
++        unsafe { p.write_bytes(0xab, 64) };
++        g.inner.fail.store(1, Ordering::Relaxed);
++        let q = unsafe { g.realloc(p, l, 1 << 20) };
++        assert!(!q.is_null());
++        assert_eq!(g.hook.reports.get(), Some((1 << 20, true, true)), "reported at the size asked for");
++        assert!(unsafe { std::slice::from_raw_parts(q, 64) }.iter().all(|&b| b == 0xab));
++        unsafe { g.dealloc(q, Layout::from_size_align(1 << 20, 8).unwrap()) };
++    }
++
++    #[test]
++    fn success_never_touches_the_hook() {
++        let g = guard(0, 1);
++        let l = Layout::from_size_align(100, 8).unwrap();
++        let p = unsafe { g.alloc_zeroed(l) };
++        assert!(!p.is_null());
++        assert_eq!((g.hook.releases.get(), g.hook.reports.get()), (0, None));
++        unsafe { g.dealloc(p, l) };
++    }
++
++    #[test]
++    fn the_report_names_the_size_and_the_callers_by_module_and_offset() {
++        let mut t = StackText::<512>::new();
++        let frames = [0x1_4000_1234usize as *mut std::ffi::c_void, 0x7ff0_0000_0010usize as *mut _];
++        let exe: Vec<u16> = "C:\\games\\x\\xcl.exe".encode_utf16().collect();
++        report(&mut t, Layout::from_size_align(712_208, 16).unwrap(), true, 32 << 20, &frames, |addr, f| {
++            if addr >> 32 == 1 {
++                f(0x1_4000_0000, &exe);
++                true
++            } else {
++                false
++            }
++        });
++        assert_eq!(
++            std::str::from_utf8(t.as_bytes()).unwrap(),
++            "xcl: memory: allocating 712208 bytes (align 16) failed again after freeing the 32 MiB ballast; called from xcl.exe+0x1234 0x7ff000000010\n"
++        );
++    }
++
++    #[test]
++    fn text_that_does_not_fit_is_cut_at_a_character() {
++        let mut t = StackText::<4>::new();
++        let _ = write!(t, "ab€cd");
++        assert_eq!(t.as_bytes(), b"ab", "not half of the euro sign");
++        let _ = write!(t, "e");
++        assert_eq!(t.as_bytes(), b"abe");
++    }
++}
+diff --git a/crates/xcl/src/hle/d3d12x/governor.rs b/crates/xcl/src/hle/d3d12x/governor.rs
+index ad64dc28..c4a26834 100644
+--- a/crates/xcl/src/hle/d3d12x/governor.rs
++++ b/crates/xcl/src/hle/d3d12x/governor.rs
+@@ -86,6 +86,14 @@ fn thresholds_from(env: Option<&str>) -> [u32; 3] {
+     }
+ }
+ 
++/// MB held back for XCL's first failed allocation (`alloc_guard`).
++const BALLAST_MB: usize = 32;
++
++/// `XCL_DMEM_BALLAST_MB`: MB of ballast (0: none), else `BALLAST_MB`.
++fn ballast_mb_from(env: Option<&str>) -> usize {
++    env.and_then(|v| v.trim().parse().ok()).unwrap_or(BALLAST_MB)
++}
++
+ /// One DXGI memory segment, in bytes.
+ #[derive(Clone, Copy, Default, Debug)]
+ struct Segment {
+@@ -204,11 +212,16 @@ pub(super) fn start(device: &ID3D12Device, adapter: &str) {
+     let luid = unsafe { device.GetAdapterLuid() };
+     STARTED.get_or_init(|| {
+         ACTING.store(mode == Mode::On, Ordering::Relaxed);
++        let ballast_mb = if mode == Mode::On { ballast_mb_from(std::env::var("XCL_DMEM_BALLAST_MB").ok().as_deref()) } else { 0 };
++        if ballast_mb > 0 && !crate::alloc_guard::set_ballast(ballast_mb << 20) {
++            crate::xlog_warn!("D3D12.X: dmem governor: no {ballast_mb} MB ballast (VirtualAlloc failed)");
++        }
+         crate::xlog_info!(
+-            "D3D12.X: dmem governor {} ({}): soft {} / hard {} / critical {} MB free (XCL_DMEM_GOVERNOR=0 turns it off); it only watches so far",
++            "D3D12.X: dmem governor {} ({}): soft {} / hard {} / critical {} MB free, {} MB of ballast for XCL's first failed allocation (XCL_DMEM_GOVERNOR=0 turns it off, XCL_DMEM_BALLAST_MB sets the ballast)",
+             if mode == Mode::Observe { "observing" } else { "on" },
+             if ps5 { "the PS5 adapter" } else { "XCL_DMEM_GOVERNOR" },
+-            thresholds[0], thresholds[1], thresholds[2]
++            thresholds[0], thresholds[1], thresholds[2],
++            if crate::alloc_guard::ballast_held() { ballast_mb } else { 0 }
+         );
+         if let Err(e) = std::thread::Builder::new().name("xcl-dmem-governor".into()).spawn(move || run(luid, thresholds)) {
+             crate::xlog_warn!("D3D12.X: dmem governor: no thread ({e})");
+@@ -236,6 +249,7 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3]) {
+     let mut tracker = Tracker::new(thresholds);
+     let mut time_in = [0u64; 4];
+     let (mut last_ms, mut line_ms, mut min_free, mut failed) = (0u64, 0u64, u32::MAX, 0u64);
++    let mut recovered = (0u64, 0u64);
+     // (free memory at each 5 s line, for the trend over a minute)
+     let mut minute: std::collections::VecDeque<(u64, u32)> = std::collections::VecDeque::with_capacity(13);
+     for i in 0u64.. {
+@@ -251,6 +265,14 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3]) {
+             continue;
+         };
+         let free = free_mb(local, non_local, unified);
++        let got = crate::alloc_guard::recovered();
++        if got != recovered {
++            crate::xlog_warn!(
++                "D3D12.X: dmem governor: {} allocation(s) of XCL's ({} KB) failed and were got after freeing the ballast; there is none left for the next one",
++                got.0 - recovered.0, (got.1 - recovered.1) >> 10
++            );
++            recovered = got;
++        }
+         FREE_MB.store(free, Ordering::Relaxed);
+         min_free = min_free.min(free);
+         if let Some((was, to)) = tracker.sample(now, free) {
+@@ -302,6 +324,14 @@ mod tests {
+         assert_eq!(mode_for(Some("1"), false), Mode::On);
+     }
+ 
++    #[test]
++    fn the_ballast_is_32_mb_unless_told() {
++        assert_eq!(ballast_mb_from(None), 32);
++        assert_eq!(ballast_mb_from(Some("0")), 0);
++        assert_eq!(ballast_mb_from(Some(" 64 ")), 64);
++        assert_eq!(ballast_mb_from(Some("lots")), 32);
++    }
++
+     #[test]
+     fn thresholds_are_three_falling_numbers() {
+         assert_eq!(thresholds_from(None), THRESHOLDS);
+diff --git a/crates/xcl/src/lib.rs b/crates/xcl/src/lib.rs
+index 108d173f..f23737ae 100644
+--- a/crates/xcl/src/lib.rs
++++ b/crates/xcl/src/lib.rs
+@@ -5,8 +5,13 @@
+ // Function → address casts are the whole point of an import resolver.
+ #![allow(function_casts_as_integer)]
+ 
++/// The system allocator, with a ballast freed when it fails and a report of what failed.
++#[global_allocator]
++static ALLOC: alloc_guard::Global = alloc_guard::GLOBAL;
++
+ #[macro_use]
+ pub mod log;
++pub mod alloc_guard;
+ pub mod manifest;
+ pub(crate) mod cli;
+ pub mod config;

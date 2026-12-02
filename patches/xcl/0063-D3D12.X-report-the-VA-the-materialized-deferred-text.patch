@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:14:48 +0100
+Subject: [PATCH] D3D12.X: report the VA the materialized deferred textures
+ hold
+
+A materialized reserved deferred texture holds VA for all its levels
+however few of them have pages, and on the PS5 each 2 MiB of it costs a
+hardware CPU page table: in a retail title ~1000 of them materializing in ~6 s
+took the free page tables from 2118 to 369 (radv VA +3100 MB, resident
++151 MB) and the run died. A budget that makes some of them committed
+instead needs their sizes, which no line showed.
+
+`deferred_materialized_va_line` (with the activity lines): the live
+materialized reserved deferred textures, their VA, its 2 MiB blocks and
+resident pages, by VA size in blocks (1, 2, 3-4, 5-8, 9+), and the
+committed ones (small, with bytes; fallback, a count).
+
+Tests: `materialized_va_report_buckets_textures_by_2m_blocks_of_va`; the
+WARP deferred SRV test checks the line after a reserved materialization.
+---
+ crates/xcl/src/hle/d3d12x/real.rs |   3 +
+ crates/xcl/src/hle/d3d12x/vram.rs | 106 ++++++++++++++++++++++++++++++
+ crates/xcl/src/host.rs            |   3 +
+ 3 files changed, 112 insertions(+)
+
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 39719d13..cb8d8d99 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -13563,6 +13563,9 @@ mod descriptor_heap_tests {
+             assert!(super::super::vram::deferred_upload_whole(key));
+             let real_res = super::super::vram::materialize_deferred(key, false, super::super::vram::MaterializeWhy::Upload).expect("materialize");
+             assert!(!super::super::vram::deferred_upload_whole(key), "materialized by its upload: later uploads go by written pages");
++            // its VA shows in the materialized-VA line (one reserved texture, its tiles from `Pages`)
++            let va_line = super::super::vram::deferred_materialized_va_line().expect("materialized VA line");
++            assert!(va_line.contains("1 reserved textures hold"), "{va_line}");
+             assert_ne!(real_res.as_raw() as usize, key);
+             assert!(!super::super::placements::is_superseded(target_key), "materializing later must not make the older texture supersede a newer target");
+             assert!(!super::super::placements::is_live(real_res.as_raw() as usize), "the real resource is not a placement of its own");
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 89e977e8..03e7dec7 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -1771,6 +1771,96 @@ pub(super) fn forget_deferred(resource: usize) -> Option<ID3D12Resource> {
+     }
+ }
+ 
++/// Periodic `XCL_ACTIVITY=1` telemetry line: the virtual memory the live materialized deferred
++/// textures hold. A reserved one holds VA for all its levels however few have pages, and on the
++/// PS5 each 2 MiB of it costs a hardware CPU page table – thousands of them materializing at once
++/// ran the console out of page tables. By VA size (2 MiB blocks), with their resident pages, to
++/// choose which ones a budget should make committed instead; and the committed ones.
++pub fn deferred_materialized_va_line() -> Option<String> {
++    if !any_deferred() {
++        return None;
++    }
++    let (reserved, small_committed, fallback_committed): (Vec<usize>, (u64, u64), u64) = {
++        let g = DEFERRED.lock().unwrap();
++        let m = g.as_ref()?;
++        let mut reserved = Vec::new();
++        let (mut small, mut fallback) = ((0u64, 0u64), 0u64);
++        for e in m.values() {
++            let Some(real) = &e.materialized else { continue };
++            if e.materialized_reserved {
++                reserved.push(real.as_raw() as usize);
++            } else if e.prefer_committed {
++                small.0 += 1;
++                small.1 += e.committed_bytes;
++            } else {
++                fallback += 1;
++            }
++        }
++        (reserved, small, fallback)
++    };
++    if reserved.is_empty() && small_committed.0 == 0 && fallback_committed == 0 {
++        return None;
++    }
++    // (tiles, tiles with pages) of each reserved one, from its `Pages` target
++    let tiles: Vec<(u64, u64)> = {
++        let g = PAGES.lock().unwrap();
++        reserved
++            .iter()
++            .filter_map(|key| {
++                g.values().flatten().find_map(|p| p.targets.get(key)).map(|t| {
++                    let total = t.total as u64;
++                    (total, t.levels.as_ref().map_or(total, Levels::mapped_tiles))
++                })
++            })
++            .collect()
++    };
++    Some(materialized_va_report(&tiles, small_committed, fallback_committed))
++}
++
++/// `deferred_materialized_va_line` of `tiles` ((tiles, tiles with pages) of each materialized
++/// reserved texture), the small committed ones (count, bytes) and the fallback committed count.
++fn materialized_va_report(tiles: &[(u64, u64)], small_committed: (u64, u64), fallback_committed: u64) -> String {
++    const BLOCK: u64 = 2 << 20;
++    // by 2 MiB blocks of VA: 1, 2, 3-4, 5-8, 9+
++    const NAMES: [&str; 5] = ["1 block", "2", "3-4", "5-8", "9+"];
++    let bucket = |blocks: u64| match blocks {
++        0..=1 => 0,
++        2 => 1,
++        3..=4 => 2,
++        5..=8 => 3,
++        _ => 4,
++    };
++    // (textures, blocks, VA bytes, resident bytes)
++    let mut by = [(0u64, 0u64, 0u64, 0u64); 5];
++    for &(total, mapped) in tiles {
++        let va = total * PAGE as u64;
++        let blocks = va.div_ceil(BLOCK).max(1);
++        let b = &mut by[bucket(blocks)];
++        b.0 += 1;
++        b.1 += blocks;
++        b.2 += va;
++        b.3 += mapped.min(total) * PAGE as u64;
++    }
++    let sum = by.iter().fold((0u64, 0u64, 0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3));
++    let parts = NAMES
++        .iter()
++        .zip(by.iter())
++        .map(|(name, b)| format!("{name}: {} ({} MB VA, {} MB resident)", b.0, b.2 >> 20, b.3 >> 20))
++        .collect::<Vec<_>>()
++        .join(", ");
++    format!(
++        "deferred materialized VA: {} reserved textures hold {} MB of VA in {} x2M blocks, {} MB resident ({}%); by blocks of VA: {parts}; committed: {} small ({} MB), {} fallback",
++        sum.0,
++        sum.2 >> 20,
++        sum.1,
++        sum.3 >> 20,
++        if sum.2 == 0 { 0 } else { sum.3 * 100 / sum.2 },
++        small_committed.0,
++        small_committed.1 >> 20,
++        fallback_committed,
++    )
++}
++
+ /// Periodic `XCL_ACTIVITY=1` telemetry line for deferred lazy sampled textures (large reserved-target
+ /// and optional small committed-target reported separately).
+ pub fn deferred_lazy_summary() -> Option<String> {
+@@ -9118,4 +9208,20 @@ mod tests {
+         assert_eq!(DEFERRED_SMALL_STATS[0].load(std::sync::atomic::Ordering::SeqCst), 0);
+         assert_eq!(DEFERRED_SMALL_STATS[5].load(std::sync::atomic::Ordering::SeqCst), 0);
+     }
++
++    #[test]
++    fn materialized_va_report_buckets_textures_by_2m_blocks_of_va() {
++        // (tiles of 64 KiB, tiles with pages)
++        let tiles = [(4, 4), (32, 1), (33, 2), (64, 8), (100, 0), (300, 30)];
++        let line = materialized_va_report(&tiles, (3, 3 << 20), 1);
++        // 6 textures: 4+32+33+64+100+300 = 533 tiles = 33.3 MB of VA; blocks 1+1+2+2+4+10 = 20
++        assert!(line.starts_with("deferred materialized VA: 6 reserved textures hold 33 MB of VA in 20 x2M blocks, 2 MB resident (8%)"), "{line}");
++        assert!(line.contains("1 block: 2 (2 MB VA, 0 MB resident)"), "{line}");
++        assert!(line.contains("2: 2 (6 MB VA, 0 MB resident)"), "{line}");
++        assert!(line.contains("3-4: 1 (6 MB VA, 0 MB resident)"), "{line}");
++        assert!(line.contains("5-8: 0 (0 MB VA, 0 MB resident)"), "{line}");
++        assert!(line.contains("9+: 1 (18 MB VA, 1 MB resident)"), "{line}");
++        assert!(line.ends_with("committed: 3 small (3 MB), 1 fallback"), "{line}");
++        assert!(materialized_va_report(&[], (0, 0), 0).contains("0 reserved textures hold 0 MB of VA in 0 x2M blocks, 0 MB resident (0%)"));
++    }
+ }
+diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
+index 9d66e276..3ab6b19a 100644
+--- a/crates/xcl/src/host.rs
++++ b/crates/xcl/src/host.rs
+@@ -287,6 +287,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
+                 if let Some(def_line) = crate::hle::d3d12x::vram::deferred_lazy_summary() {
+                     crate::xlog_info!("{def_line}");
+                 }
++                if let Some(va_line) = crate::hle::d3d12x::vram::deferred_materialized_va_line() {
++                    crate::xlog_info!("{va_line}");
++                }
+                 if let Some(sparse_line) = crate::hle::d3d12x::sparse::tile_activity_breakdown() {
+                     crate::xlog_info!("{sparse_line}");
+                 }
