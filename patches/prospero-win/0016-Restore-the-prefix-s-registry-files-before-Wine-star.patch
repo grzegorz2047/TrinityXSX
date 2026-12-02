@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:41:31 +0100
+Subject: [PATCH] Restore the prefix's registry files before Wine starts
+
+A power loss can leave system.reg, user.reg and userdef.reg empty. Wine's
+server then gives up at init_environment, and the title is back on the
+home screen a second and a half after each start, with nothing shown.
+
+Once the title is elevated, and before the library is read and Wine
+starts, trinityxsx_keep_registry_elevated looks at the three files with
+native/pw_prefix_registry.h (from the TrinityXSX overlay): a good one is
+copied to <name>.good for the next start; a missing, empty or damaged one
+is restored from that copy, or from the clean prefix in the image. The
+launcher does the same first, but it runs as UID 1 and often may not
+write the prefix. startup.log and the session log name each file that was
+restored and from where.
+
+The header is allowlisted as 0009 does for the overlay's other files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ PUBLICATION_ALLOWLIST.txt |  1 +
+ native/wine64_main.c      | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/PUBLICATION_ALLOWLIST.txt b/PUBLICATION_ALLOWLIST.txt
+index 84c865b..2461cf9 100644
+--- a/PUBLICATION_ALLOWLIST.txt
++++ b/PUBLICATION_ALLOWLIST.txt
+@@ -377,6 +377,7 @@ native/pw_diagnostics.c
+ native/pw_diagnostics.h
+ tests/test_pw_diagnostics.c
+ native/pw_page_tables.h
++native/pw_prefix_registry.h
+ tests/test_pw_page_tables.c
+ src/pw_script_input.c
+ src/pw_script_input.h
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index bb02734..bd8f141 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -27,6 +27,7 @@
+ #include "ps5log/ps5log.h"
+ #include "pw_diagnostics.h"
+ #include "pw_page_tables.h"
++#include "pw_prefix_registry.h"
+ #undef PS5LOG_LOG
+ #define PS5LOG_LOG(...) pw_diagnostics_log(__VA_ARGS__)
+ #ifndef PW_BUILD_ID
+@@ -1394,6 +1395,33 @@ static void trinityxsx_sync_runtime_elevated(const char *root)
+     PS5LOG_LOG("PW_WINE64 runtime_sync status=updated seed=%s uid=%ld", seed_xcl, (long)getuid());
+ }
+ 
++static void trinityxsx_registry_log(const char *event, int status)
++{
++    trinityxsx_startup(event, status, (int)getuid());
++    PS5LOG_LOG("PW_WINE64 %s status=%d uid=%ld", event, status, (long)getuid());
++}
++
++/* Restore the prefix's registry files that a power loss emptied or cut, and
++ * copy the good ones for the next start (pw_prefix_registry.h). The launcher
++ * did this already if UID 1 may write the prefix; here UID 0 does it for the
++ * files and folders that came by FTP or that an elevated Wine wrote. */
++static void trinityxsx_keep_registry_elevated(const char *root)
++{
++    char prefix[PATH_MAX], seed[PATH_MAX], system_reg[PATH_MAX], failed[64] = "registry";
++    const char *seed_found = NULL;
++    if (snprintf(prefix, sizeof(prefix), "%s/prefix", root) >= (int)sizeof(prefix)) return;
++    for (size_t i = 0; i < sizeof(runtime_roots) / sizeof(runtime_roots[0]) && !seed_found; i++) {
++        if (snprintf(seed, sizeof(seed), "%s/data-seed/prefix", runtime_roots[i]) < (int)sizeof(seed) &&
++            snprintf(system_reg, sizeof(system_reg), "%s/system.reg", seed) < (int)sizeof(system_reg) &&
++            pw_registry_state(system_reg) == PW_REGISTRY_GOOD)
++            seed_found = seed;
++    }
++    if (pw_prefix_registry_keep(prefix, seed_found, trinityxsx_registry_log, failed, sizeof(failed)) != 0)
++        trinityxsx_registry_log(failed, errno);
++    else
++        PS5LOG_LOG("PW_WINE64 registry status=good seed=%s", seed_found ? seed_found : "none");
++}
++
+ /* If the single-program fixed profile (e.g. trinityxsx-library) is missing or
+  * unreadable even under forward-compatible parsing, preserve the broken file
+  * alongside it and restore the bundled seed profile from data-seed so the
+@@ -1523,6 +1551,7 @@ static int open_library(void)
+                mount.settled_ms, status == 0 ? library_root : "unavailable");
+     if (status != 0) return -1;
+     trinityxsx_sync_runtime_elevated(library_root);
++    trinityxsx_keep_registry_elevated(library_root);
+     status = pw_wine_library_load(&library, library_root);
+     populate_catalog();
+     if (single_program() && (status != PW_OK || !find_catalog_app(fixed_profile))) {
+-- 
+2.53.0
+

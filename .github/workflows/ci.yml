@@ -554,7 +554,7 @@ jobs:
           set -euo pipefail
           export PROSPERO_HOST_WINE="$PWD/.work/wine-host/install/usr/bin/wine"
           cd .work/pw
-          for test in test_wine_commit_no_memory test_wine_subpage_protect test_wine_fiber_stacks                       test_wine_decommit_zero test_wine_protect_writecopy test_wine_fixed_reserve; do
+          for test in test_wine_registry_sync test_wine_commit_no_memory test_wine_subpage_protect test_wine_fiber_stacks                       test_wine_decommit_zero test_wine_protect_writecopy test_wine_fixed_reserve; do
             echo "==> $test"
             out=$(python3 "tests/$test.py")
             echo "$out"

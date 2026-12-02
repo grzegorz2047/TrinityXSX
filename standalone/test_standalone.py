@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,17 @@ MANIFEST = """<Game>
     <Executable Id="Game" Name="minecraft.windows.exe" TargetDeviceFamily="Scarlett" />
   </ExecutableList>
 </Game>"""
+
+
+REGISTRY_FILES = ("system.reg", "user.reg", "userdef.reg")
+
+
+def registry_text(value: str, keys: int = 1) -> bytes:
+    """A registry file as Wine's server writes it."""
+    lines = ["WINE REGISTRY Version 2", ";; All keys relative to REGISTRY\\\\Machine", "", "#arch=win64"]
+    for index in range(keys):
+        lines += ["", f"[Software\\\\Key{index}] 1796125811", "#time=1dd818a1f34ad50", f'"Value"="{value}"']
+    return ("\n".join(lines) + "\n").encode("ascii")
 
 
 class StandaloneTests(unittest.TestCase):
@@ -307,6 +319,263 @@ class StandaloneTests(unittest.TestCase):
             check=True,
         )
         subprocess.run([str(launcher_bin)], check=True)
+
+    def build_registry_harness(self) -> Path:
+        """prefix_seed.c's registry repair as a program: `registry <seed> <root>` prints its events,
+        then "ok" or "failed <what> <errno>". Each file it renames into place must have been synced;
+        FSYNC_ERRNO makes fsync fail."""
+        if os.name != "posix":
+            self.skipTest("POSIX C11 host test for pw_prefix_registry.h runs on Linux/CI")
+        cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available on host")
+        harness = self.root / "test_registry.c"
+        binary = self.root / "registry"
+        harness.write_text(
+            """
+            #include <assert.h>
+            #include <errno.h>
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <string.h>
+            #include <sys/stat.h>
+            int trinityxsx_keep_registry(const char *source, const char *root, void (*log)(const char *, int),
+                                         char *failed, size_t failed_size);
+            int __real_fsync(int fd);
+            int __real_rename(const char *from, const char *to);
+            static ino_t synced;
+            int __wrap_fsync(int fd) {
+                const char *error = getenv("FSYNC_ERRNO");
+                struct stat info;
+                if (error) { errno = atoi(error); return -1; }
+                assert(fstat(fd, &info) == 0);
+                synced = info.st_ino;
+                return __real_fsync(fd);
+            }
+            int __wrap_rename(const char *from, const char *to) {
+                struct stat info;
+                if (!getenv("FSYNC_ERRNO") && strstr(from, ".pending")) {
+                    assert(stat(from, &info) == 0 && info.st_ino == synced);
+                }
+                return __real_rename(from, to);
+            }
+            static void event(const char *text, int status) { printf("%s status=%d\\n", text, status); }
+            int main(int argc, char **argv) {
+                char failed[64] = "";
+                assert(argc == 3);
+                if (trinityxsx_keep_registry(argv[1], argv[2], event, failed, sizeof(failed)) == 0) puts("ok");
+                else printf("failed %s %d\\n", failed, errno);
+                return 0;
+            }
+            """,
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-O2", "-Wall", "-Wextra", "-Werror",
+             "-Wl,--wrap=fsync,--wrap=rename",
+             str(Path(__file__).with_name("native") / "prefix_seed.c"), str(harness), "-o", str(binary)],
+            check=True,
+        )
+        return binary
+
+    def registry_install(self, name: str) -> tuple[Path, dict[str, bytes], dict[str, bytes]]:
+        """An install whose registry files are good, the content of those files, and the seed's."""
+        seed = {file: registry_text(f"seed {file}") for file in REGISTRY_FILES}
+        user = {file: registry_text(f"user {file}", 2000) for file in REGISTRY_FILES}
+        (self.root / "seed/prefix").mkdir(parents=True, exist_ok=True)
+        install = self.root / name
+        (install / "prefix/drive_c/users/prospero/saves").mkdir(parents=True)
+        (install / "profiles").mkdir()
+        (install / "prefix/drive_c/users/prospero/saves/world.dat").write_bytes(b"precious-save")
+        (install / "profiles/trinityxsx-library.profile").write_bytes(b"framegen = 2\n")
+        for file in REGISTRY_FILES:
+            (self.root / "seed/prefix" / file).write_bytes(seed[file])
+            (install / "prefix" / file).write_bytes(user[file])
+        return install, user, seed
+
+    def keep_registry(self, binary: Path, install: Path, **env: str) -> list[str]:
+        done = subprocess.run([str(binary), str(self.root / "seed"), str(install)],
+                              capture_output=True, text=True, check=True, env={**os.environ, **env})
+        self.assertEqual((install / "prefix/drive_c/users/prospero/saves/world.dat").read_bytes(), b"precious-save")
+        self.assertEqual((install / "profiles/trinityxsx-library.profile").read_bytes(), b"framegen = 2\n")
+        self.assertEqual(list((install / "prefix").glob("*.pending")), [])
+        return done.stdout.splitlines()
+
+    def test_registry_files_lost_to_a_power_loss_are_restored_before_wine_starts(self):
+        binary = self.build_registry_harness()
+        whole = registry_text("user", 2000)
+        lost = {  # name: (what is left of the file, how the log calls it)
+            "empty": (b"", "empty"),
+            "missing": (None, "missing"),
+            "cut-header": (whole[:12], "damaged"),
+            "header-only": (whole[:23], "damaged"),
+            "cut-line": (whole[:20001], "damaged"),
+            "unwritten-tail": (whole[:16384] + bytes(4096), "damaged"),
+            "unwritten-block": (whole[:4096] + bytes(4096) + whole[8192:], "damaged"),
+            "other-version": (whole.replace(b"Version 2", b"Version 1", 1), "damaged"),
+            "other-content": (b"Not a registry\n", "damaged"),
+        }
+        self.assertFalse(whole[:20001].endswith(b"\n"))
+        for backup in (True, False):
+            for name, (left, state) in lost.items():
+                for file in REGISTRY_FILES:
+                    with self.subTest(lost=name, file=file, backup=backup):
+                        install, user, seed = self.registry_install(f"{name}-{file}-{backup}")
+                        prefix = install / "prefix"
+                        if backup:
+                            self.assertEqual(self.keep_registry(binary, install), ["ok"])
+                        if left is None:
+                            (prefix / file).unlink()
+                        else:
+                            (prefix / file).write_bytes(left)
+
+                        events = self.keep_registry(binary, install)
+
+                        origin = "backup" if backup else "clean-prefix"
+                        self.assertEqual(events, [f"registry-restored {file} {state} from={origin} status=0", "ok"])
+                        self.assertEqual((prefix / file).read_bytes(), user[file] if backup else seed[file])
+                        if backup:
+                            self.assertEqual((prefix / f"{file}.good").read_bytes(), user[file])
+                        damaged = prefix / f"{file}.damaged"
+                        self.assertEqual(damaged.read_bytes() if damaged.exists() else None, left or None)
+                        for other in REGISTRY_FILES:
+                            if other != file:
+                                self.assertEqual((prefix / other).read_bytes(), user[other])
+                                self.assertEqual((prefix / f"{other}.good").read_bytes(), user[other])
+                        self.assertEqual(self.keep_registry(binary, install), ["ok"])  # and the next start is quiet
+
+    def test_all_registry_files_empty_at_once(self):
+        binary = self.build_registry_harness()
+        install, _, seed = self.registry_install("all-empty")
+        for file in REGISTRY_FILES:
+            (install / "prefix" / file).write_bytes(b"")
+        self.assertEqual(
+            self.keep_registry(binary, install),
+            [f"registry-restored {file} empty from=clean-prefix status=0" for file in REGISTRY_FILES] + ["ok"],
+        )
+        for file in REGISTRY_FILES:
+            self.assertEqual((install / "prefix" / file).read_bytes(), seed[file])
+
+    def test_good_registry_files_are_left_alone_and_their_copies_follow_them(self):
+        binary = self.build_registry_harness()
+        install, user, _ = self.registry_install("good")
+        prefix = install / "prefix"
+        before = {file: (prefix / file).stat() for file in REGISTRY_FILES}
+        self.assertEqual(self.keep_registry(binary, install), ["ok"])
+        copies = {file: (prefix / f"{file}.good").stat().st_ino for file in REGISTRY_FILES}
+        for file in REGISTRY_FILES:
+            after = (prefix / file).stat()
+            self.assertEqual((after.st_ino, after.st_mtime_ns), (before[file].st_ino, before[file].st_mtime_ns))
+            self.assertEqual((prefix / f"{file}.good").read_bytes(), user[file])
+        self.assertEqual(
+            sorted(path.name for path in prefix.iterdir()),
+            sorted(["drive_c", *REGISTRY_FILES, *(f"{file}.good" for file in REGISTRY_FILES)]),
+        )
+
+        # Only a file that changed is copied again, and a bad copy is replaced by a good file.
+        changed = registry_text("a game was installed", 10)
+        (prefix / "user.reg").write_bytes(changed)
+        (prefix / "userdef.reg.good").write_bytes(b"")
+        self.assertEqual(self.keep_registry(binary, install), ["ok"])
+        self.assertEqual((prefix / "user.reg.good").read_bytes(), changed)
+        self.assertEqual((prefix / "userdef.reg.good").read_bytes(), user["userdef.reg"])
+        self.assertEqual((prefix / "system.reg.good").stat().st_ino, copies["system.reg"])
+
+    def test_registry_repair_failures_lose_nothing(self):
+        binary = self.build_registry_harness()
+        install, user, _ = self.registry_install("failures")
+        prefix = install / "prefix"
+        self.assertEqual(self.keep_registry(binary, install), ["ok"])
+
+        # A copy that did not reach the disk replaces neither the last good copy nor the damaged file.
+        changed, cut = registry_text("changed"), user["user.reg"][:20001]
+        (prefix / "system.reg").write_bytes(changed)
+        (prefix / "user.reg").write_bytes(cut)
+        self.assertEqual(self.keep_registry(binary, install, FSYNC_ERRNO=str(errno.EIO)),
+                         [f"failed registry-backup system.reg {errno.EIO}"])
+        self.assertEqual((prefix / "system.reg").read_bytes(), changed)
+        self.assertEqual((prefix / "system.reg.good").read_bytes(), user["system.reg"])
+        self.assertEqual((prefix / "user.reg").read_bytes(), cut)
+        self.assertEqual((prefix / "user.reg.good").read_bytes(), user["user.reg"])
+
+        # A file system that cannot sync at all still gets its files back.
+        self.assertEqual(self.keep_registry(binary, install, FSYNC_ERRNO=str(errno.EINVAL)),
+                         ["registry-restored user.reg damaged from=backup status=0", "ok"])
+        self.assertEqual((prefix / "system.reg.good").read_bytes(), changed)
+
+        # With a bad copy and a bad seed the file stays as it is; the other files are still restored.
+        (prefix / "system.reg").write_bytes(cut)
+        (prefix / "system.reg.good").write_bytes(cut)
+        (self.root / "seed/prefix/system.reg").write_bytes(b"")
+        (prefix / "userdef.reg").unlink()
+        self.assertEqual(self.keep_registry(binary, install),
+                         ["registry-restored userdef.reg missing from=backup status=0",
+                          f"failed registry-no-good-copy system.reg {errno.ENOENT}"])
+        self.assertEqual((prefix / "system.reg").read_bytes(), cut)
+
+    def test_launcher_restores_the_registry_and_logs_it(self):
+        self.build_registry_harness()  # skips where the launcher cannot be built for the host
+        cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        native_dir = Path(__file__).with_name("native")
+        parent = self.root / "homebrew"
+        parent.mkdir()
+        install, user, seed = self.registry_install("homebrew/PPSA83601")
+        (install / "prefix/drive_c/XCL").mkdir()
+        (install / "prefix/drive_c/XCL/xcl-library.exe").write_bytes(b"exe")
+        (install / "profiles/profiles.lst").write_bytes(b"trinityxsx-library.profile\n")
+
+        source = (native_dir / "launcher.c").read_text(encoding="utf-8")
+        for path, host in (("/data/homebrew", parent), ("/app0/data-seed", self.root / "seed")):
+            self.assertEqual(source.count(f'"{path}"'), 1)
+            source = source.replace(f'"{path}"', f'"{host}"')
+        (self.root / "launcher.c").write_text(source, encoding="utf-8")
+        (self.root / "load_exec.c").write_text(
+            """
+            int sceSystemServiceLoadExec(const char *path, char *const arguments[]);
+            int sceSystemServiceLoadExec(const char *path, char *const arguments[]) {
+                (void)path; (void)arguments;
+                return 0;
+            }
+            """,
+            encoding="utf-8",
+        )
+        launcher = self.root / "launcher"
+        subprocess.run(
+            [cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-O2", "-Wall", "-Wextra", "-Werror",
+             "-DTRINITYXSX_WITH_SEED", str(self.root / "launcher.c"), str(self.root / "load_exec.c"),
+             str(native_dir / "prefix_seed.c"), "-o", str(launcher)],
+            check=True,
+        )
+
+        def start() -> list[str]:
+            log = install / "startup.log"
+            log.unlink(missing_ok=True)
+            subprocess.run([str(launcher)], capture_output=True)
+            return log.read_text(encoding="utf-8").splitlines()[1:-1]  # without storage-start, load-exec-returned
+
+        self.assertEqual(start(), ["TrinityXSX runner-start status=0"])
+        self.assertEqual((install / "prefix/system.reg.good").read_bytes(), user["system.reg"])
+        for file in REGISTRY_FILES:
+            (install / "prefix" / file).write_bytes(b"")
+        (install / "prefix/user.reg.good").unlink()
+        self.assertEqual(start(), [
+            "TrinityXSX registry-restored system.reg empty from=backup status=0",
+            "TrinityXSX registry-restored user.reg empty from=clean-prefix status=0",
+            "TrinityXSX registry-restored userdef.reg empty from=backup status=0",
+            "TrinityXSX runner-start status=0",
+        ])
+        self.assertEqual((install / "prefix/system.reg").read_bytes(), user["system.reg"])
+        self.assertEqual((install / "prefix/user.reg").read_bytes(), seed["user.reg"])
+
+        # A prefix that only UID 0 may write is left to the elevated runner.
+        if os.geteuid() != 0:
+            (install / "prefix/system.reg").write_bytes(b"")
+            (install / "prefix").chmod(0o555)
+            try:
+                self.assertEqual(start(), ["TrinityXSX registry-deferred status=0", "TrinityXSX runner-start status=0"])
+            finally:
+                (install / "prefix").chmod(0o755)
+            self.assertEqual((install / "prefix/system.reg").read_bytes(), b"")
 
     def test_sce_sys_prosperostore_metadata_is_valid(self):
         repo_root = Path(__file__).resolve().parent.parent
