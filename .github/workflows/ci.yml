@@ -74,6 +74,10 @@ on:
         description: 'Also build and verify full standalone PPSA83601.ffpkg'
         default: false
         type: boolean
+      wine_host_tests:
+        description: 'Also build the PC Wine with the prospero-win series and run its virtual memory tests (about an hour)'
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -496,3 +500,55 @@ jobs:
           name: standalone-ffpkg-ci
           path: dist/ffpkg/PPSA83601-ci.ffpkg.zip
           if-no-files-found: error
+
+  # The PC's Wine built with the same series as the console (tools/build_host_wine.sh) runs the
+  # Wine patches' virtual memory tests, which need it and are skipped without it.
+  wine-host-tests:
+    name: Host Wine virtual memory tests (optional / dispatch)
+    if: github.event_name == 'workflow_dispatch' && inputs.wine_host_tests == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the host Wine toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             gcc mingw-w64 bison flex pkg-config gettext             libx11-dev libxext-dev libxrender-dev libfreetype-dev libfontconfig-dev libgnutls28-dev
+
+      - name: Apply patches/prospero-win and fetch the pinned Wine
+        run: |
+          set -euo pipefail
+          . ./pins.env
+          git init -q .work/pw
+          git -C .work/pw fetch -q --depth 1 "$PROSPERO_WIN_REPO" "$PROSPERO_WIN_REV"
+          git -C .work/pw checkout -q FETCH_HEAD
+          bash tools/apply-prospero-win.sh .work/pw
+          commit=$(sed -n 's/^WINE_COMMIT=//p' .work/pw/tools/build_wine_ps5.sh)
+          git init -q .work/wine-source
+          git -C .work/wine-source fetch -q --depth 1 "$WINE_REPO" "$commit"
+          git -C .work/wine-source checkout -q FETCH_HEAD
+
+      - name: Restore the host Wine built from this series
+        id: host-wine
+        uses: actions/cache@v6
+        with:
+          path: .work/wine-host/install
+          key: host-wine-v1-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/**') }}
+
+      - name: Build the host Wine
+        if: steps.host-wine.outputs.cache-hit != 'true'
+        run: |
+          sh .work/pw/tools/build_host_wine.sh --source "$PWD/.work/wine-source" --work "$PWD/.work/wine-host"             --jobs "$(nproc)" || { tail -n 60 .work/wine-host/make.log .work/wine-host/configure.log 2>/dev/null; exit 1; }
+
+      - name: Run the virtual memory tests
+        run: |
+          set -euo pipefail
+          export PROSPERO_HOST_WINE="$PWD/.work/wine-host/install/usr/bin/wine"
+          cd .work/pw
+          for test in test_wine_commit_no_memory test_wine_subpage_protect test_wine_fiber_stacks                       test_wine_decommit_zero test_wine_protect_writecopy test_wine_fixed_reserve; do
+            echo "==> $test"
+            out=$(python3 "tests/$test.py")
+            echo "$out"
+            if grep -q skipped <<<"$out"; then echo "::error::$test was skipped"; exit 1; fi
+          done

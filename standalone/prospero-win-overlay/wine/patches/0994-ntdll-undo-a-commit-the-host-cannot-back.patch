@@ -1,0 +1,474 @@
+From a3e87aab69b4495a5f2bbefe49d7ae6cedffefcf Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:04:47 +0100
+Subject: [PATCH] ntdll: Undo a commit the host cannot back, and raise the
+ faults it leaves.
+
+On the PS5 a page that becomes accessible needs direct memory behind it,
+which the host's mprotect gives (__wine_ps5_mprotect). When the pool is
+used up that call fails with ENOMEM, but set_vprot had already marked the
+pages committed: the commit returned STATUS_ACCESS_DENIED while
+VirtualQuery called the pages committed and read-write. A write to such a
+page in a write-watch view was then taken as resolved by
+virtual_handle_fault ("page is writable now") without the host page ever
+being backed, and the thread faulted on the same instruction forever: one
+page faulted about 19 million times and the title froze.
+
+set_vprot keeps the range's protection bytes (as runs of equal bytes, on
+the stack; a range in more than 64 runs is copied) and puts them back when
+the host pages cannot take the new protections. It then gives the host
+pages their protections again, since those before the one that failed
+took the new ones (0540's host protection cache follows), and replaces the
+whole host pages left without a committed page, so that what was backed
+goes back to the pool. A commit or a protection change then fails with
+STATUS_NO_MEMORY on ENOMEM and the pages stay as they were: a reserved page
+touched afterwards is an access violation the program can handle.
+Replacing a placeholder keeps the placeholder and fails; a flat image fails
+with STATUS_NO_MEMORY; a new thread whose stack top cannot be committed
+fails with STATUS_NO_MEMORY.
+
+virtual_handle_fault checks the host calls it makes: ending a write watch
+or a guard page, the "writable now" race between threads (which now also
+gives the host page its protection, a call 0540's cache skips when the
+protection is in place) and the subpage steps of 0974 and 0986. When the
+host page of a committed page cannot take its protection, the fault is
+raised as STATUS_IN_PAGE_ERROR with ExceptionInformation[2] =
+STATUS_NO_MEMORY, as Windows raises a committed page whose contents cannot
+be brought in, instead of being taken as resolved; the page keeps its
+watch or guard. "Writable now" also asks the protection the host page
+takes (get_host_page_unix_prot): a write-watch page beside a read-only one
+in a 16 KiB host page is stepped over as 0974 does, where it used to loop
+the same way.
+
+A stack that cannot grow (grow_thread_stack, and 0604's
+grow_thread_stack_to) keeps its guard page and raises
+STATUS_STACK_OVERFLOW, as Windows does when the next guard page cannot be
+committed.
+
+tests/test_wine_commit_no_memory.py runs this on a PC: a preloaded library
+(tests/wine_mprotect_fail.c) makes mprotect fail with ENOMEM in a window of
+addresses that the test program arms.
+---
+ dlls/ntdll/unix/virtual.c | 286 ++++++++++++++++++++++++++++++++++----
+ 1 file changed, 259 insertions(+), 27 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index f9f16f1..608a271 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1609,6 +1609,105 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
+ }
+ 
+ 
++/* The protection bytes of a range of pages, kept to put them back when the
++ * range's host pages cannot take new protections: on the PS5 a host page that
++ * becomes accessible needs direct memory behind it, and there may be none left.
++ * They are kept as runs of equal bytes, on the stack; a range with more runs
++ * than fit there is copied into memory of its own. A host page (at most 64 KiB)
++ * always fits. */
++struct vprot_save
++{
++    char        *base;
++    size_t       size;
++    BYTE        *copy;
++    unsigned int count;
++    struct { size_t size; BYTE vprot; } runs[64];
++};
++
++static size_t vprot_save_copy_size( const struct vprot_save *save )
++{
++    return ROUND_SIZE( 0, save->size >> page_shift, host_page_mask );
++}
++
++
++/***********************************************************************
++ *           save_vprot
++ *
++ * Keep the protection bytes of a range of pages in a view. Fails only when
++ * the range has more runs than fit on the stack and no memory is left for a
++ * copy.
++ */
++static BOOL save_vprot( struct vprot_save *save, void *base, size_t size )
++{
++    char *addr = ROUND_ADDR( base, page_mask );
++    size_t i, run;
++    BYTE vprot;
++
++    size = ROUND_SIZE( base, size, page_mask );
++    save->base = addr;
++    save->size = size;
++    save->copy = NULL;
++    for (save->count = 0; size; save->count++, addr += run, size -= run)
++    {
++        if (save->count == ARRAY_SIZE(save->runs))
++        {
++            if ((save->copy = anon_mmap_alloc( vprot_save_copy_size( save ), PROT_READ | PROT_WRITE )) == MAP_FAILED)
++            {
++                save->copy = NULL;
++                return FALSE;
++            }
++            for (i = 0; i < save->size >> page_shift; i++)
++                save->copy[i] = get_page_vprot( save->base + (i << page_shift) );
++            return TRUE;
++        }
++        run = get_vprot_range_size( addr, size, 0xff, &vprot );
++        save->runs[save->count].size = run;
++        save->runs[save->count].vprot = vprot;
++    }
++    return TRUE;
++}
++
++
++/***********************************************************************
++ *           forget_vprot
++ *
++ * Drop what save_vprot kept, once the new protections are in place.
++ */
++static void forget_vprot( struct vprot_save *save )
++{
++    if (save->copy) munmap( save->copy, vprot_save_copy_size( save ) );
++    save->copy = NULL;
++}
++
++
++/***********************************************************************
++ *           restore_vprot
++ *
++ * Put back the protection bytes save_vprot kept. The caller gives the host
++ * pages their protections again.
++ */
++static void restore_vprot( struct vprot_save *save )
++{
++    size_t i, run, pages = save->size >> page_shift;
++    char *addr = save->base;
++
++    if (save->copy)
++    {
++        for (i = 0; i < pages; i += run)
++        {
++            for (run = 1; i + run < pages && save->copy[i + run] == save->copy[i]; run++) ;
++            set_page_vprot( addr + (i << page_shift), run << page_shift, save->copy[i] );
++        }
++    }
++    else
++    {
++        for (i = 0; i < save->count; addr += save->runs[i].size, i++)
++            set_page_vprot( addr, save->runs[i].size, save->runs[i].vprot );
++    }
++    forget_vprot( save );
++}
++
++
+ /***********************************************************************
+  *           set_page_vprot_exec_write_protect
+  *
+@@ -2454,13 +2553,81 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+ }
+ 
+ 
++/***********************************************************************
++ *           release_uncommitted_host_pages
++ *
++ * Replace the whole host pages of a range in an allocated view that hold no
++ * committed page with fresh ones, as decommit_pages does. Run after a commit
++ * was undone: on the PS5 the pages it had backed before it ran out of direct
++ * memory go back to the pool.
++ */
++static void release_uncommitted_host_pages( struct file_view *view, char *base, size_t size )
++{
++    char *page = (char *)ROUND_SIZE( 0, base, host_page_mask ), *end = ROUND_ADDR( base + size, host_page_mask );
++    char *start;
++
++    if (!is_view_valloc( view )) return;
++    while (page < end)
++    {
++        for (start = page; page < end && !(get_host_page_vprot( page ) & VPROT_COMMITTED); page += host_page_size) ;
++        if (page > start)
++        {
++            anon_mmap_fixed( start, page - start, PROT_NONE, 0 );
++            kernel_writewatch_register_range( view, start, page - start );
++        }
++        else page += host_page_size;
++    }
++}
++
++
++/***********************************************************************
++ *           change_page_vprot_bits
++ *
++ * Set or clear bits in a range of page protection bytes and give its host
++ * pages their protections. When the host pages cannot take them (on the PS5,
++ * when no direct memory is left for a page that becomes accessible), the pages
++ * keep their old bytes and protections and errno says why.
++ */
++static BOOL change_page_vprot_bits( void *addr, size_t size, BYTE set, BYTE clear )
++{
++    struct vprot_save save;
++    int error;
++
++    if (!save_vprot( &save, addr, size ))
++    {
++        errno = ENOMEM;
++        return FALSE;
++    }
++    set_page_vprot_bits( addr, size, set, clear );
++    if (!mprotect_range( addr, size, 0, 0 ))
++    {
++        forget_vprot( &save );
++        return TRUE;
++    }
++    error = errno;
++    restore_vprot( &save );
++    mprotect_range( addr, size, 0, 0 );
++    errno = error;
++    return FALSE;
++}
++
++
+ /***********************************************************************
+  *           set_vprot
+  *
+- * Change the protection of a range of pages.
++ * Change the protection of a range of pages. When the host pages cannot take
++ * the new protections, the pages keep their old ones and errno says why.
+  */
+ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
++    struct vprot_save save;
++    int error;
++
++    if (!save_vprot( &save, base, size ))
++    {
++        errno = ENOMEM;
++        return FALSE;
++    }
+     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
+     {
+         /* each page may need different protections depending on write watch flag */
+@@ -2472,7 +2639,22 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
+         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
+         set_page_vprot( base, size, vprot );
+     }
+-    return !mprotect_range( base, size, 0, 0 );
++    if (!mprotect_range( base, size, 0, 0 ))
++    {
++        forget_vprot( &save );
++        return TRUE;
++    }
++
++    /* On the PS5 this is a commit that ran out of direct memory. A page left
++     * committed without memory behind it would fault forever, each fault taken
++     * as resolved: put the pages back as they were, and their host pages with
++     * them, since those before the one that failed took the new protections. */
++    error = errno;
++    restore_vprot( &save );
++    mprotect_range( base, size, 0, 0 );
++    release_uncommitted_host_pages( view, base, size );
++    errno = error;
++    return FALSE;
+ }
+ 
+ 
+@@ -2497,7 +2679,8 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+         if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
+     }
+ 
+-    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
++    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED ))
++        return errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -2733,6 +2916,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+     if (alloc_type & MEM_REPLACE_PLACEHOLDER)
+     {
+         struct file_view *view;
++        unsigned int old_protect;
+ 
+         if (!(view = find_view( base, 0 ))) return STATUS_INVALID_PARAMETER;
+         if (view->base != base || view->size != size) return STATUS_CONFLICTING_ADDRESSES;
+@@ -2740,8 +2924,15 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+ 
+         TRACE( "found view %p, size %p, protect %#x.\n", view->base, (void *)view->size, view->protect );
+ 
++        old_protect = view->protect;
+         view->protect = vprot | VPROT_PLACEHOLDER;
+-        set_vprot( view, base, size, vprot );
++        if (!set_vprot( view, base, size, vprot ))
++        {
++            /* the placeholder stays as it was */
++            status = errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
++            view->protect = old_protect;
++            return status;
++        }
+         if (vprot & VPROT_WRITEWATCH)
+         {
+             kernel_writewatch_register_range( view, base, size );
+@@ -3635,7 +3826,12 @@ static NTSTATUS map_image_into_view_impl( struct file_view *view, const UNICODE_
+         }
+ 
+         /* set the image protections */
+-        set_vprot( view, ptr, total_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY | VPROT_EXEC );
++        if (!set_vprot( view, ptr, total_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY | VPROT_EXEC ) &&
++            errno == ENOMEM)
++        {
++            status = STATUS_NO_MEMORY;
++            goto done;
++        }
+ 
+         /* no relocations are performed on non page-aligned binaries */
+         status = STATUS_SUCCESS;
+@@ -5049,7 +5245,13 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
+ 
+         set_page_vprot_bits( guard, top + host_page_size, VPROT_COMMITTED, 0 );
+         set_page_vprot_bits( guard, host_page_size, VPROT_GUARD, 0 );
+-        mprotect_range( guard, top + host_page_size, 0, 0 );
++        if (mprotect_range( guard, top + host_page_size, 0, 0 ))
++        {
++            /* on the PS5, no direct memory is left for the top of the stack */
++            status = errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
++            delete_view( view );
++            goto done;
++        }
+     }
+     /* setup no access guard page */
+     else if (guard_page)
+@@ -5199,8 +5401,11 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct
+ {
+     NTSTATUS ret = 0;
+ 
+-    set_page_vprot_bits( page, host_page_size, VPROT_COMMITTED, VPROT_GUARD );
+-    mprotect_range( page, host_page_size, 0, 0 );
++    /* On the PS5 a guard page has no memory behind it until it becomes accessible.
++     * When none is left the stack cannot grow, as on Windows when the next guard
++     * page cannot be committed, and the guard page stays. */
++    if (!change_page_vprot_bits( page, host_page_size, VPROT_COMMITTED, VPROT_GUARD ))
++        return STATUS_STACK_OVERFLOW;
+     if (page >= stack_info->start + host_page_size + stack_info->guaranteed)
+     {
+         set_page_vprot_bits( page - host_page_size, host_page_size, VPROT_COMMITTED | VPROT_GUARD, 0 );
+@@ -5208,9 +5413,9 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct
+     }
+     else  /* inside guaranteed space -> overflow exception */
+     {
+-        page = stack_info->start + host_page_size;
+-        set_page_vprot_bits( page, stack_info->guaranteed, VPROT_COMMITTED, VPROT_GUARD );
+-        mprotect_range( page, stack_info->guaranteed, 0, 0 );
++        if (change_page_vprot_bits( stack_info->start + host_page_size, stack_info->guaranteed,
++                                    VPROT_COMMITTED, VPROT_GUARD ))
++            page = stack_info->start + host_page_size;
+         ret = STATUS_STACK_OVERFLOW;
+     }
+     if (stack_info->is_wow)
+@@ -5252,8 +5457,8 @@ static BOOL is_stack_reserve( struct thread_data *data, char *page, struct threa
+  */
+ static NTSTATUS grow_thread_stack_to( struct thread_data *data, char *page, struct thread_stack_info *stack_info )
+ {
+-    set_page_vprot_bits( page, stack_info->limit - page, VPROT_COMMITTED, VPROT_GUARD );
+-    mprotect_range( page, stack_info->limit - page, 0, 0 );
++    if (!change_page_vprot_bits( page, stack_info->limit - page, VPROT_COMMITTED, VPROT_GUARD ))
++        return STATUS_STACK_OVERFLOW;  /* no memory left to commit it, as in grow_thread_stack */
+     return grow_thread_stack( data, page, stack_info );
+ }
+ 
+@@ -5298,6 +5503,25 @@ static BOOL subpage_hot( char *page, BOOL write, char **report )
+ }
+ 
+ 
++/***********************************************************************
++ *           host_page_failed
++ *
++ * A fault that needs a committed page's host page to take its protections, and
++ * the host page cannot (error is errno from the host call). On the PS5 that is
++ * a page with no direct memory left to back it: the fault is raised as Windows
++ * raises a committed page whose contents cannot be brought in, instead of
++ * being taken as resolved and faulting again forever. Any other failure is an
++ * access violation.
++ */
++static NTSTATUS host_page_failed( EXCEPTION_RECORD *rec, int error )
++{
++    if (error != ENOMEM) return STATUS_ACCESS_VIOLATION;
++    rec->NumberParameters = 3;
++    rec->ExceptionInformation[2] = STATUS_NO_MEMORY;
++    return STATUS_IN_PAGE_ERROR;
++}
++
++
+ /***********************************************************************
+  *           virtual_handle_fault
+  */
+@@ -5327,9 +5551,9 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+     {
+         if (!is_inside_thread_stack( data, page, &stack_info ))
+         {
+-            set_page_vprot_bits( page, host_page_size, 0, VPROT_GUARD );
+-            mprotect_range( page, host_page_size, 0, 0 );
+-            ret = STATUS_GUARD_PAGE_VIOLATION;
++            if (change_page_vprot_bits( page, host_page_size, 0, VPROT_GUARD ))
++                ret = STATUS_GUARD_PAGE_VIOLATION;
++            else ret = host_page_failed( rec, errno );  /* the guard page stays */
+         }
+         else ret = grow_thread_stack( data, page, &stack_info );
+     }
+@@ -5345,17 +5569,20 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+                 rec->ExceptionInformation[2] = STATUS_EXECUTABLE_MEMORY_WRITE;
+                 ret = STATUS_IN_PAGE_ERROR;
+             }
+-            else
+-            {
+-                set_page_vprot_bits( page, host_page_size, 0, VPROT_WRITEWATCH );
+-                mprotect_range( page, host_page_size, 0, 0 );
+-            }
++            else if (!change_page_vprot_bits( page, host_page_size, 0, VPROT_WRITEWATCH ))
++                ret = host_page_failed( rec, errno );  /* the page stays watched */
+         }
+-        /* ignore fault if page is writable now */
+-        if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
++        /* ignore fault if page is writable now: as the host page takes it, which in
++         * memory that is not an image lacks writing beside a read-only page (such a
++         * write is stepped over below) */
++        if (ret == STATUS_ACCESS_VIOLATION && (get_host_page_unix_prot( page, NULL, NULL, 0, 0 ) & PROT_WRITE) &&
++            ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 )))
+         {
+-            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
+-                ret = STATUS_SUCCESS;
++            /* Another thread may have stopped watching the page while this write faulted.
++             * Give the host page its protection (the host protection cache skips the call
++             * when it has it already): a committed page may have no memory behind it. */
++            if (!mprotect_range( page, host_page_size, 0, 0 )) ret = STATUS_SUCCESS;
++            else ret = host_page_failed( rec, errno );
+         }
+     }
+     if (ret == STATUS_ACCESS_VIOLATION && host_page_size != page_size && !data->subpage_step)
+@@ -5371,8 +5598,11 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+             ;
+         else if (get_host_page_unix_prot( page, NULL, NULL, 0, 0 ) & need)
+         {
+-            /* another thread kept the host page whole while this access faulted */
+-            if (subpage_whole( page )) ret = STATUS_SUCCESS;
++            /* another thread kept the host page whole while this access faulted, if the
++             * host page could take the union of its pages' protections */
++            if (!subpage_whole( page )) ;
++            else if (!mprotect_range( page, host_page_size, 0, 0 )) ret = STATUS_SUCCESS;
++            else ret = host_page_failed( rec, errno );
+         }
+         else if (subpage_hot( page, err == EXCEPTION_WRITE_FAULT, &protected_page ))
+         {
+@@ -5384,12 +5614,14 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+              * protections and run the access again. */
+             if (protected_page) rec->ExceptionInformation[1] = (ULONG_PTR)protected_page;
+             else if (!mprotect_range( page, host_page_size, 0, 0 )) ret = STATUS_SUCCESS;
++            else ret = host_page_failed( rec, errno );
+         }
+         else if (!mprotect_exec( page, host_page_size, get_unix_prot( get_host_page_vprot( page ) ) ))
+         {
+             data->subpage_step = page;
+             ret = STATUS_SUCCESS;
+         }
++        else ret = host_page_failed( rec, errno );
+     }
+     fault_top_note( addr, err, get_page_vprot( addr ), vprot, ret, rec->ExceptionAddress );
+     mutex_unlock( &virtual_mutex );
+-- 
+2.48.1.windows.1
+
