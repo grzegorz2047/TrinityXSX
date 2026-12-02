@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:32:32 +0100
+Subject: [PATCH] Memory: skip the zero-page scan while direct memory is short
+
+The zero-page scan (memory reports on) builds lists of every mapped page every 30 s; on the PS5
+with 2.8 GB of title pages mapped away that is a 712208-byte Vec of ranges. A PS5 run ended
+there: the scan woke 193 ms after free direct memory reached 2 MB, its allocation failed and
+the process aborted (the thread, the size of 44513 ranges and the time all match).
+
+The scan now waits for the next turn while the dmem governor's level is soft or above, whether
+the governor acts or only watches, and says so.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/governor.rs | 6 ++++++
+ crates/xcl/src/host.rs                | 8 ++++++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/crates/xcl/src/hle/d3d12x/governor.rs b/crates/xcl/src/hle/d3d12x/governor.rs
+index c4a26834..f42be550 100644
+--- a/crates/xcl/src/hle/d3d12x/governor.rs
++++ b/crates/xcl/src/hle/d3d12x/governor.rs
+@@ -195,6 +195,12 @@ pub fn level() -> Level {
+     Level::ALL[LEVEL.load(Ordering::Relaxed) as usize & 3]
+ }
+ 
++/// Whether the level watched is soft or above, acted on or not: for work that only measures
++/// and can wait (it is not when nothing watches).
++pub fn short_of_memory() -> bool {
++    LEVEL.load(Ordering::Relaxed) >= Level::Soft as u8
++}
++
+ /// Free direct memory in MB at the last sample (None: not sampled, or not watched).
+ #[allow(dead_code)]
+ pub fn free() -> Option<u32> {
+diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
+index 3ab6b19a..d426c621 100644
+--- a/crates/xcl/src/host.rs
++++ b/crates/xcl/src/host.rs
+@@ -337,6 +337,14 @@ pub fn host_main(boot_path: &Path) -> i32 {
+                     };
+                     std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+                     scan_num = scan_num.saturating_add(1);
++                    // (a scan builds lists of every mapped page: not while direct memory is short)
++                    if crate::hle::d3d12x::governor::short_of_memory() {
++                        crate::xlog_info!(
++                            "memory zero-scan (#{scan_num}) skipped: {} MB of direct memory free",
++                            crate::hle::d3d12x::governor::free().unwrap_or(0)
++                        );
++                        continue;
++                    }
+                     let report = crate::hle::kernelx::scan_zero_memory_snapshot();
+                     crate::xlog_info!("{}", report.format_line(scan_num));
+                     crate::xlog_info!("{}", report.format_sparse_tile_line(scan_num));
