@@ -228,6 +228,53 @@ class SyncAndRebaseTests(unittest.TestCase):
         # 5. Abort on clean state is a safe no-op
         self.assertEqual(cmd_abort(target, work_root=work_root), 0)
 
+    def test_start_and_finish_without_git_am_keep_descriptions_authors_and_dates(self) -> None:
+        upstream, base_rev = self._make_upstream_repo()
+        dev = self.root / "dev-headers"
+        init_clean_git_repo(dev)
+        _git(dev, "fetch", "-q", str(upstream), base_rev)
+        _git(dev, "checkout", "-q", base_rev)
+        subject = (
+            "[input] Keep a subject that is too long for one header line whole "
+            "when the series moves to another revision"
+        )
+        message = self.root / "message.txt"
+        message.write_text(
+            f"{subject}\n\nFirst paragraph,\non two lines.\n\n# not a comment\n  indented: line\n\n"
+            "Co-Authored-By: Someone Else <else@example.com>\n",
+            encoding="utf-8", newline="\n",
+        )
+        _commit_file(dev, "src/feature.txt", "alpha\nbeta-trinity\ngamma\n", "placeholder")
+        _git(
+            dev, "commit", "-q", "--amend", "--cleanup=verbatim", "-F", str(message),
+            "--author=Zażółć Author <author@example.com>", "--date=Mon, 30 Nov 2026 07:02:48 +0100",
+        )
+        _commit_file(dev, "src/extra.txt", "extra\n", "Add the extra file")
+        patch_dir = self.root / "patches-headers"
+        described, bare = self._export_patches(dev, base_rev, patch_dir)
+        original = described.read_bytes()
+        self.assertNotIn(subject.encode(), original, "the subject must be folded for this test")
+        # The second patch is a diff without a mail header.
+        raw = bare.read_bytes()
+        bare.write_bytes(raw[raw.index(b"diff --git "):])
+
+        new_rev = _commit_file(upstream, "src/other.txt", "other\n", "Upstream adds another file")
+        pins_file = self.root / "pins.env"
+        pins_file.write_text(f"PW_REPO={upstream}\nPW_REV={base_rev}\n", encoding="utf-8")
+        target = PatchTarget(
+            name="prospero-win", repo_key="PW_REPO", rev_key="PW_REV", patch_dir=patch_dir, use_git_am=False,
+        )
+        # First on the pinned revision itself, then onto a newer one.
+        for rev in (base_rev, new_rev):
+            rc = cmd_start(
+                target, rev=rev, pins_path=pins_file, work_root=self.root / ".work", auto_finish=True, no_pins=False,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(sorted(p.name for p in patch_dir.glob("*.patch")), [described.name, bare.name])
+            self.assertEqual(described.read_bytes(), original)
+            self.assertIn(b"\nFrom: TrinityXSX <trinityxsx@localhost>\n", bare.read_bytes())
+            self.assertIn(b"\nSubject: [PATCH] Add the extra file\n", bare.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()
