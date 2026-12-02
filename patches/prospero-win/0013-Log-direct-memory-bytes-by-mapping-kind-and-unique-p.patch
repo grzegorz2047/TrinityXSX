@@ -1,5 +1,5 @@
-From 03cfe9a2bf786a38518765c1d51884f791c9890c Mon Sep 17 00:00:00 2001
-From: Grzegorz <grzegorz2047@gmail.com>
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 14:42:38 +0100
 Subject: [PATCH] Log direct-memory bytes by mapping kind and unique physical
  union in log_page_tables
@@ -14,7 +14,7 @@ with zero extra syscalls.
  1 file changed, 18 insertions(+), 1 deletion(-)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 098415a..bb02734 100644
+index 5cccad3..6a32798 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -551,7 +551,7 @@ static void log_page_tables(void)
@@ -50,6 +50,3 @@ index 098415a..bb02734 100644
      note_page_table_stats(hw_rc, cpu_total, cpu_free, gpu_total, gpu_free);
      if (page_table_low.samples)
          PS5LOG_LOG("PW_WINE64 page_tables_low_water hw_cpu_low=%d hw_gpu_low=%d samples=%u",
--- 
-2.48.1.windows.1
-

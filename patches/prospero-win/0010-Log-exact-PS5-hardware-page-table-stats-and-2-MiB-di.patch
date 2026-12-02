@@ -1,5 +1,5 @@
-From 3dc7d853cf878550292eb4923d753e95792a3073 Mon Sep 17 00:00:00 2001
-From: Grzegorz <grzegorz2047@gmail.com>
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:34:46 +0100
 Subject: [PATCH] Log exact PS5 hardware page-table stats and 2 MiB
  direct-memory headroom
@@ -13,7 +13,7 @@ sceKernelAvailableDirectMemorySize, and the direct/RADV mapping counts.
  1 file changed, 20 insertions(+), 4 deletions(-)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 327c925..e1bf28a 100644
+index 909fd3e..65d374e 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -296,6 +296,9 @@ int32_t sceKernelLoadStartModule(const char *path, size_t argc, const void *argv
@@ -65,6 +65,3 @@ index 327c925..e1bf28a 100644
                 (unsigned long long)((now_ns() - t0) / 1000u));
  }
  
--- 
-2.48.1.windows.1
-

@@ -45,7 +45,7 @@ index 8ccf8fd..70565a8 100644
          helper.write_text('import sys, pathlib\nassert sys.argv[1:] == ["--source", '
                            + repr(str(source)) + ', "--repo", ' + repr(str(base))
 diff --git a/tests/test_pw_wine_sink.c b/tests/test_pw_wine_sink.c
-index a0ba19a..da11f32 100644
+index 0b683e0..81f9993 100644
 --- a/tests/test_pw_wine_sink.c
 +++ b/tests/test_pw_wine_sink.c
 @@ -219,6 +219,47 @@ static void test_menu(void)
@@ -96,18 +96,18 @@ index a0ba19a..da11f32 100644
  int main(void)
  {
      uint32_t frame[4*3];
-@@ -327,5 +368,6 @@ int main(void)
-     assert(!pw_wine_rumble(&left,NULL) && left==0xffff);
+@@ -364,5 +405,6 @@ int main(void)
+     assert(!pw_wine_rumble_at(PW_WINE_PADS,&left,&right));
      test_display_release();
      test_menu();
 +    test_toast();
      return 0;
  }
 diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
-index bcb8ba2..5cef5d8 100755
+index 40ab6f5..9e732d7 100755
 --- a/tools/build_wine_ps5.sh
 +++ b/tools/build_wine_ps5.sh
-@@ -261,8 +261,14 @@ cp "$root/wine/ps5/time/pw_qpc_clock.h" "$tree/dlls/ntdll/pw_qpc_clock.h" ||
+@@ -263,8 +263,14 @@ cp "$root/wine/ps5/time/pw_qpc_clock.h" "$tree/dlls/ntdll/pw_qpc_clock.h" ||
      fail "cannot stage shared-clock ABI"
  cp "$root/wine/ps5/menu/pw_title_menu.h" "$tree/dlls/ntdll/pw_title_menu.h" ||
      fail "cannot stage title-menu ABI"
@@ -122,7 +122,7 @@ index bcb8ba2..5cef5d8 100755
  
  cflags=${CFLAGS:--g -O2}
  
-@@ -273,7 +279,8 @@ stamp=$(
+@@ -275,7 +281,8 @@ stamp=$(
        for patch in $ordered; do cat "$patches/$patch"; done
        cat "$root/tools/stage_vk_batch.py" "$root/tools/generate_vk_codecs.py" "$root"/wine/ps5/pw_vk_*.[ch] \
            "$root"/wine/ps5/vulkan/*.[ch] "$root/wine/ps5/time/pw_qpc_clock.h" "$root/wine/ps5/input/pw_key_shared.h" \
@@ -132,28 +132,28 @@ index bcb8ba2..5cef5d8 100755
  build=$work/build
  if [ ! -f "$build/Makefile" ] || [ "$(cat "$build/.prospero-stamp" 2>/dev/null)" != "$stamp" ]; then
      rm -rf "$build"
-@@ -420,6 +427,7 @@ if [ "$prx_status" = 0 ]; then
-         pw_wine_set_present_sink pw_wine_post_input pw_wine_sink_stats \
+@@ -423,6 +430,7 @@ if [ "$prx_status" = 0 ]; then
          pw_wine_present pw_wine_next_input pw_wine_input_fd \
          pw_wine_set_pad pw_wine_rumble pw_wine_pad pw_wine_set_rumble pw_wine_set_menu pw_wine_menu \
+         pw_wine_set_pad_at pw_wine_rumble_at pw_wine_pad_at pw_wine_set_rumble_at pw_wine_pads_wanted pw_wine_pad_changes \
 +        pw_wine_set_toast pw_wine_toast \
          pw_wine_set_audio_sink pw_wine_audio_available pw_wine_audio_output \
          __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
          __wine_ps5_set_segv_hook __wine_ps5_set_segv_unresolved_hook pw_wine_set_display_release pw_wine_release_display \
 diff --git a/wine/ps5/pw_wine_sink.c b/wine/ps5/pw_wine_sink.c
-index f768981..e336793 100644
+index defa062..18fa6d1 100644
 --- a/wine/ps5/pw_wine_sink.c
 +++ b/wine/ps5/pw_wine_sink.c
-@@ -20,6 +20,8 @@ static int wake[2]={-1,-1};
- static PwWinePad pad_state;
- static uint32_t rumble_left,rumble_right,rumble_changed;
+@@ -22,6 +22,8 @@ static uint32_t pad_changes;
+ static uint32_t rumble_left[PW_WINE_PADS],rumble_right[PW_WINE_PADS],rumble_changed[PW_WINE_PADS];
+ static uint32_t pads_wanted;
  static struct pw_title_menu menu_state={.version=PW_TITLE_MENU_VERSION};
 +static struct pw_title_toast toast_state={.version=PW_TITLE_TOAST_VERSION};
 +static uint32_t toast_visible_atomic;
  /* Audio has its own lock: its sink blocks for a grain, which must not hold
   * up frames or input. */
  static pthread_mutex_t audio_lock=PTHREAD_MUTEX_INITIALIZER;
-@@ -247,3 +249,42 @@ void pw_wine_menu(struct pw_title_menu *menu)
+@@ -278,3 +280,42 @@ void pw_wine_menu(struct pw_title_menu *menu)
      *menu=menu_state;
      pthread_mutex_unlock(&lock);
  }
@@ -197,7 +197,7 @@ index f768981..e336793 100644
 +    pthread_mutex_unlock(&lock);
 +}
 diff --git a/wine/ps5/pw_wine_sink.h b/wine/ps5/pw_wine_sink.h
-index f6a1f01..f0a6985 100644
+index 5dedb51..278a7d8 100644
 --- a/wine/ps5/pw_wine_sink.h
 +++ b/wine/ps5/pw_wine_sink.h
 @@ -3,6 +3,7 @@
@@ -208,7 +208,7 @@ index f6a1f01..f0a6985 100644
  
  /* The meeting point between the title and Wine's PS5 user driver. ntdll
   * links it: the title reaches the set/post calls through ntdll.prx's
-@@ -80,6 +81,10 @@ int pw_wine_rumble(uint32_t *left,uint32_t *right);
+@@ -92,6 +93,10 @@ uint32_t pw_wine_pads_wanted(void);
  /* The menu to draw, or NULL to close it. The sink sets version and
   * sequence, clamps lines and selected, and terminates every string. */
  void pw_wine_set_menu(const struct pw_title_menu *menu);
@@ -219,13 +219,13 @@ index f6a1f01..f0a6985 100644
  
  /* Driver side. -1 when no sink is set or the arguments are invalid. */
  int pw_wine_present(const void *bgra,uint32_t width,uint32_t height,uint32_t stride);
-@@ -98,6 +103,9 @@ int pw_wine_pad(PwWinePad *pad);
+@@ -110,6 +115,9 @@ int pw_wine_pad(PwWinePad *pad);
  /* The newest menu snapshot; a closed menu reads as zeros apart from
   * version and sequence. */
  void pw_wine_menu(struct pw_title_menu *menu);
 +/* The newest toast snapshot; a hidden toast reads as zeros apart from
 + * version and sequence (fast atomic check when hidden). */
 +void pw_wine_toast(struct pw_title_toast *toast);
- /* The rumble a game asked for (XInputSetState); speeds are clamped. */
- void pw_wine_set_rumble(uint32_t left,uint32_t right);
- /* 1 when the title set an audio sink: the audio driver offers its device
+ 
+ /* How many times a controller (any slot) connected or disconnected. Each time also
+  * wakes the input fd, so the driver can tell the game's windows that a

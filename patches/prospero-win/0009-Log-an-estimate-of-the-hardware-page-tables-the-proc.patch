@@ -1,4 +1,4 @@
-From bbcc39fdc1a6a0d42f42d1c03b6f7fe2051e155e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:02:48 +0100
 Subject: [PATCH] Log an estimate of the hardware page tables the process's
@@ -27,10 +27,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 33 insertions(+)
 
 diff --git a/PUBLICATION_ALLOWLIST.txt b/PUBLICATION_ALLOWLIST.txt
-index 5455fa2..fac47c4 100644
+index 86ea328..41ef14d 100644
 --- a/PUBLICATION_ALLOWLIST.txt
 +++ b/PUBLICATION_ALLOWLIST.txt
-@@ -376,6 +376,8 @@ tests/test_check_setup.py
+@@ -379,6 +379,8 @@ tests/test_check_setup.py
  native/pw_diagnostics.c
  native/pw_diagnostics.h
  tests/test_pw_diagnostics.c
@@ -40,7 +40,7 @@ index 5455fa2..fac47c4 100644
  src/pw_script_input.h
  tests/test_pw_script_input.c
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index b5cd4e6..327c925 100644
+index f59bf8f..909fd3e 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -26,6 +26,7 @@
@@ -87,7 +87,7 @@ index b5cd4e6..327c925 100644
  /* [runtime] fast_clock: the readers pw_tsc_measure takes. */
  static uint64_t calibration_clock(void *context) { (void)context; return now_ns(); }
  static uint64_t calibration_tsc(void *context) { (void)context; return __builtin_ia32_rdtsc(); }
-@@ -3162,6 +3192,7 @@ int main(int argc, char **argv)
+@@ -3279,6 +3309,7 @@ int main(int argc, char **argv)
                             (unsigned long long)(m[5] >> 10), (unsigned long long)(m[6] >> 10),
                             (unsigned long long)(m[7] >> 10), (unsigned long long)(m[8] >> 10),
                             (unsigned long long)(m[9] >> 10));
@@ -95,6 +95,3 @@ index b5cd4e6..327c925 100644
              }
          }
      }
--- 
-2.48.1.windows.1
-

@@ -25,10 +25,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 30 insertions(+)
 
 diff --git a/PUBLICATION_ALLOWLIST.txt b/PUBLICATION_ALLOWLIST.txt
-index 84c865b..2461cf9 100644
+index 00a0fc9..abbab26 100644
 --- a/PUBLICATION_ALLOWLIST.txt
 +++ b/PUBLICATION_ALLOWLIST.txt
-@@ -377,6 +377,7 @@ native/pw_diagnostics.c
+@@ -380,6 +380,7 @@ native/pw_diagnostics.c
  native/pw_diagnostics.h
  tests/test_pw_diagnostics.c
  native/pw_page_tables.h
@@ -37,7 +37,7 @@ index 84c865b..2461cf9 100644
  src/pw_script_input.c
  src/pw_script_input.h
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index bb02734..bd8f141 100644
+index 6a32798..7dfa870 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -27,6 +27,7 @@
@@ -90,6 +90,3 @@ index bb02734..bd8f141 100644
      status = pw_wine_library_load(&library, library_root);
      populate_catalog();
      if (single_program() && (status != PW_OK || !find_catalog_app(fixed_profile))) {
--- 
-2.53.0
-

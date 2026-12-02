@@ -31,7 +31,7 @@ def _load_pins() -> dict[str, str]:
 
 _PINS = _load_pins()
 PROSPERO_WIN_TAG = _PINS.get("PROSPERO_WIN_TAG", "v0.3.0")
-SOURCE_REVISION = _PINS.get("PROSPERO_WIN_REV", "404cac6ebbb236d2486d2796fd28b9bd39f2caa6")
+SOURCE_REVISION = _PINS.get("PROSPERO_WIN_REV", "18115ce13e07cc3d70ca1a8a5a10ea6c8ef63dbe")
 WINE_REVISION = _PINS.get("WINE_REV", "490f6d5dcbb2a5047345b8af88d114bbcaad69a8")
 RELEASE_HASH = _PINS.get("PROSPERO_WIN_ZIP_SHA256", "b17c5daf19e5053edfbc1ce2588db403ae553592cced39ca92a337bfe1f8eb41")
 WINE_MONO_VERSION_DEFAULT = _PINS.get("WINE_MONO_VERSION", "11.3.0")
@@ -46,7 +46,6 @@ SERVER_PATCH = "0998-server-ps5-inspect-directories-by-descriptor.patch"
 SERVER_DIAGNOSTIC_PATCH = "0999-server-ps5-record-fatal-startup-errors.patch"
 SERVER_MODULE = "win/wine/lib/wine/x86_64-unix/wineserver.prx"
 NTDLL_MODULE = "win/wine/lib/wine/x86_64-unix/ntdll.prx"
-NTDLL_SUBPAGE_PATCH = "0986-ntdll-keep-a-host-page-whole-when-accesses-beside-an-inaccessible-page-run-hot.patch"
 WIN32U_MODULE = "win/wine/lib/wine/x86_64-unix/win32u.prx"
 WIN32U_MENU_PAUSE_PATCH = "0987-win32u-ps5-pause-vulkan-present-while-title-menu-open.patch"
 WIN32U_TOAST_PATCH = "0992-win32u-ps5-vulkan-toast-overlay.patch"
@@ -85,12 +84,11 @@ def rebuilt_server(wine_build: Path) -> tuple[Path, str, bool, bool]:
     return path, digest, SERVER_DIAGNOSTIC_PATCH in patches, SERVER_OWNER_PATCH in patches
 
 
-def rebuilt_ntdll(wine_build: Path) -> tuple[Path, str, bool] | None:
+def rebuilt_ntdll(wine_build: Path) -> tuple[Path, str] | None:
     path = wine_build / "prx/sce_module/ntdll.prx"
     if not path.is_file():
         return None
     report = json.loads((wine_build / "report.json").read_text(encoding="utf-8"))
-    patches = report.get("patches", [])
     if report.get("wine_commit") != WINE_REVISION:
         raise ValueError("Expected Wine's pinned source revision for ntdll.prx")
     module = report.get("prx", {}).get("modules", {}).get("ntdll", {})
@@ -101,7 +99,7 @@ def rebuilt_ntdll(wine_build: Path) -> tuple[Path, str, bool] | None:
         digest = file_digest(stream, "sha256").hexdigest()
     if module.get("sha256") != digest:
         raise ValueError("ntdll.prx does not match the build report SHA-256")
-    return path, digest, NTDLL_SUBPAGE_PATCH in patches
+    return path, digest
 
 
 def rebuilt_win32u(wine_build: Path) -> tuple[Path, str, bool, bool] | None:
@@ -297,6 +295,8 @@ def build(
         params.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         with (runner / "SOURCES.txt").open("a", encoding="utf-8") as sources:
             sources.write("\nTrinityXSX native runner: patches/prospero-win/ + standalone/prospero-win-overlay/\n")
+            # The release archive's own lines above name an older revision.
+            sources.write(f"Source of the runner and the rebuilt Wine modules: prospero-win {SOURCE_REVISION}\n")
             sources.write(f"Writable library root: {DATA_ROOT}\n")
             if server:
                 sources.write(f"TrinityXSX PS5 Wine server: Wine {WINE_REVISION}\n")
@@ -308,8 +308,6 @@ def build(
                     sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{SERVER_OWNER_PATCH}\n")
                 sources.write(f"wineserver.prx SHA-256: {server[1]}\n")
             if ntdll_mod:
-                if ntdll_mod[2]:
-                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{NTDLL_SUBPAGE_PATCH}\n")
                 sources.write(f"ntdll.prx SHA-256: {ntdll_mod[1]}\n")
             if win32u_mod:
                 if win32u_mod[2]:

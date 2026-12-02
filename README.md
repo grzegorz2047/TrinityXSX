@@ -45,7 +45,7 @@ All external dependencies are pinned in [`pins.env`](pins.env) and tracked autom
 - **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)** (LGPL-2.1-or-later) + **dxil-spirv** (MIT) + `patches/vkd3d-proton/` — D3D12 → Vulkan translation for PS5 RADV.
 - **[DXVK](https://github.com/doitsujin/dxvk)** (zlib) — `dxgi.dll` / `d3d11.dll`.
 - **[DirectXShaderCompiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler)** (LLVM / MS) — `dxcompiler.dll` / `dxil.dll`.
-- **[prospero-win](https://github.com/mpereiraesaa/prospero-win)** (`v0.3.0`) + `patches/prospero-win/` — PS5 Wine runtime & `wineserver.prx`.
+- **[prospero-win](https://github.com/mpereiraesaa/prospero-win)** (`v0.3.0` release files, source revision in `pins.env`) + `patches/prospero-win/` — PS5 Wine runtime & `wineserver.prx`.
 - **[PS5-Lapy-JB-Daemon](https://github.com/mpereiraesaa/PS5-Lapy-JB-Daemon)** (MIT) — bundled `lapy.elf` one-shot helper compiled for `PPSA83601`.
 - **[innoextract](https://github.com/dscharrer/innoextract)** (zlib) — statically linked `trinity_innoextract.dll` for in-process unpacking of DRM-free GOG offline installers.
 - **[Wine Mono](https://github.com/wine-mono/wine-mono)** (`11.3.0`, LGPL / MIT) — open-source `.NET` / `C++/CLI` / `XNA` runtime bundled read-only inside `PPSA83601.ffpkg`.
@@ -63,7 +63,7 @@ Status & engineering notes: [docs/STATUS.md](docs/STATUS.md) · [docs/PERFORMANC
 | `library/` | TrinityXSX library source (GPL-2.0-only, compiled into `xcl.exe`): game catalog & folder browser, DualSense menu, covers & QR, `xcl.toml` editor & presets, Web Companion (PIN-limited, session cookie) with save backup/restore, GOG importer, profiles & i18n. See [library/README.md](library/README.md) |
 | `patches/xcl/` | XCL patches (`0001`..`0019`): upstreamable fixes (`0001`..`0018`: `--in-process`, 16 KiB PE pages, FL 11_0 fallback, PS5 GameInput/WASAPI/XGameRuntime fixes, PC DXBC 3D replay, DXC content hash) and one consolidated TrinityXSX integration patch (`0019`: host/PresentX/Vulkan/benchmark/`library/` hooks & tests) |
 | `patches/vkd3d-proton/` | vkd3d-proton patches: extended D3D12 vtables (`VKD3D_VTBL_IS`), predicated buffer copies, mesh shaders without barycentrics |
-| `patches/prospero-win/` | Disjoint upstream patches (`0001`..`0007`) for `prospero-win`: descriptor-based CWD, Wine PRX toast wiring, `D:/E:/F:` drives, profiles, Touchpad menu, build wiring, and runner main-loop hooks. TrinityXSX-owned new files (netinput/webinput, toasts, Wine `0986..0999` patches) live directly in `standalone/prospero-win-overlay/` and are applied via `tools/apply-prospero-win.sh` |
+| `patches/prospero-win/` | Disjoint upstream patches (`0001`..`0017`) for `prospero-win`: descriptor-based CWD, Wine PRX toast wiring, `D:/E:/F:` drives, profiles, Touchpad menu, build wiring, and runner main-loop hooks. TrinityXSX-owned new files (netinput/webinput, toasts, Wine `0987..0999` patches) live directly in `standalone/prospero-win-overlay/` and are applied via `tools/apply-prospero-win.sh` |
 | `standalone/` | MIT-licensed native PS5 launcher (`eboot.bin`), `prospero-win-overlay/` files, catalog/staging/UFS2 `.ffpkg` image builder, unit tests |
 | `configs/` | Clean example `game.example.xcl.toml`, tested Minecraft preset, and `trinityxsx-library.profile` |
 | `tools/setup-sources.sh` | Fetch pinned XCL and vkd3d-proton and apply patches (`git am`); `xcl/` builds `library/` next to it |

@@ -12,7 +12,7 @@ standalone/prospero-win-overlay/ to Makefile, build_native.sh, and allowlist.
  3 files changed, 25 insertions(+), 4 deletions(-)
 
 diff --git a/Makefile b/Makefile
-index 8309626..8f450c4 100644
+index 9b3bf08..eaad04c 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -72,6 +72,9 @@ $(eval $(call test_rule,test_pw_wine_library,tests/test_pw_wine_library.c native
@@ -33,7 +33,7 @@ index 8309626..8f450c4 100644
  $(eval $(call test_rule,test_pw_osk,tests/test_pw_osk.c src/pw_osk.c,))
  $(eval $(call test_rule,test_pw_osk_ps5,tests/test_pw_osk_ps5.c native/pw_osk_ps5.c src/pw_osk.c src/pw_result.c,-DPW_OSK_PS5_HOST_TEST))
  $(eval $(call test_rule,test_pw_vm,tests/test_pw_vm.c src/pw_vm.c src/pw_vm_posix.c src/pw_result.c,))
-@@ -147,8 +151,8 @@ $(eval $(call test_rule,test_pw_key_shared,tests/test_pw_key_shared.c,))
+@@ -148,8 +152,8 @@ $(eval $(call test_rule,test_pw_key_shared,tests/test_pw_key_shared.c,))
  
  TESTS := test_pw_qpc_clock test_pw_key_shared test_pw_diagnostics test_pw_x86_hostexec test_pw_app_profile test_pw_profile_catalog test_pw_present \
  	test_pw_wine_heap test_pw_wine_dmem test_pw_wine_dmem_ps5 test_pw_wine_prx test_pw_wine_start test_pw_wine_launch test_pw_script_input test_pw_game_profile test_pw_prefix_temp test_pw_tsc_calibrate test_pw_wine_prefix_cpu test_vk_command_stream test_vk_spsc test_vk_replay test_vk_wire test_vk_codec \
@@ -45,7 +45,7 @@ index 8309626..8f450c4 100644
  	test_pw_x86_engine test_pw_x86_chaining test_pw_x86_residency test_pw_x86_global_residency test_pw_x86_reencode test_pw_x86_smc test_pw_x86_fault_markers test_pw_x86_lazyflags \
  	test_pw_guest_call test_pw_x87 test_pw_x87_native test_pw_audio_ps5 test_pw_audio_mix test_pw_agc_submit_lifecycle \
 diff --git a/PUBLICATION_ALLOWLIST.txt b/PUBLICATION_ALLOWLIST.txt
-index b3c3192..5455fa2 100644
+index 8914a17..86ea328 100644
 --- a/PUBLICATION_ALLOWLIST.txt
 +++ b/PUBLICATION_ALLOWLIST.txt
 @@ -76,6 +76,8 @@ src/pw_pad.c
@@ -57,15 +57,15 @@ index b3c3192..5455fa2 100644
  src/pw_osk.c
  src/pw_osk.h
  src/pw_guest_call.c
-@@ -86,6 +88,7 @@ tests/test_pw_audio_mix.c
- tests/test_pw_app_profile.c
+@@ -87,6 +89,7 @@ tests/test_pw_app_profile.c
  tests/test_pw_pad.c
  tests/test_pw_game_menu.c
+ tests/test_pw_pad_players.c
 +tests/test_pw_toast.c
  tests/test_pw_pad_ps5.c
  tests/test_status_vocabulary.py
  tests/test_classify_x86.py
-@@ -313,6 +316,18 @@ tests/test_pw_hid.c
+@@ -315,6 +318,18 @@ tests/test_pw_hid.c
  native/pw_hid_ps5.c
  native/pw_hid_ps5.h
  tests/test_pw_hid_ps5.c
@@ -84,7 +84,7 @@ index b3c3192..5455fa2 100644
  native/pw_osk_ps5.c
  native/pw_osk_ps5.h
  tests/test_pw_osk.c
-@@ -510,6 +525,8 @@ wine/patches/0902-win32u-ps5-send-extended-keys-as-extended.patch
+@@ -513,6 +528,8 @@ wine/patches/0902-win32u-ps5-send-extended-keys-as-extended.patch
  wine/patches/0903-ntdll-ps5-keep-the-fs-base-of-a-resumed-64-bit-thread.patch
  wine/ps5/input/pw_key_shared.h
  wine/ps5/menu/pw_title_menu.h
