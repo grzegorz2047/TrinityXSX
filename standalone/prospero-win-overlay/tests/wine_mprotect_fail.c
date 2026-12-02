@@ -7,7 +7,12 @@
  * PW_TEST_MPROTECT_FAIL exists and holds the window's start and size in
  * hexadecimal (the test program writes it). Making pages inaccessible works.
  *
- * userfaultfd is refused, so Wine keeps write watches itself, as on the PS5. */
+ * userfaultfd is refused, so Wine keeps write watches itself, as on the PS5.
+ *
+ * Build it with -fno-stack-protector. A fault in a 32-bit thread enters Wine
+ * with %fs still on the 32-bit TEB, and Wine moves it back to the host thread
+ * through syscall(): a stack canary read before that call would not match the
+ * one checked after it. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>

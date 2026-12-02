@@ -44,7 +44,7 @@ def main() -> int:
         return 0
     with tempfile.TemporaryDirectory() as directory:
         shim = Path(directory) / "mprotect-fail.so"
-        subprocess.run([host_cc, "-shared", "-fPIC", "-O1", "-Wall", "-Wextra", "-o", str(shim), str(SHIM), "-ldl"],
+        subprocess.run([host_cc, "-shared", "-fPIC", "-O1", "-fno-stack-protector", "-Wall", "-Wextra", "-o", str(shim), str(SHIM), "-ldl"],
                        check=True)
         window = Path(directory) / "window"
         env = dict(os.environ, WINEPREFIX=str(Path(directory) / "pfx"), WINEDEBUG="-all",
