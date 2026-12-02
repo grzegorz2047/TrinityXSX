@@ -20,7 +20,7 @@
 #define PAGE 0x1000
 #define WINDOW 0x400000
 #define REGION 0x10000
-#define NO_MEMORY 0xc0000017u  /* STATUS_NO_MEMORY */
+#define NO_MEMORY 0xc0000017u  /* STATUS_NO_MEMORY, an NTSTATUS: sign-extended in a ULONG_PTR */
 #ifndef MEM_RESERVE_PLACEHOLDER
 #define MEM_RESERVE_PLACEHOLDER 0x40000
 #endif
@@ -209,7 +209,7 @@ static int write_watch_raises(void)
            (unsigned long)seen_info[2]);
     ok = check("the write is raised as STATUS_IN_PAGE_ERROR (STATUS_NO_MEMORY)",
                seen == 1 && seen_code == EXCEPTION_IN_PAGE_ERROR && seen_params == 3 && seen_info[0] == 1 &&
-               seen_info[1] == (ULONG_PTR)(base + 100) && seen_info[2] == NO_MEMORY) && ok;
+               seen_info[1] == (ULONG_PTR)(base + 100) && (DWORD)seen_info[2] == NO_MEMORY) && ok;
     ok = check("the write went through afterwards", base[100] == 7) && ok;
     ok = check("the write is watched",
                !GetWriteWatch(0, base, REGION, written, &count, &granularity) && count >= 1 && written[0] == base) && ok;
