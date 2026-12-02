@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:01:53 +0100
+Subject: [PATCH] Recompiler: a mesh pass-through record with no vertices draws
+ no triangles
+
+The two-pass mesh pass-through set its output counts from the record as written: a record with
+triangles and no vertices (a count of 0 vertices and more than 0 triangles) called
+SetMeshOutputCounts(0, np) and wrote triangles that index vertex 0 of none. That is out of range,
+which the mesh shader spec leaves undefined, and RADV's NGG is known to hang on it. On the PS5
+the GPU hangs on the first frame with two-pass DispatchMesh draws, in the mesh draw (with only the
+compute pass the frame goes through); whether such records are what hangs it is not shown yet.
+
+The triangle count is now 0 when the vertex count is (the split form already drew only the
+copies it made, so its indices were in range).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/gpu/dxil/geometry_tests.rs | 15 +++++++++++++++
+ crates/xcl/src/gpu/recomp/emit.rs         |  3 +++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/crates/xcl/src/gpu/dxil/geometry_tests.rs b/crates/xcl/src/gpu/dxil/geometry_tests.rs
+index efead030..92a9a03e 100644
+--- a/crates/xcl/src/gpu/dxil/geometry_tests.rs
++++ b/crates/xcl/src/gpu/dxil/geometry_tests.rs
+@@ -214,6 +214,21 @@ fn gpu_geometry_direct_records() {
+     }
+ }
+ 
++/// A record with triangles and no vertices draws no triangles: they would index a vertex the
++/// group does not output (undefined; RADV's NGG can hang on it). The guard comes before the
++/// counts are set, and the HLSL still compiles.
++#[test]
++fn a_record_without_vertices_draws_no_triangles() {
++    let (_, g) = branchy_program();
++    let hlsl = mesh_passthrough(&g.record());
++    let guard = hlsl.find("np = select(nv == 0u, 0u, np);").expect("the guard");
++    let counts = hlsl.find("SetMeshOutputCounts(nv, np);").expect("the counts");
++    assert!(guard < counts, "{hlsl}");
++    if dxc::location().is_ok() {
++        dxc::compile(&hlsl, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{hlsl}"));
++    }
++}
++
+ /// The GS epilogue coalesces the 2-dword header store and each 4-dword vertex attribute store
+ /// into wide `rawBufferStore` calls (mask 3 and mask 15) instead of per-dword scalar stores, in
+ /// both forms (the split one as `XCL_SAFE_BARRIER=0` translates it: while the safe barrier is
+diff --git a/crates/xcl/src/gpu/recomp/emit.rs b/crates/xcl/src/gpu/recomp/emit.rs
+index a223135a..1023e46e 100644
+--- a/crates/xcl/src/gpu/recomp/emit.rs
++++ b/crates/xcl/src/gpu/recomp/emit.rs
+@@ -5816,6 +5816,9 @@ pub fn mesh_passthrough_for(ms: &MsInterface, ps_inputs: Option<&[SigElement]>)
+         );
+         let _ = writeln!(h, "    uint rec = gid.x * {rec}u;");
+         let _ = writeln!(h, "    uint nv = min(res.Load(rec * 4u), {mv}u);\n    uint np = min(res.Load(rec * 4u + 4u), {mp}u);");
++        // (triangles with no vertices would index vertex 0 of none: out of range, which the
++        // mesh shader spec leaves undefined and RADV's NGG can hang on)
++        h.push_str("    np = select(nv == 0u, 0u, np);\n");
+         h.push_str("    SetMeshOutputCounts(nv, np);\n");
+         let _ = writeln!(h, "    for (uint i = gi; i < nv; i += {t}u) {{");
+         let _ = writeln!(h, "        uint b = (rec + {MESH_HEADER}u + i * {vd}u) * 4u;");
