@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:32:33 +0100
+Subject: [PATCH] Memory: end the process when a lazy page cannot be committed,
+ after the ballast
+
+A PS5 run froze at 200 s instead of ending: direct memory was down to 30 MB, a DirectStorage copy
+(write_physical_pages, holding AWAY) touched a physical page mapped lazily, and the lazy handler's
+commit failed. For a physical page that failure went on to `allows`, which asks VirtualQuery.
+Wine on the PS5 backs a commit with direct memory in its mprotect, and when that fails the commit
+returns an error only after Wine has booked the page as committed and writable. So `allows` said
+yes, the copy went on, and from then on Wine's own fault handler took every fault on the page as
+handled (it lies in a write-watch range) without the page ever getting memory: 19 million faults
+on one page in two minutes, AWAY held, the title's threads waiting on it.
+
+A lazy page whose commit fails, in the handler or in `ensure` (before a kernel call or XCL's
+writes), now frees XCL's ballast (alloc_guard) and asks once more; if that fails too it ends the
+process as a sparse page's failure already did, with the line written first from a buffer on the
+stack. The governor's ballast line counts these as well.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/alloc_guard.rs         | 20 ++++++++
+ crates/xcl/src/hle/d3d12x/governor.rs |  2 +-
+ crates/xcl/src/hle/kernelx/lazy.rs    | 68 ++++++++++++++++++++-------
+ 3 files changed, 71 insertions(+), 19 deletions(-)
+
+diff --git a/crates/xcl/src/alloc_guard.rs b/crates/xcl/src/alloc_guard.rs
+index 79d492e7..66c128e1 100644
+--- a/crates/xcl/src/alloc_guard.rs
++++ b/crates/xcl/src/alloc_guard.rs
+@@ -126,6 +126,26 @@ pub fn set_ballast(bytes: usize) -> bool {
+     true
+ }
+ 
++/// Free the ballast now for memory XCL needs that is not on its heap (a lazy page's commit):
++/// true when it was still held.
++pub fn release_ballast() -> bool {
++    Ballast.release()
++}
++
++/// `bytes` were got after freeing the ballast by `release_ballast`.
++pub fn note_recovered(bytes: usize) {
++    RECOVERED.fetch_add(1, Ordering::Relaxed);
++    RECOVERED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
++}
++
++/// Write a line to stderr from a buffer on the stack (up to 1 KiB): for when the heap may be out
++/// of memory.
++pub fn say(args: std::fmt::Arguments<'_>) {
++    let mut line = StackText::<1024>::new();
++    let _ = std::fmt::Write::write_fmt(&mut line, args);
++    write_stderr(line.as_bytes());
++}
++
+ /// (allocations got after freeing the ballast, their bytes) so far.
+ pub fn recovered() -> (u64, u64) {
+     (RECOVERED.load(Ordering::Relaxed), RECOVERED_BYTES.load(Ordering::Relaxed))
+diff --git a/crates/xcl/src/hle/d3d12x/governor.rs b/crates/xcl/src/hle/d3d12x/governor.rs
+index f42be550..00c06173 100644
+--- a/crates/xcl/src/hle/d3d12x/governor.rs
++++ b/crates/xcl/src/hle/d3d12x/governor.rs
+@@ -274,7 +274,7 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3]) {
+         let got = crate::alloc_guard::recovered();
+         if got != recovered {
+             crate::xlog_warn!(
+-                "D3D12.X: dmem governor: {} allocation(s) of XCL's ({} KB) failed and were got after freeing the ballast; there is none left for the next one",
++                "D3D12.X: dmem governor: {} of XCL's allocations or lazy page commits ({} KB) failed and were got after freeing the ballast; there is none left for the next one",
+                 got.0 - recovered.0, (got.1 - recovered.1) >> 10
+             );
+             recovered = got;
+diff --git a/crates/xcl/src/hle/kernelx/lazy.rs b/crates/xcl/src/hle/kernelx/lazy.rs
+index 48cc9094..a06b8ecc 100644
+--- a/crates/xcl/src/hle/kernelx/lazy.rs
++++ b/crates/xcl/src/hle/kernelx/lazy.rs
+@@ -18,9 +18,12 @@
+ //! (`ensure`) or unmarks it (`unmark_sparse`).
+ //!
+ //! Fail-fast: a lazy page the title or XCL is about to use that cannot be committed (out of
+-//! memory – on the PS5 its direct memory) ends the process with a log line. The memory it
+-//! stands for was promised to the title when it committed it; going on would hand it a page
+-//! that faults where it expects zeros, or silently drop a write.
++//! memory – on the PS5 its direct memory), even after freeing XCL's ballast (`alloc_guard`),
++//! ends the process with a log line. The memory it stands for was promised to the title when it
++//! committed it; going on would hand it a page that faults where it expects zeros, or silently
++//! drop a write. On the PS5 going on is worse: Wine's commit fails there only after it has
++//! booked the page as committed, so the page looks writable and every write to it faults again,
++//! forever (a DirectStorage copy spun so, holding `AWAY`, and froze the title).
+ 
+ use std::collections::BTreeSet;
+ use std::ffi::c_void;
+@@ -115,6 +118,11 @@ pub(crate) fn set_sparse_cpu_for_tests(on: Option<bool>) {
+ /// Takes no lock: `ensure` calls it holding `LAZY`.
+ #[cold]
+ fn commit_failed(at: usize, len: usize, err: u32, what: &str) -> ! {
++    // (first from a buffer on the stack: the heap may be out of memory too)
++    crate::alloc_guard::say(format_args!(
++        "xcl: kernelx::lazy: committing {len:#x} bytes at {at:#x} ({what}) failed (error {err}): out of memory – ending the process
++"
++    ));
+     crate::xlog_error!(
+         "kernelx::lazy: committing {len:#x} bytes at {at:#x} ({what}) failed (error {err}): out of memory for a page the title \
+          was promised – ending the process ({} lazy sparse pages committed by first use and {} before writes so far)",
+@@ -126,22 +134,18 @@ fn commit_failed(at: usize, len: usize, err: u32, what: &str) -> ! {
+     std::process::abort()
+ }
+ 
+-/// Commit `page` if it is a lazy one (true: it was and is committed). A sparse page that cannot be
+-/// committed ends the process; a plain physical page's failure goes on to the access violation, as
+-/// it always did.
++/// Commit `page` if it is a lazy one (true: it was and is committed). A page that cannot be
++/// committed ends the process.
+ unsafe fn commit(page: usize) -> bool {
+     let mut g = write();
+     let sparse = g.sparse.remove(&page) || g.sparse_phys.remove(&page);
+     if !sparse && !g.phys.remove(&page) {
+         return false;
+     }
+-    if VirtualAlloc(page as *const c_void, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null() {
+-        if !sparse {
+-            return false;
+-        }
++    if commit_or_spend_ballast(page, PAGE).is_some() {
+         let err = GetLastError();
+         drop(g);
+-        commit_failed(page, PAGE, err, "first use");
++        commit_failed(page, PAGE, err, if sparse { "first use" } else { "first use of a physical page" });
+     }
+     if sparse {
+         SPARSE_FIRST_USE.fetch_add(1, Ordering::Relaxed);
+@@ -450,6 +454,20 @@ pub(super) fn coalesce_page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
+     runs
+ }
+ 
++/// `commit_run`, asked once more after freeing XCL's ballast when it fails (direct memory ran
++/// out): the first page that could still not be committed.
++unsafe fn commit_or_spend_ballast(start: usize, len: usize) -> Option<usize> {
++    let failed = commit_run(start, len)?;
++    if !crate::alloc_guard::release_ballast() {
++        return Some(failed);
++    }
++    let failed = commit_run(start, len);
++    if failed.is_none() {
++        crate::alloc_guard::note_recovered(len);
++    }
++    failed
++}
++
+ /// Commit a contiguous run `[start, start + len)` of lazy pages in one `VirtualAlloc(MEM_COMMIT)`
+ /// call so the host kernel maps a single VM/dmem run instead of one per 64 KiB page. Falls back
+ /// page-by-page if the run crosses a reservation boundary. Returns the first page that could not
+@@ -475,8 +493,7 @@ unsafe fn commit_run(start: usize, len: usize) -> Option<usize> {
+ /// The lazy pages of `[p, p + len)` committed – memory a kernel call or XCL writes.
+ /// Contiguous lazy pages are committed in one `VirtualAlloc(MEM_COMMIT)` per run rather than
+ /// one per 64 KiB page to avoid fragmenting host VM/direct-memory map entries during streaming.
+-/// A sparse page that cannot be committed ends the process; a physical page's failure is left to
+-/// the caller's write, as it always was.
++/// A page that cannot be committed ends the process (see the module's notes).
+ pub fn ensure(p: usize, len: usize) {
+     ensure_in(p, len, true);
+ }
+@@ -529,11 +546,8 @@ fn ensure_in(p: usize, len: usize, phys_too: bool) {
+         let (phys_runs, sparse_runs) = (coalesce_page_runs(&phys), coalesce_page_runs(&sparse));
+         // (under the lock: a thread touching one of these pages meanwhile waits, then goes on
+         // through `allows`)
+-        for &(run_start, run_len) in &phys_runs {
+-            unsafe { commit_run(run_start, run_len) };
+-        }
+-        for &(run_start, run_len) in &sparse_runs {
+-            if let Some(page) = unsafe { commit_run(run_start, run_len) } {
++        for &(run_start, run_len) in phys_runs.iter().chain(&sparse_runs) {
++            if let Some(page) = unsafe { commit_or_spend_ballast(run_start, run_len) } {
+                 let err = unsafe { GetLastError() };
+                 drop(g);
+                 commit_failed(page, PAGE, err, "before a kernel call or XCL's write");
+@@ -591,6 +605,24 @@ mod tests {
+         }
+     }
+ 
++    /// A commit that fails (here: address space that is no longer reserved) frees the ballast and
++    /// is asked again; one that works never touches it.
++    #[test]
++    fn a_failed_commit_spends_the_ballast_and_is_asked_again() {
++        unsafe {
++            let r = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
++            assert!(crate::alloc_guard::set_ballast(PAGE), "the only test that sets the ballast");
++            assert_eq!(commit_or_spend_ballast(r, PAGE), None);
++            assert!(crate::alloc_guard::ballast_held(), "a commit that works keeps it");
++            VirtualFree(r as *mut c_void, 0, MEM_RELEASE);
++            let (got, _) = crate::alloc_guard::recovered();
++            assert_eq!(commit_or_spend_ballast(r, PAGE), Some(r), "released: still no page");
++            assert!(!crate::alloc_guard::ballast_held(), "spent on the way");
++            assert_eq!(crate::alloc_guard::recovered().0, got, "nothing was got");
++            assert_eq!(commit_or_spend_ballast(r, PAGE), Some(r), "and once spent, not again");
++        }
++    }
++
+     /// Physical and sparse lazy pages are uncommitted until used, at any address inside them.
+     #[test]
+     fn a_lazy_page_of_either_kind_is_uncommitted_until_used() {
