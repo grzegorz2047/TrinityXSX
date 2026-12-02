@@ -200,7 +200,7 @@ class StandaloneTests(unittest.TestCase):
                 struct trinityxsx_problem p;
                 const char *stages[] = { "storage-root-mkdir", "storage-prefix-copy", "library-incomplete",
                     "load-exec-returned", "elevation-failed", "library-unavailable", "wine-start-failed",
-                    "wine-exit-early", "something-new" };
+                    "wine-exit-early", "seed-repair-failed", "something-new" };
                 for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
                     trinityxsx_problem_lookup(stages[i], 0, &p);
                     assert(p.notice && p.what && p.why && p.steps && p.steps[0] == '1');
@@ -323,6 +323,7 @@ class StandaloneTests(unittest.TestCase):
         harness.write_text(
             """
             #include <assert.h>
+            #include <errno.h>
             #include <stdio.h>
             #include <string.h>
             int trinityxsx_prepare_storage(const char *source, const char *parent, const char *root, const char **step);
@@ -332,7 +333,7 @@ class StandaloneTests(unittest.TestCase):
                 const char *step = "none";
                 if (strcmp(argv[1], "prepare") == 0) {
                     int rc = trinityxsx_prepare_storage(argv[2], argv[3], argv[3], &step);
-                    if (rc != 0) { fprintf(stderr, "prepare failed at %s\\n", step); return 1; }
+                    if (rc != 0) { fprintf(stderr, "prepare failed at %s errno=%d\\n", step, errno); return 1; }
                     return 0;
                 }
                 int rc = trinityxsx_sync_runtime(argv[2], argv[3], &step);
@@ -390,6 +391,20 @@ class StandaloneTests(unittest.TestCase):
         # Second sync: stamp matches -> no-op (returns 0)
         r2 = subprocess.run([str(binary), "sync", str(seed), str(dest)], capture_output=True, text=True, check=True)
         self.assertEqual(r2.stdout.strip(), "0")
+
+        # A storage folder the app may not write to (the system owns it, mode 0555): the copy must
+        # fail with EACCES/EPERM, not ENOENT, so that launcher.c hands the setup to the runner.
+        if os.geteuid() != 0:
+            locked = self.root / "locked/PPSA83601"
+            locked.mkdir(parents=True)
+            locked.chmod(0o555)
+            try:
+                r3 = subprocess.run([str(binary), "prepare", str(seed), str(locked)], capture_output=True, text=True)
+            finally:
+                locked.chmod(0o755)
+            self.assertEqual(r3.returncode, 1)
+            self.assertIn("prepare failed at storage-prefix-copy", r3.stderr)
+            self.assertRegex(r3.stderr, r"errno=(1|13)\b")
 
         # Verify launcher.c parses profile=/cycle=/launcher=1 starting at argv[0] (PS5 LoadExec ABI)
         launcher_test = self.root / "test_launcher.c"

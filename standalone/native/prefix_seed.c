@@ -107,7 +107,15 @@ static int copy_tree(const char *source, const char *destination)
         errno = result != 0 ? error : EINVAL;
         return -1;
     }
-    if (mkdir(destination, 0755) != 0 && directory_status(destination, NULL) != 1) return -1;
+    if (mkdir(destination, 0755) != 0) {
+        /* keep mkdir's reason (EACCES / EPERM decide whether launcher.c hands the setup to the
+         * elevated runner): checking for an existing folder would replace it with ENOENT */
+        int made = errno;
+        if (directory_status(destination, NULL) != 1) {
+            errno = made;
+            return -1;
+        }
+    }
 
     DIR *directory = opendir(source);
     if (!directory) return -1;

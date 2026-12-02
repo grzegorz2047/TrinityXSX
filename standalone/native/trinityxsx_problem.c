@@ -95,6 +95,14 @@ void trinityxsx_problem_lookup(const char *stage, int code, struct trinityxsx_pr
         out->why = "A first start stopped part-way (it was not allowed to write, ran out of space, or the "
                    "console slept), and TrinityXSX does not repair a half-copied install on its own.";
         out->steps = PERMISSIONS;
+    } else if (is(stage, "seed-repair-failed")) {
+        out->notice = code == ENOSPC ? "TrinityXSX: not enough free space to finish its first-time setup."
+                                     : "TrinityXSX couldn't finish its first-time setup.";
+        out->what = "TrinityXSX could not copy the rest of its files to /data/homebrew/PPSA83601, even with full access.";
+        out->why = code == ENOSPC ? "The PS5's internal storage is full."
+                                  : "Something already in the folder is in the way (for example a file where a "
+                                    "folder should be), so the missing files could not be added.";
+        out->steps = code == ENOSPC ? FULL_DISK : HALF_INSTALLED;
     } else if (is(stage, "load-exec-returned")) {
         out->notice = "TrinityXSX: the PS5 refused to start its runtime. The app's files may be damaged.";
         out->what = "The PS5 would not start TrinityXSX's runtime (pw_runner.bin).";
