@@ -1,0 +1,603 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:55:18 +0100
+Subject: [PATCH] Zero direct memory before it is mapped at its address
+
+A commit took direct memory, mapped it read-write at its final address,
+then zeroed it there. From the map on, any thread of the program can use
+the range without faulting and without taking a lock, so what another
+thread stored between the map and the end of the zeroing was erased. It is the
+likely cause of a large game's crashes on a null pointer, in 4 of about 33
+sessions: several threads start on a fresh 64 KiB page together, the page
+is committed at the first touch, and an object's vtable that the thread had
+just stored and read once was zero at the next read.
+
+The memory is now zeroed through a mapping of its own, where the kernel
+chooses, before it is mapped at its address: in pieces of at most 2 MiB,
+and smaller ones where no such hole is left. A commit makes one map and
+one unmap call more for each piece.
+
+A range that is to be read-only is mapped read-only instead of read-write
+and protected afterwards. A write watch makes its pages read-only, and a
+store that came between the two was kept but never reported as written. A
+self-check finds out whether the console maps direct memory read-only and
+lets it become writable; if not, the ranges are mapped read-write as before.
+
+The model in test_pw_wine_dmem.c acts as a second thread the moment a
+range is mapped: it must find zeros, its store must stay, and a range that
+is to be read-only must not take it. The old order fails all three. The console model hands out uncleared memory and
+checks that a range is zero when it is mapped at its address.
+
+PW_DMEM_COMMIT_CHECK=1 logs ranges that another thread wrote before the
+commit returned (the first 64); with it ranges are mapped read-write first,
+so that stores into write-watched memory show too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/WINE_PS5_BUILD.md        |   7 ++-
+ tests/test_pw_wine_dmem.c     |  74 ++++++++++++++++++++---
+ tests/test_pw_wine_dmem_ps5.c |  95 ++++++++++++++++++++++++++++-
+ wine/ps5/pw_wine_dmem.c       |  15 +++--
+ wine/ps5/pw_wine_dmem.h       |  11 +++-
+ wine/ps5/pw_wine_dmem_ps5.c   | 109 ++++++++++++++++++++++++++++++++--
+ 6 files changed, 285 insertions(+), 26 deletions(-)
+
+diff --git a/docs/WINE_PS5_BUILD.md b/docs/WINE_PS5_BUILD.md
+index ac97744..dc7613f 100644
+--- a/docs/WINE_PS5_BUILD.md
++++ b/docs/WINE_PS5_BUILD.md
+@@ -197,7 +197,12 @@ reserved area becomes a region of `wine/ps5/pw_wine_dmem.c`:
+ - a fixed anonymous mapping (a view, a commit through `anon_mmap_fixed`) is
+   direct memory, zeroed, mapped read-write and then protected, since the
+   kernel refuses execute permission at map time but grants it through
+-  `sceKernelMprotect`;
++  `sceKernelMprotect`. It is zeroed through a mapping of its own before it
++  is mapped at its address: a thread that touches the range from then on
++  neither faults nor waits, and zeroing it there erased what that thread had
++  stored (`PW_DMEM_COMMIT_CHECK=1` logs such stores). A range that is to be
++  read-only, as a write watch makes it, is mapped read-only where the kernel
++  does that, so no store gets in before the protection;
+ - `PROT_NONE` (decommit, release) leaves a reservation and releases the
+   direct memory at once;
+ - an `mprotect` that makes reserved pages accessible commits them;
+diff --git a/tests/test_pw_wine_dmem.c b/tests/test_pw_wine_dmem.c
+index 14a890b..bc61daa 100644
+--- a/tests/test_pw_wine_dmem.c
++++ b/tests/test_pw_wine_dmem.c
+@@ -3,7 +3,9 @@
+  * pw_wine_dmem over a model of the console kernel. Physical direct memory is
+  * a memfd, so a mapping keeps its bytes across protection changes exactly
+  * as the console's does, and freshly allocated memory is filled with junk
+- * (the console does not promise cleared pages). The model enforces the
++ * (the console does not promise cleared pages). Where a test asks for it,
++ * the model acts as a second thread of the title the moment a range is
++ * mapped: it finds zeros there and stores something. The model enforces the
+  * kernel's rules: a reservation refuses to overlap anything, a fixed map
+  * must land on a reservation, only a mapped page can be protected, and
+  * released memory must be allocated and no longer mapped. A random workload
+@@ -25,7 +27,9 @@ static int phys_fd;
+ static unsigned state[PAGES], prot_of[PAGES];
+ static int64_t phys_of[PAGES];            /* the direct page a mapped page shows */
+ static unsigned allocated[PHYS_PAGES];
+-static unsigned fail_allocate, fail_map, fail_protect;
++static unsigned fail_allocate, fail_clear, fail_map, fail_protect;
++static uintptr_t second_thread_at;        /* stores here as soon as it is mapped */
++static unsigned second_thread_faults, refuse_read_only;
+ 
+ static unsigned page_of(uintptr_t address) { return (unsigned)((address - (uintptr_t)space) / PAGE); }
+ static int host_prot(unsigned protection)
+@@ -69,20 +73,38 @@ static int model_allocate(void *context, size_t bytes, int64_t *offset)
+     }
+     return -1;
+ }
+-static int model_map(void *context, uintptr_t address, size_t bytes, int64_t offset)
++static int model_clear(void *context, size_t bytes, int64_t offset)
++{
++    static const uint8_t zeros[PAGE];
++    (void)context;
++    if (fail_clear && !--fail_clear) return -1;
++    for (int64_t phys = offset; phys < offset + (int64_t)bytes; phys += PAGE) {
++        if (!allocated[phys / PAGE] || mapped_anywhere(phys)) return -1;
++        assert(pwrite(phys_fd, zeros, PAGE, (off_t)phys) == PAGE);
++    }
++    return 0;
++}
++static int model_map(void *context, uintptr_t address, size_t bytes, int64_t offset, unsigned *protection)
+ {
+     (void)context;
+     if (fail_map && !--fail_map) return -1;
+     for (unsigned p = page_of(address); p < page_of(address + bytes); p++)
+         if (state[p] != RESERVED || !allocated[(offset + (int64_t)(p - page_of(address)) * PAGE) / PAGE])
+             return -1;
+-    assert(mmap((void *)address, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, phys_fd,
++    assert(*protection == 1 || *protection == 3);
++    if (refuse_read_only) *protection = 3;
++    assert(mmap((void *)address, bytes, host_prot(*protection), MAP_SHARED | MAP_FIXED, phys_fd,
+                 offset) == (void *)address);
+     for (unsigned p = page_of(address), i = 0; p < page_of(address + bytes); p++, i++) {
+         state[p] = MAPPED;
+-        prot_of[p] = 3;
++        prot_of[p] = *protection;
+         phys_of[p] = offset + (int64_t)i * PAGE;
+     }
++    if (second_thread_at >= address && second_thread_at < address + bytes) {
++        for (size_t b = 0; b < bytes; b++) assert(((uint8_t *)address)[b] == 0);
++        if (*protection & 2) *(uint64_t *)second_thread_at = 0x5ec0ad;
++        else second_thread_faults++;
++    }
+     return 0;
+ }
+ static int model_protect(void *context, uintptr_t address, size_t bytes, unsigned protection)
+@@ -114,7 +136,7 @@ static int model_release(void *context, int64_t offset, size_t bytes)
+ }
+ 
+ static const PwWineDmemOps ops = {
+-    NULL, PAGE, model_reserve, model_allocate, model_map, model_protect, model_unmap, model_release,
++    NULL, PAGE, model_reserve, model_allocate, model_clear, model_map, model_protect, model_unmap, model_release,
+ };
+ static PwWineDmem dmem;
+ static PwWineDmemRun runs[RUNS];
+@@ -238,6 +260,37 @@ static void test_basics(void)
+     check_consistent();
+ }
+ 
++/* Another thread uses a page the moment it is mapped, before the commit
++ * returns: it never sees what the memory held before, and what it stores
++ * stays. A page that is to be read-only never takes a store. */
++static void test_second_thread(void)
++{
++    const size_t large = (size_t)2 << 20;
++
++    second_thread_at = at(60) + 0x440;
++    for (unsigned protection = 1; protection <= 7; protection += 2) {
++        const unsigned faults = second_thread_faults, writable = !!(protection & 2);
++        assert(pw_wine_dmem_protect(&dmem, at(60), 4 * PAGE, protection) == 0);
++        assert(*(uint64_t *)second_thread_at == (writable ? 0x5ec0ad : 0) && prot_of[60] == protection);
++        assert(second_thread_faults == faults + !writable);
++        assert(pw_wine_dmem_replace(&dmem, at(60), 4 * PAGE, 0) == 0);
++    }
++    /* A kernel that does not map read-only: the store stays, and the page
++     * has its protection when the commit returns. */
++    refuse_read_only = 1;
++    assert(pw_wine_dmem_protect(&dmem, at(60), 4 * PAGE, 1) == 0);
++    assert(*(uint64_t *)second_thread_at == 0x5ec0ad && prot_of[60] == 1);
++    assert(pw_wine_dmem_replace(&dmem, at(60), 4 * PAGE, 0) == 0);
++    refuse_read_only = 0;
++    /* A fresh mapping, and one with a 2 MiB piece of its own. */
++    second_thread_at = at(16) + large + 8;
++    assert(pw_wine_dmem_replace(&dmem, at(16), large + 4 * PAGE, 3) == 0);
++    assert(*(uint64_t *)second_thread_at == 0x5ec0ad);
++    second_thread_at = 0;
++    assert(pw_wine_dmem_replace(&dmem, at(16), 256 * PAGE, 0) == 0);
++    check_consistent();
++}
++
+ static void test_merge_and_failures(void)
+ {
+     PwWineDmemStats stats;
+@@ -255,15 +308,17 @@ static void test_merge_and_failures(void)
+     const uint64_t failures = stats.failures;
+     fail_allocate = 1;
+     assert(pw_wine_dmem_protect(&dmem, at(120), PAGE, 3) == -1 && state[120] == RESERVED);
++    fail_clear = 1;
++    assert(pw_wine_dmem_protect(&dmem, at(119), PAGE, 3) == -1 && state[119] == RESERVED);
+     fail_map = 1;
+     assert(pw_wine_dmem_replace(&dmem, at(121), PAGE, 3) == -1 && state[121] == RESERVED);
+     fail_protect = 1;
+-    assert(pw_wine_dmem_replace(&dmem, at(122), PAGE, 1) == -1 && state[122] == RESERVED);
++    assert(pw_wine_dmem_replace(&dmem, at(122), PAGE, 5) == -1 && state[122] == RESERVED);
+     fail_protect = 1;
+     assert(pw_wine_dmem_protect(&dmem, at(100), PAGE, 1) == -1);
+     check_consistent();
+     pw_wine_dmem_stats(&dmem, &stats);
+-    assert(stats.failures == failures + 4);
++    assert(stats.failures == failures + 5);
+     /* A full table refuses work that could need an entry, and still frees. */
+     assert(pw_wine_dmem_replace(&dmem, at(16), 256 * PAGE, 0) == 0);
+     dmem.run_capacity = SMALL_TABLE;
+@@ -414,6 +469,7 @@ int main(void)
+     assert(pw_wine_dmem_init(&dmem, &ops, runs, 1, 1) == -1);
+     assert(pw_wine_dmem_init(&dmem, &ops, runs, RUNS, 1) == 0);
+     test_basics();
++    test_second_thread();
+     test_merge_and_failures();
+     test_random();
+     test_remove_regions();
+@@ -423,7 +479,7 @@ int main(void)
+     assert(!straddles ||
+            (stats.peak_low_backed_bytes > 0 && stats.peak_low_backed_bytes < stats.peak_backed_bytes));
+     printf("wine dmem passed: regions, commit, protect, replace, split and merged runs, "
+-           "caller mappings, kernel failures, a full table, 20000 random operations, dropped regions and the "
++           "caller mappings, stores of a second thread, kernel failures, a full table, 20000 random operations, dropped regions and the "
+            "below-4-GiB split%s; peak %u runs, %llu KiB, %llu KiB below 4 GiB\n",
+            straddles ? "" : " (one side only)",
+            stats.peak_runs, (unsigned long long)(stats.peak_backed_bytes >> 10),
+diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
+index fc0e46d..0c2d315 100644
+--- a/tests/test_pw_wine_dmem_ps5.c
++++ b/tests/test_pw_wine_dmem_ps5.c
+@@ -3,7 +3,7 @@
+  * The console glue of pw_wine_dmem with libkernel replaced by a host model:
+  * direct memory is a memfd, a reservation is a PROT_NONE mapping that
+  * refuses to overlap, and, as on the console, execute permission is
+- * refused at map time. Checks what ntdll's calls do inside and outside the
++ * refused at map time and memory is handed out uncleared. Checks what ntdll's calls do inside and outside the
+  * regions, that a console refusing the recipe leaves every call to the
+  * host, and where the Unix-side heap takes its blocks from. Built with a
+  * 16-slot block table so the heap's lookups collide.
+@@ -29,6 +29,9 @@ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count);
+ void __wine_ps5_memory_budget(unsigned long long *total, unsigned long long *available);
+ 
+ enum { PAGE = 0x4000, LARGE_PAGE = 0x200000, PHYS_PAGES = 1024, COUNTERS = 10 };
++static int store_at_map;                  /* another thread uses a range as soon as it is mapped */
++static size_t largest_hole = (size_t)-1; /* what a mapping the kernel places can have at most */
++static int refuse_read_only, read_only_maps;
+ static int phys_fd, refuse_map, cpu_only_refused, refuse_large_alloc;
+ static unsigned large_alloc_hits, large_map_hits;
+ static unsigned char allocated[PHYS_PAGES];
+@@ -114,8 +117,12 @@ int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type,
+             continue;
+         run++;
+         if (run == count) {
++            static unsigned char junk[PAGE];
++            memset(junk, 0xa5, sizeof(junk));
+             memset(&allocated[p + 1 - count], 1, count);
+             *offset = (int64_t)(p + 1 - count) * PAGE;
++            for (unsigned q = 0; q < count; q++)
++                assert(pwrite(phys_fd, junk, PAGE, (off_t)(*offset + (int64_t)q * PAGE)) == PAGE);
+             return 0;
+         }
+     }
+@@ -128,12 +135,22 @@ int sceKernelMapDirectMemory(void **address, size_t bytes, int protection, int f
+     assert(alignment == PAGE || alignment == LARGE_PAGE);
+     if (alignment == LARGE_PAGE) large_map_hits++;
+     if (refuse_map || (protection & 4)) return (int)0x80020016;
++    if (!flags && bytes > largest_hole) return (int)0x8002000c;
+     /* A kernel that wants the GPU bits refuses CPU-only memory. */
+     if (cpu_only_refused && protection == 3) return (int)0x80020016;
+-    assert((flags == 0x10 || (flags == 0 && !*address)) && (protection == 3 || protection == 0xf2));
++    if (protection == 1 && refuse_read_only) return (int)0x80020016;
++    assert((flags == 0x10 || (flags == 0 && !*address)) &&
++           (protection == 3 || protection == 0xf2 || (protection == 1 && flags)));
++    read_only_maps += protection == 1;
+     /* Without the fixed flag the kernel chooses where (the heap's blocks). */
+-    at = mmap(*address, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | (flags ? MAP_FIXED : 0), phys_fd, offset);
++    at = mmap(*address, bytes, PROT_READ | (protection == 1 ? 0 : PROT_WRITE),
++              MAP_SHARED | (flags ? MAP_FIXED : 0), phys_fd, offset);
+     if (at == MAP_FAILED) return (int)0x8002000c;
++    /* A range at its final address is the title's at once: it is zero. */
++    if (flags) {
++        for (size_t b = 0; b < bytes; b++) assert(((unsigned char *)at)[b] == 0);
++        if (store_at_map) *(uint64_t *)((unsigned char *)at + 0x440) = 0x5ec0ad;
++    }
+     *address = at;
+     return 0;
+ }
+@@ -295,6 +312,75 @@ static void test_heap(void)
+     budget_from_pages = 0;
+ }
+ 
++/* A commit that ends read-only is mapped read-only and can be made writable;
++ * a console that refuses such maps gets read-write ones, then the protect. */
++static void test_read_only_commit(int refused)
++{
++    pid_t child = fork();
++    int status;
++
++    if (!child) {
++        uint8_t *base = space_for(8);
++        int maps;
++
++        refuse_read_only = refused;
++        assert(!sceKernelReserveVirtualRange((void **)&base, 8 * PAGE, 0x90, PAGE));
++        __wine_ps5_dmem_region(base, 8 * PAGE);
++        maps = read_only_maps;
++        assert(maps == !refused);   /* the self-check's */
++        assert(!__wine_ps5_mprotect(base, 2 * PAGE, PROT_READ) && base[0] == 0);
++        assert(read_only_maps == maps + !refused);
++        assert(!__wine_ps5_mprotect(base, PAGE, PROT_READ | PROT_WRITE));
++        base[0] = 1;
++        assert(!free_space(base, 2 * PAGE));
++        _exit(0);
++    }
++    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
++}
++
++/* What another thread stores the moment a page is mapped stays, and
++ * PW_DMEM_COMMIT_CHECK=1 says so. */
++static void test_store_during_commit(void)
++{
++    int out[2], status;
++    pid_t child;
++    char text[512] = "";
++    ssize_t got;
++
++    assert(!pipe(out));
++    child = fork();
++    if (!child) {
++        uint8_t *base = space_for(8);
++        assert(dup2(out[1], 2) == 2);
++        setenv("PW_DMEM_COMMIT_CHECK", "1", 1);
++        assert(!sceKernelReserveVirtualRange((void **)&base, 8 * PAGE, 0x90, PAGE));
++        __wine_ps5_dmem_region(base, 8 * PAGE);
++        store_at_map = 1;
++        assert(!__wine_ps5_mprotect(base + PAGE, 2 * PAGE, PROT_READ | PROT_WRITE));
++        assert(*(uint64_t *)(base + PAGE + 0x440) == 0x5ec0ad && base[PAGE] == 0);
++        store_at_map = 0;
++        /* Little room for the mapping that clears: smaller pieces. Every
++         * byte of the range is still zero (checked where it is mapped). */
++        largest_hole = PAGE;
++        assert(!__wine_ps5_mprotect(base + 3 * PAGE, 5 * PAGE, PROT_READ | PROT_WRITE));
++        /* None: the commit fails and leaks nothing. */
++        {
++            const unsigned before = used();
++            largest_hole = 0;
++            assert(!__wine_ps5_munmap(base + 3 * PAGE, 5 * PAGE) && used() == before - 5);
++            assert(__wine_ps5_mprotect(base, PAGE, PROT_READ | PROT_WRITE) == -1 && errno == ENOMEM);
++            assert(used() == before - 5);
++        }
++        _exit(0);
++    }
++    close(out[1]);
++    for (size_t used = 0; used < sizeof(text) - 1 && (got = read(out[0], text + used, sizeof(text) - 1 - used)) > 0;)
++        used += (size_t)got;
++    close(out[0]);
++    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
++    assert(strstr(text, "store during commit #1 at ") && strstr(text, ", 1 words)") && !strstr(text, "#2"));
++}
++
+ /* Neither variable set: 256 MiB of headroom, more than this 16 MiB pool,
+  * so the heap's first block is flexible memory. */
+ static void test_heap_defaults(void)
+@@ -336,6 +422,9 @@ int main(void)
+     assert(phys_fd >= 0 && !ftruncate(phys_fd, (off_t)PHYS_PAGES * PAGE));
+     test_refused();
+     test_heap_defaults();
++    test_store_during_commit();
++    test_read_only_commit(0);
++    test_read_only_commit(1);
+     setenv("WINE_PS5_HEAP_HEADROOM_MB", "4", 1);
+     setenv("WINE_PS5_HEAP_SPILL_MB", "3", 1);
+ 
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+index a8909e5..1d92002 100644
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -133,14 +133,21 @@ static void add_run(PwWineDmem *d, PwWineDmemRun run)
+ static int back(PwWineDmem *d, uintptr_t address, size_t bytes, unsigned protection)
+ {
+     const PwWineDmemOps *ops = &d->ops;
++    /* A range that is to be read-only is so from the start: a store of another
++     * thread between the map and the protect would neither fault nor be
++     * noticed (write watches make their pages read-only). */
++    unsigned mapped = (protection & READ_WRITE) == PW_WINE_DMEM_READ ? PW_WINE_DMEM_READ : READ_WRITE;
+     int64_t offset;
+ 
+     if (ops->allocate(ops->context, bytes, &offset)) goto failed;
+     d->stats.allocations++;
+-    if (ops->map(ops->context, address, bytes, offset)) goto release;
++    /* Cleared before it is mapped, not after: a thread that touches the range
++     * once it is mapped does not fault and takes no lock, and what it stored
++     * would be cleared with the rest. */
++    if (d->zero_fill && ops->clear(ops->context, bytes, offset)) goto release;
++    if (ops->map(ops->context, address, bytes, offset, &mapped)) goto release;
+     d->stats.maps++;
+-    if (d->zero_fill) memset((void *)address, 0, bytes);
+-    if (protection != READ_WRITE) {
++    if (protection != mapped) {
+         if (ops->protect(ops->context, address, bytes, protection)) {
+             (void)ops->unmap(ops->context, address, bytes);
+             (void)ops->reserve(ops->context, address, bytes);
+@@ -204,7 +211,7 @@ int pw_wine_dmem_init(PwWineDmem *d, const PwWineDmemOps *ops, PwWineDmemRun *ru
+                       uint32_t capacity, unsigned zero_fill)
+ {
+     if (!d || !ops || !runs || capacity < 2 || !ops->page || (ops->page & (ops->page - 1)) ||
+-        !ops->reserve || !ops->allocate || !ops->map || !ops->protect || !ops->unmap || !ops->release)
++        !ops->reserve || !ops->allocate || !ops->clear || !ops->map || !ops->protect || !ops->unmap || !ops->release)
+         return -1;
+     memset(d, 0, sizeof(*d));
+     d->ops = *ops;
+diff --git a/wine/ps5/pw_wine_dmem.h b/wine/ps5/pw_wine_dmem.h
+index a894c45..f7e4ace 100644
+--- a/wine/ps5/pw_wine_dmem.h
++++ b/wine/ps5/pw_wine_dmem.h
+@@ -13,7 +13,7 @@
+  * module owns address regions, each reserved up front, and backs the pages
+  * inside them with direct memory on demand. A page of a region is reserved
+  * (nothing behind it: an access faults), backed by a run of direct memory
+- * mapped read-write and then protected, or holds a mapping of the caller's
++ * cleared, mapped and then protected, or holds a mapping of the caller's
+  * (a file). Freed pages return to reserved and their direct memory is
+  * released at once.
+  *
+@@ -39,8 +39,13 @@ typedef struct PwWineDmemOps {
+     int (*reserve)(void *context, uintptr_t address, size_t bytes);
+     /* Take `bytes` of direct memory; *offset is its physical offset. */
+     int (*allocate)(void *context, size_t bytes, int64_t *offset);
+-    /* Map direct memory read-write at exactly address, over a reservation. */
+-    int (*map)(void *context, uintptr_t address, size_t bytes, int64_t offset);
++    /* Zero direct memory that is mapped nowhere, and leave it so. */
++    int (*clear)(void *context, size_t bytes, int64_t offset);
++    /* Map direct memory at exactly address, over a reservation, with
++     * *protection, which is read-only or read-write; a kernel that refuses
++     * read-only maps it read-write and says so there. From here on every
++     * thread of the title can use it. */
++    int (*map)(void *context, uintptr_t address, size_t bytes, int64_t offset, unsigned *protection);
+     /* PW_WINE_DMEM_* protection of a mapped range. */
+     int (*protect)(void *context, uintptr_t address, size_t bytes, unsigned protection);
+     /* Remove whatever is mapped or reserved there. */
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index 40ca6c3..4b71522 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -5,9 +5,10 @@
+  * ranges it reserves up front. Everything else passes straight through.
+  *
+  * The recipe is the one ps5-xash3d's heap runs on (FW 12.02): main direct
+- * memory, mapped read-write at a fixed address over a reservation, then
+- * protected with sceKernelMprotect; execute permission is refused at map
+- * time but granted by mprotect. A self-check maps, writes, protects and
++ * memory, mapped at a fixed address over a reservation, then protected with
++ * sceKernelMprotect; execute permission is refused at map time but granted
++ * by mprotect. It is cleared before that, through a mapping of its own, and
++ * mapped read-only where it is to be read-only, if the kernel does that. A self-check maps, writes, protects and
+  * frees one page before the first region is taken; if any step fails, the
+  * regions stay ordinary reservations and every call passes through. */
+ #include "pw_wine_dmem.h"
+@@ -36,6 +37,7 @@ enum {
+     KERNEL_FIXED = 0x10,
+     KERNEL_NO_OVERWRITE = 0x80,
+     MEMORY_TYPE = 0x0c,       /* as ps5-xash3d's heap */
++    CPU_READ = 0x01,
+     CPU_READ_WRITE = 0x03,
+     CPU_GPU_READ_WRITE = 0xf2,  /* what ps5-xash3d's heap maps with */
+     RUNS = 32768,
+@@ -68,6 +70,8 @@ static void slow_end(uint64_t start, const char *what, size_t bytes)
+ 
+ /* CPU read-write, unless the kernel wants the GPU bits too. */
+ static int map_protection = CPU_READ_WRITE;
++/* Read-only maps are refused, or cannot be made writable later. */
++static int read_only_refused;
+ 
+ static int reserve(void *context, uintptr_t address, size_t bytes)
+ {
+@@ -106,14 +110,88 @@ static int map_with_prot(uintptr_t address, size_t bytes, int protection, int64_
+     }
+     return rc || at != (void *)address;
+ }
+-static int map(void *context, uintptr_t address, size_t bytes, int64_t offset)
++/* A mapping of unmapped direct memory where the kernel chooses; NULL if it
++ * refuses. */
++static void *map_aside(size_t bytes, int64_t offset)
++{
++    void *at = NULL;
++    if (!sceKernelMapDirectMemory(&at, bytes, map_protection, 0, offset, PAGE)) return at;
++    if (map_protection != CPU_READ_WRITE) return NULL;
++    /* Refused CPU-only: the GPU bits, as in map(), which comes after this. */
++    at = NULL;
++    if (sceKernelMapDirectMemory(&at, bytes, CPU_GPU_READ_WRITE, 0, offset, PAGE)) return NULL;
++    map_protection = CPU_GPU_READ_WRITE;
++    return at;
++}
++/* In pieces of at most 2 MiB, so a large commit does not need page tables
++ * for all of itself twice, and smaller ones where no such hole is left. */
++static int clear(void *context, size_t bytes, int64_t offset)
++{
++    uint64_t t0 = slow_start();
++    const size_t total = bytes;
++    size_t most = LARGE_PAGE;
++    (void)context;
++    while (bytes) {
++        const size_t piece = bytes < most ? bytes : most;
++        void *at = map_aside(piece, offset);
++        if (!at) {
++            if (piece == PAGE) break;
++            most = (piece / 2 + PAGE - 1) & ~(size_t)(PAGE - 1);
++            continue;
++        }
++        memset(at, 0, piece);
++        if (sceKernelMunmap(at, piece)) break;
++        offset += (int64_t)piece;
++        bytes -= piece;
++    }
++    slow_end(t0, "clear", total);
++    return bytes != 0;
++}
++/* PW_DMEM_COMMIT_CHECK=1 (diagnostic): a cleared range that holds something
++ * right after it was mapped was written by another thread of the title at
++ * once. Before the range was cleared in front of the map, such a store was
++ * lost. With it everything is mapped read-write first, so such stores show in
++ * write-watched memory too (and the watch can miss them). */
++static int commit_check_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled == -1) {
++        const char *value = getenv("PW_DMEM_COMMIT_CHECK");
++        enabled = value && *value == '1';
++    }
++    return enabled;
++}
++static void commit_check(uintptr_t address, size_t bytes)
++{
++    static unsigned hits;
++    const volatile uint64_t *words = (const volatile uint64_t *)address;
++    const size_t count = (bytes < 0x40000 ? bytes : 0x40000) / sizeof(*words);
++    size_t found = 0, first = 0;
++
++    if (!commit_check_enabled() || hits >= 64) return;
++    for (size_t i = 0; i < count; i++)
++        if (words[i] && !found++) first = i;
++    if (found)
++        fprintf(stderr, "wine-ps5: store during commit #%u at %p (range %p +0x%zx, %zu words)\n", ++hits,
++                (void *)(address + first * sizeof(*words)), (void *)address, bytes, found);
++}
++static int map(void *context, uintptr_t address, size_t bytes, int64_t offset, unsigned *protection)
+ {
+     const size_t align = (bytes >= LARGE_PAGE &&
+                           (((uint64_t)address | (uint64_t)bytes | (uint64_t)offset) & (LARGE_PAGE - 1)) == 0)
+                          ? LARGE_PAGE : PAGE;
+     uint64_t t0 = slow_start();
+-    int rc;
++    int rc, read_only = 0;
+     (void)context;
++    if (*protection == PW_WINE_DMEM_READ && map_protection == CPU_READ_WRITE && !read_only_refused &&
++        !commit_check_enabled()) {
++        rc = map_with_prot(address, bytes, CPU_READ, offset, align);
++        slow_end(t0, "map", bytes);
++        if (!rc) return 0;
++        read_only = 1;
++        t0 = slow_start();
++    }
++    *protection = PW_WINE_DMEM_READ | PW_WINE_DMEM_WRITE;
+     rc = map_with_prot(address, bytes, map_protection, offset, align);
+     slow_end(t0, "map", bytes);
+     if (rc && map_protection == CPU_READ_WRITE) {
+@@ -121,6 +199,9 @@ static int map(void *context, uintptr_t address, size_t bytes, int64_t offset)
+         rc = map_with_prot(address, bytes, CPU_GPU_READ_WRITE, offset, align);
+         if (!rc) map_protection = CPU_GPU_READ_WRITE;
+     }
++    /* (not refused when the kernel had no room for the other map either) */
++    if (!rc && read_only) read_only_refused = 1;
++    if (!rc) commit_check(address, bytes);
+     return rc;
+ }
+ static int protect(void *context, uintptr_t address, size_t bytes, unsigned protection)
+@@ -151,7 +232,7 @@ static int release(void *context, int64_t offset, size_t bytes)
+     return rc;
+ }
+ 
+-static const PwWineDmemOps ops = { NULL, PAGE, reserve, allocate, map, protect, unmap, release };
++static const PwWineDmemOps ops = { NULL, PAGE, reserve, allocate, clear, map, protect, unmap, release };
+ static PwWineDmem dmem;
+ static PwWineDmemRun runs[RUNS];
+ /* 0 before the self-check, 1 in use, -1 refused: every call passes. */
+@@ -163,6 +244,18 @@ static size_t page_span(const void *address, size_t bytes)
+     return (((uintptr_t)address + bytes + PAGE - 1) & ~(uintptr_t)(PAGE - 1)) - page_down(address);
+ }
+ 
++/* A page committed read-only, then made writable, as under a write watch. */
++static int read_only_page(uintptr_t address)
++{
++    volatile uint8_t *bytes = (volatile uint8_t *)address;
++
++    if (pw_wine_dmem_replace(&dmem, address, PAGE, PW_WINE_DMEM_READ) || bytes[0] ||
++        pw_wine_dmem_protect(&dmem, address, PAGE, PW_WINE_DMEM_READ | PW_WINE_DMEM_WRITE))
++        return 0;
++    bytes[0] = 0x5a;
++    return bytes[0] == 0x5a;
++}
++
+ /* One page through every step, inside the first region, before any use. */
+ static int self_check(uintptr_t address)
+ {
+@@ -176,6 +269,10 @@ static int self_check(uintptr_t address)
+              bytes[0] == 0x5a && bytes[PAGE - 1] == 0xa5 &&
+              !pw_wine_dmem_protect(&dmem, address, PAGE, PW_WINE_DMEM_READ | PW_WINE_DMEM_WRITE);
+     }
++    if (ok && !read_only_page(address)) {
++        read_only_refused = 1;
++        ok = read_only_page(address);
++    }
+     return !pw_wine_dmem_replace(&dmem, address, PAGE, 0) && ok;
+ }
+ 
