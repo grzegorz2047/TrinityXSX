@@ -7,6 +7,15 @@ You start TrinityXSX and, instead of the game library, you land back on the PS5 
 - a Windows PC on the **same Wi-Fi or network** as your PS5;
 - **FileZilla**, a free program for copying files between the PC and the PS5 (step 2 shows how to get it).
 
+> **Did a notification say why?**
+> Newer TrinityXSX versions show a notification on the PS5 when they can't start, and leave a file that explains the problem and what to do:
+>
+> ```
+> /data/homebrew/PPSA83601/TRINITYXSX-PROBLEM.txt
+> ```
+>
+> Copy it to your PC (step 2 shows how) and open it with Notepad. Its "What to try" list is usually all you need. If it doesn't help, send this file together with the logs (step 4).
+
 ---
 
 ## Step 1: Try the four most common fixes
@@ -89,6 +98,7 @@ Now the **right** side of FileZilla shows the files on your **PS5**, and the **l
 3. Drag these from the **right** side to the **left** side:
    - `startup.log`
    - `wineserver-startup.log` (if you don't see it, that's fine)
+   - `TRINITYXSX-PROBLEM.txt` (if it is there)
    - the whole **`logs`** folder
 4. On your PC, select the files and the folder, right-click and choose **Send to → Compressed (zipped) folder**. Keep this zip for step 4.
 

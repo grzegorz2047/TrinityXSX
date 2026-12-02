@@ -12,7 +12,12 @@ import tarfile
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+from standalone.native.build_launcher import content_version
 from standalone.stage import TITLE_ID
+
+# TrinityXSX's own sources built into the runner: plain-language startup failures, shared with
+# eboot.bin (patches/prospero-win/0026 calls them)
+TRINITYXSX_NATIVE = Path(__file__).resolve().parent
 
 
 SOURCE_REVISION = "404cac6ebbb236d2486d2796fd28b9bd39f2caa6"
@@ -217,13 +222,17 @@ def build(
             extra = ("-include", source / "native/ps5log/ps5log_ps5_net.h") if name.endswith("/ps5log.c") else ()
             run(
                 clang, *compile_flags, "-std=c11", *extra,
-                "-I", source / "include", "-I", source / "src", "-I", source / "native",
+                "-I", source / "include", "-I", source / "src", "-I", source / "native", "-I", TRINITYXSX_NATIVE,
                 f'-DPW_TITLE_ID="{TITLE_ID}"', '-DPW_FIXED_PROFILE="trinityxsx-library"',
                 f'-DPW_WINE64_ROOT_DATA="{DATA_ROOT}"', f'-DPW_WINE64_ROOT_SANDBOX="{DATA_ROOT}"',
                 f'-DPW_BUILD_ID="{SOURCE_REVISION}-trinityxsx"',
                 "-c", source / name, "-o", obj,
             )
             objects.append(obj)
+        problem = scratch / "trinityxsx_problem.o"
+        run(clang, *compile_flags, "-std=c11", f'-DTRINITYXSX_VERSION="{content_version()}"',
+            "-c", TRINITYXSX_NATIVE / "trinityxsx_problem.c", "-o", problem)
+        objects.append(problem)
 
         pie = scratch / "runner-pie.elf"
         elf = scratch / "runner-sce.elf"

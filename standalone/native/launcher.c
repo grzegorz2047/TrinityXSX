@@ -22,6 +22,8 @@ int sceSystemServiceLoadExec(const char *path, char *const arguments[]);
 int trinityxsx_prepare_storage(const char *source, const char *parent, const char *root, const char **step);
 int trinityxsx_sync_runtime(const char *source, const char *root, const char **step);
 
+#include "trinityxsx_problem.h"
+
 static int library_ready(const char *index)
 {
     int fd = open(index, O_RDONLY | O_NOFOLLOW);
@@ -48,6 +50,15 @@ static void boot_log(const char *stage, int status)
     }
     fputs(line, stderr);
 }
+
+static int storage_root_exists(void)
+{
+    /* the same check prefix_seed.c makes: a real folder, not a link */
+    int fd = open(STORAGE_ROOT, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+}
 #endif
 
 /* Keep the target pointers in the PS5 linker's read-only relocation section. */
@@ -55,6 +66,18 @@ static void boot_log(const char *stage, int status)
 __attribute__((used))
 #endif
 static const char *const targets[] = { "/app0/runtime/pw_runner.bin", "exit" };
+
+#ifdef TRINITYXSX_WITH_SEED
+/* A startup failure the user should hear about: log it, show a PS5 notification and leave
+ * TRINITYXSX-PROBLEM.txt explaining it (when the storage folder exists), then go home. */
+static int fail_to_home(const char *stage, int code)
+{
+    boot_log(stage, code);
+    (void)trinityxsx_problem_report(storage_root_exists() ? STORAGE_ROOT : NULL, stage, code);
+    (void)sceSystemServiceLoadExec(targets[1], NULL);
+    return 1;
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -92,19 +115,17 @@ int main(int argc, char **argv)
 
 #ifdef TRINITYXSX_WITH_SEED
     if (target_arguments) {
+        /* Make the storage folder first, so that even a failure below has a startup.log (and a
+         * problem file) to explain it; prepare_storage reports why when this does not work. */
+        (void)mkdir(STORAGE_PARENT, 0777);
+        (void)mkdir(STORAGE_ROOT, 0777);
         boot_log("storage-start", (int)getuid());
         if (!library_ready(STORAGE_ROOT PROFILE_INDEX) || !library_ready(STORAGE_ROOT LIBRARY_EXE)) {
             const char *failed_step = "storage-seed";
-            if (trinityxsx_prepare_storage(SEED_ROOT, STORAGE_PARENT, STORAGE_ROOT, &failed_step) != 0) {
-                boot_log(failed_step, errno);
-                (void)sceSystemServiceLoadExec(targets[1], NULL);
-                return 1;
-            }
-            if (!library_ready(STORAGE_ROOT PROFILE_INDEX) || !library_ready(STORAGE_ROOT LIBRARY_EXE)) {
-                boot_log("library-incomplete", errno);
-                (void)sceSystemServiceLoadExec(targets[1], NULL);
-                return 1;
-            }
+            if (trinityxsx_prepare_storage(SEED_ROOT, STORAGE_PARENT, STORAGE_ROOT, &failed_step) != 0)
+                return fail_to_home(failed_step, errno);
+            if (!library_ready(STORAGE_ROOT PROFILE_INDEX) || !library_ready(STORAGE_ROOT LIBRARY_EXE))
+                return fail_to_home("library-incomplete", errno);
         } else {
             const char *failed_step = "runtime-sync";
             int synced = trinityxsx_sync_runtime(SEED_ROOT, STORAGE_ROOT, &failed_step);
@@ -126,6 +147,7 @@ int main(int argc, char **argv)
 
     int result = sceSystemServiceLoadExec(target, target_arguments);
 #ifdef TRINITYXSX_WITH_SEED
+    if (target_arguments) return fail_to_home("load-exec-returned", result);
     boot_log("load-exec-returned", result);
 #endif
     fprintf(stderr, "TrinityXSX: could not load %s (0x%08x)\n", target, (unsigned int)result);

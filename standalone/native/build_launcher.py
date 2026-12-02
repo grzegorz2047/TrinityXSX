@@ -10,6 +10,17 @@ from tempfile import TemporaryDirectory
 
 
 NATIVE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = NATIVE_DIR.parent.parent
+
+
+def content_version() -> str:
+    """The app's contentVersion (sce_sys/param.json), named in TRINITYXSX-PROBLEM.txt."""
+    import json
+
+    version = json.loads((REPO_ROOT / "sce_sys/param.json").read_text(encoding="utf-8-sig"))["contentVersion"]
+    if not all(c.isdigit() or c == "." for c in version):
+        raise ValueError(f"unexpected contentVersion {version!r}")
+    return version
 APP_STUBS = ("libkernel.so", "libSceLibcInternal.so", "libSceSystemService.so")
 
 
@@ -54,6 +65,7 @@ def build_launcher(
         crt = scratch / "crt0.o"
         entry = scratch / "launcher.o"
         seed = scratch / "prefix_seed.o"
+        problem = scratch / "trinityxsx_problem.o"
         pie = scratch / "launcher-pie.elf"
         elf = scratch / "launcher-sce.elf"
         pending = scratch / "eboot.bin"
@@ -66,7 +78,13 @@ def build_launcher(
                 [clang, *flags, "-std=c11", "-c", NATIVE_DIR / "prefix_seed.c", "-o", seed],
                 check=True,
             )
-            objects.append(seed)
+            # startup failures explained to the user (notification + TRINITYXSX-PROBLEM.txt)
+            subprocess.run(
+                [clang, *flags, "-std=c11", f'-DTRINITYXSX_VERSION="{content_version()}"',
+                 "-c", NATIVE_DIR / "trinityxsx_problem.c", "-o", problem],
+                check=True,
+            )
+            objects += [seed, problem]
 
         subprocess.run(
             [clang, *flags, "-std=c11", "-c", NATIVE_DIR / "crt0.c", "-o", crt],

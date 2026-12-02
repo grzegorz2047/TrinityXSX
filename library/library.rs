@@ -1395,6 +1395,22 @@ pub fn storage_root_dir() -> PathBuf {
     launcher::data_root()
 }
 
+/// The plain-language explanation the launcher or the runner leaves when TrinityXSX could not start
+/// (`standalone/native/trinityxsx_problem.c`, docs/TROUBLESHOOTING.md).
+pub const STARTUP_PROBLEM_FILE: &str = "TRINITYXSX-PROBLEM.txt";
+
+/// Left in the storage root when the library window opens. The runner removes it at its start and
+/// checks it when Wine ends: a library that opened its window and was closed quickly by the user
+/// is not reported as Wine failing to start (prospero-win patch 0026).
+pub const LIBRARY_WINDOW_FLAG: &str = "library-window.flag";
+
+/// The library window is open: remove the startup problem file in `root`, since the problem it
+/// described is gone, and leave the window flag. Returns whether there was a problem file.
+pub fn clear_startup_problem(root: &Path) -> bool {
+    let _ = fs::write(root.join(LIBRARY_WINDOW_FLAG), b"1\n");
+    fs::remove_file(root.join(STARTUP_PROBLEM_FILE)).is_ok()
+}
+
 /// Request a clean TrinityXSX relaunch from `launcher.c` when `xcl-library.exe` exits.
 pub fn request_app_restart() -> io::Result<()> {
     let root = storage_root_dir();
@@ -3212,5 +3228,21 @@ mod tests {
         bad.set_pc_executable("PC.MultiExe", Some("missing.exe"));
         assert_eq!(resolve_game_executable(&game, &bad), default_exe);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_problem_file_is_removed_once_the_library_runs() {
+        let root = std::env::temp_dir().join(format!("txsx_problem_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(STARTUP_PROBLEM_FILE), "TrinityXSX could not start").unwrap();
+        fs::write(root.join("startup.log"), "kept").unwrap();
+        assert!(clear_startup_problem(&root));
+        assert!(!root.join(STARTUP_PROBLEM_FILE).exists());
+        // the runner then knows the window opened (a quick close is not a failed start)
+        assert!(root.join(LIBRARY_WINDOW_FLAG).exists());
+        // the logs stay; nothing to remove the second time
+        assert!(root.join("startup.log").exists());
+        assert!(!clear_startup_problem(&root));
+        let _ = fs::remove_dir_all(&root);
     }
 }

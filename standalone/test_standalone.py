@@ -174,6 +174,143 @@ class StandaloneTests(unittest.TestCase):
             self.assertEqual(eboot_mode, 0o755)
             self.assertEqual(param_mode, 0o644)
 
+    def test_native_problem_report_explains_failures_in_plain_language(self):
+        cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available on host")
+        native_dir = Path(__file__).with_name("native")
+        root = self.root / "storage"
+        root.mkdir()
+        harness = self.root / "test_problem.c"
+        binary = self.root / ("test_problem.exe" if os.name == "nt" else "test_problem")
+        harness.write_text(
+            r"""
+            #include <assert.h>
+            #include <errno.h>
+            #include <stdio.h>
+            #include <string.h>
+            #include "trinityxsx_problem.h"
+            extern char trinityxsx_problem_last_notice[1024];
+
+            static int has(const char *text, const char *part) { return strstr(text, part) != NULL; }
+
+            int main(int argc, char **argv) {
+                (void)argc;
+                static char buf[4096];
+                struct trinityxsx_problem p;
+                const char *stages[] = { "storage-root-mkdir", "storage-prefix-copy", "library-incomplete",
+                    "load-exec-returned", "elevation-failed", "library-unavailable", "wine-start-failed",
+                    "wine-exit-early", "something-new" };
+                for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
+                    trinityxsx_problem_lookup(stages[i], 0, &p);
+                    assert(p.notice && p.what && p.why && p.steps && p.steps[0] == '1');
+                    assert(strlen(p.notice) < 120);
+                    assert(trinityxsx_problem_format(stages[i], 7, "01.002.021", buf, sizeof(buf)) > 0);
+                    assert(has(buf, "What to try:\n1. "));
+                    assert(has(buf, "TROUBLESHOOTING.md"));
+                    assert(has(buf, "stage="));
+                    assert(has(buf, "version=01.002.021"));
+                }
+                /* the error decides the explanation */
+                trinityxsx_problem_lookup("storage-prefix-copy", ENOSPC, &p);
+                assert(has(p.notice, "free space"));
+                /* a user's real case: EPERM while copying, then library-incomplete on every start */
+                trinityxsx_problem_lookup("storage-prefix-copy", EPERM, &p);
+                assert(has(p.notice, "777") && has(p.steps, "File permissions"));
+                trinityxsx_problem_lookup("library-incomplete", ENOENT, &p);
+                assert(has(p.steps, "prefix-old") && has(p.steps, "777"));
+                trinityxsx_problem_lookup("elevation-failed", 61, &p);
+                assert(has(p.notice, "9021"));
+                trinityxsx_problem_lookup("elevation-failed", 54, &p);
+                assert(has(p.notice, "firmware"));
+                assert(trinityxsx_problem_format("x", 1, NULL, buf, 16) == -1);
+
+                /* the first report writes the file and names it in the notification ... */
+                assert(trinityxsx_problem_report(argv[1], "elevation-failed", 54) == 1);
+                assert(has(trinityxsx_problem_last_notice, "Lapy"));
+                assert(has(trinityxsx_problem_last_notice, "TRINITYXSX-PROBLEM.txt"));
+                char path[512];
+                snprintf(path, sizeof(path), "%s/TRINITYXSX-PROBLEM.txt", argv[1]);
+                FILE *f = fopen(path, "rb");
+                assert(f);
+                size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+                buf[n] = 0;
+                fclose(f);
+                assert(has(buf, "Lapy could not give TrinityXSX the access"));
+                assert(has(buf, "stage=elevation-failed code=54"));
+                /* ... and a later effect of the same failure does not replace it */
+                strcpy(trinityxsx_problem_last_notice, "unchanged");
+                assert(trinityxsx_problem_report(argv[1], "wine-exit-early", 0) == 0);
+                assert(strcmp(trinityxsx_problem_last_notice, "unchanged") == 0);
+                f = fopen(path, "rb");
+                n = fread(buf, 1, sizeof(buf) - 1, f);
+                buf[n] = 0;
+                fclose(f);
+                assert(has(buf, "stage=elevation-failed"));
+                puts("problem ok");
+                return 0;
+            }
+            """,
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-DTRINITYXSX_PROBLEM_HOST", "-O2", "-Wall", "-Wextra",
+             "-Werror", f"-I{native_dir}", str(harness), str(native_dir / "trinityxsx_problem.c"), "-o", str(binary)],
+            check=True,
+        )
+        out = subprocess.run([str(binary), str(root)], capture_output=True, text=True, check=True)
+        self.assertIn("problem ok", out.stdout)
+        self.assertFalse(list(root.glob("*.tmp")))
+
+        # without a writable folder: the notification only, no file
+        no_file = self.root / "no-file.c"
+        no_file.write_text(
+            r"""
+            #include <assert.h>
+            #include <string.h>
+            #include "trinityxsx_problem.h"
+            extern char trinityxsx_problem_last_notice[1024];
+            int main(void) {
+                assert(trinityxsx_problem_report(NULL, "storage-root-mkdir", 13) == 0);
+                assert(strstr(trinityxsx_problem_last_notice, "jailbreak") != NULL);
+                assert(strstr(trinityxsx_problem_last_notice, "TRINITYXSX-PROBLEM.txt") == NULL);
+                return 0;
+            }
+            """,
+            encoding="utf-8",
+        )
+        binary2 = self.root / ("no_file.exe" if os.name == "nt" else "no_file")
+        subprocess.run(
+            [cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-DTRINITYXSX_PROBLEM_HOST", "-O2", "-Wall", "-Wextra",
+             "-Werror", f"-I{native_dir}", str(no_file), str(native_dir / "trinityxsx_problem.c"), "-o", str(binary2)],
+            check=True,
+        )
+        subprocess.run([str(binary2)], check=True)
+
+    def test_native_launcher_with_seed_and_problem_report_builds(self):
+        # eboot.bin's own build needs the PS5 SDK; this checks the same sources compile and link
+        # together on a POSIX host (it cannot run: the storage path is the PS5's).
+        if os.name != "posix":
+            self.skipTest("POSIX C11 host build of launcher.c runs on Linux/CI")
+        cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available on host")
+        native_dir = Path(__file__).with_name("native")
+        stubs = self.root / "ps5_stubs.c"
+        stubs.write_text(
+            "#include <stddef.h>\n"
+            "int sceSystemServiceLoadExec(const char *p, char *const a[]) { (void)p; (void)a; return -1; }\n"
+            "int sceKernelSendNotificationRequest(int d, void *r, size_t s, int b) { (void)d; (void)r; (void)s; (void)b; return 0; }\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-D_DEFAULT_SOURCE", "-DTRINITYXSX_WITH_SEED",
+             '-DTRINITYXSX_VERSION="01.000.000"', "-O2", "-Wall", "-Wextra", "-Werror", f"-I{native_dir}",
+             str(native_dir / "launcher.c"), str(native_dir / "prefix_seed.c"),
+             str(native_dir / "trinityxsx_problem.c"), str(stubs), "-o", str(self.root / "launcher_seed")],
+            check=True,
+        )
+
     def test_native_prefix_seed_sync_runtime_updates_binaries_and_keeps_user_data(self):
         if os.name != "posix":
             self.skipTest("POSIX C11 host test for prefix_seed.c runs on Linux/CI")
