@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:16:15 +0100
+Subject: [PATCH] D3D12.X: keep the level pages of a texture the GPU writes
+
+With lazy level pages (Tier 1 under Wine, the PS5 default), a sampled
+texture the title fills with a GPU copy lost every page right after it got
+them. `capture_gpu_write` maps all its levels when the copy is recorded
+(`map_levels(None)`), but the texture is still pending its first upload,
+and the upload at the copy's submit runs before the write is published:
+it found the title's memory under the texture all zeros and gave every
+level back (`map_levels_from_memory` -> `unmap_levels`). The copy then
+went to tiles without memory. On the PS5 those read and write the
+driver's one shared 2 MiB zero block, so every such texture showed
+whatever was copied there last. A retail title's menu background (a
+1024x1024x6 cube) and its logo showed another texture's texels instead.
+With XCL_VRAM_PAGES_TIER1=0 they had committed memory and were right.
+
+A texture whose levels were all mapped for a GPU, PC-API or view write
+(`map_levels(None)`) now keeps its pages: its texels are not in the
+title's memory, so zeros there say nothing about them.
+
+Test: a_gpu_written_texture_keeps_its_level_pages_over_zero_memory (2D and
+cube; fails without the fix: 0 of 4 tiles mapped after the refresh).
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+---
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 87 +++++++++++++++++++++
+ crates/xcl/src/hle/d3d12x/vram.rs           | 30 ++++++-
+ 2 files changed, 115 insertions(+), 2 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index 9e6fa4cc..15add056 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -7672,6 +7672,93 @@ pub(super) mod tests {
+         }
+     }
+ 
++    /// Real GPU, `vram::level_pages`: a placed texture the title fills with a GPU copy (a 2D one
++    /// and a cube) keeps the pages of all its levels. The title's memory under it stays zeros,
++    /// and the upload of the new texture runs before its GPU write is published: it must not give
++    /// back the pages `capture_gpu_write` gave it, or the copy goes to tiles without memory (on
++    /// the PS5's Tier 1 the driver's shared zero block, which a retail title's menu background then
++    /// sampled as another texture's texels).
++    #[test]
++    fn a_gpu_written_texture_keeps_its_level_pages_over_zero_memory() {
++        let _vram_guard = super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
++        use windows::Win32::Graphics::Dxgi::*;
++        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
++        const NAME: &str = "a_gpu_written_texture_keeps_its_level_pages_over_zero_memory";
++        unsafe {
++            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
++            let Ok(adapter) = factory.EnumAdapters1(0) else { return println!("SKIPPED {NAME}: no adapter") };
++            if adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) {
++                return println!("SKIPPED {NAME}: software adapter");
++            }
++            let mut dev: Option<ID3D12Device> = None;
++            let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut dev);
++            let Some(dev) = dev else { return println!("SKIPPED {NAME}: no D3D12 device") };
++            let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
++            if dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut opts as *mut _ as *mut c_void, std::mem::size_of_val(&opts) as u32).is_err()
++                || opts.ResourceHeapTier.0 < 2
++                || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
++            {
++                return println!("SKIPPED {NAME}: tiled tier < 2");
++            }
++            super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
++            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
++            let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
++            // lazy level pages while this test runs (its placement, GPU write and refresh), and back
++            // to what they were after it, also when an assertion fails
++            struct Reset(bool);
++            impl Drop for Reset {
++                fn drop(&mut self) {
++                    super::super::vram::LEVEL_PAGES_FOR_TEST.store(self.0, Ordering::SeqCst);
++                }
++            }
++            let _reset = Reset(super::super::vram::LEVEL_PAGES_FOR_TEST.swap(true, Ordering::SeqCst));
++            // 256x256 RGBA8: one slice, and six (a cube's faces, one group of pages for all)
++            for (what, d) in [("2D", console_desc(3, 256, 256, 1, 1, 28, 0x109)), ("cube", console_desc(3, 256, 256, 6, 1, 28, 0x109))] {
++                let size = xg::Texture::new(&d).unwrap().size() as usize;
++                // the title's memory under it: all zeros (the GPU copy fills the texture)
++                let at = VirtualAlloc(std::ptr::null(), size.next_multiple_of(0x1_0000), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
++                assert_ne!(at, 0);
++                let mut p = std::ptr::null_mut();
++                let hr = super::super::device_x::create_placed_resource_x(dev.as_raw(), at as u64, d.as_ptr(), D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), riid, &mut p);
++                if hr < 0 || p.is_null() {
++                    VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
++                    panic!("{what}: CreatePlacedResourceX failed: {hr:#x}");
++                }
++                let tex = ID3D12Resource::from_raw(p);
++                let key = tex.as_raw() as usize;
++                if !super::super::vram::has_lazy_levels(key) {
++                    drop(tex);
++                    VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
++                    println!("SKIPPED {NAME}: this adapter's {what} texture was not placed with lazy levels");
++                    continue;
++                }
++                let mut all = 0u32;
++                dev.GetResourceTiling(&tex, Some(&mut all), None, None, None, 0, std::ptr::null_mut());
++                // the title records its copy into it: all of it gets pages before the copy runs
++                let write = capture_gpu_write(key, ALL);
++                let before = super::super::vram::mapped_level_tiles(key);
++                // the new texture's upload at the submit of that copy finds its memory all zeros
++                refresh(queue.as_raw());
++                let (after, unmapped) = (super::super::vram::mapped_level_tiles(key), super::super::vram::has_unmapped_levels(key));
++                // publish the write and let the texture, its pages and its memory go before
++                // checking, so a failure leaves no pending write, texture or page to the tests
++                // after it (one placed at this address again would alias the idle pages)
++                if let Some(write) = write {
++                    publish_gpu_writes(WriterQueueId { raw: queue.as_raw() as usize, generation: 1 }, &[write]);
++                }
++                drop(tex);
++                super::super::vram::sweep_idle_pages_for_test(dev.as_raw() as usize);
++                VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
++                assert!(all > 0, "{what}: tiles");
++                assert_eq!(before, Some(all as u64), "{what}: pages before the GPU write");
++                assert_eq!(after, Some(all as u64), "{what}: a texture the GPU writes keeps its pages over zero memory");
++                assert!(!unmapped, "{what}: no level without pages");
++            }
++        }
++    }
++
+     /// `read_committed` copies committed pages and leaves uncommitted gaps zeroed, including
+     /// unaligned start/end offsets.
+     #[test]
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 7d9cd4a1..24986c45 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -2547,6 +2547,10 @@ struct Levels {
+     group_tiles: Vec<(Vec<usize>, Vec<(usize, usize)>)>,
+     /// the texture's levels (the last group's go up to here)
+     mips: u32,
++    /// The GPU writes the texture (`map_levels` of all of it, before a GPU write): its texels are
++    /// not in the title's memory, so no level gives its pages back when that memory reads as
++    /// zeros (`unmap_levels`).
++    gpu_written: bool,
+ }
+ 
+ impl Levels {
+@@ -2568,7 +2572,7 @@ impl Levels {
+             next = g.1.checked_add(g.2)?;
+         }
+         let group_tiles = vec![(Vec::new(), Vec::new()); groups.len()];
+-        (next == total && !groups.is_empty()).then_some(Levels { groups, group_tiles, mips })
++        (next == total && !groups.is_empty()).then_some(Levels { groups, group_tiles, mips, gpu_written: false })
+     }
+ 
+     /// Whole-resource lazy residency as a single group covering all `total` tiles and `0..mips`:
+@@ -2578,6 +2582,7 @@ impl Levels {
+             groups: vec![(0, 0, total, false)],
+             group_tiles: vec![(Vec::new(), Vec::new())],
+             mips,
++            gpu_written: false,
+         })
+     }
+ 
+@@ -5248,6 +5253,17 @@ pub(super) fn mapping_value_for_test(dev: usize) -> u64 {
+     g.get(&dev).and_then(|p| p.as_ref()).map_or(0, |p| p.value)
+ }
+ 
++/// Let the pages no resource on `dev` uses go now instead of after `IDLE` (their tiles still cool
++/// before reuse): a test that frees the title memory under its textures leaves no idle pages at
++/// addresses a later test's allocation may get (`aliases_existing_pages` would count them).
++#[cfg(test)]
++pub(super) fn sweep_idle_pages_for_test(dev: usize) {
++    let mut g = PAGES.lock().unwrap();
++    if let Some(p) = g.get_mut(&dev).and_then(|p| p.as_mut()) {
++        sweep_idle_before(&mut p.idle, &mut p.pages, &mut p.extra_pages, &mut p.pool.cooling, std::time::Instant::now());
++    }
++}
++
+ /// The page mapping value `queue` was last made to wait for on `dev` (`before_execute`).
+ #[cfg(test)]
+ pub(super) fn waited_for_test(dev: usize, queue: usize) -> u64 {
+@@ -5556,7 +5572,13 @@ pub(super) unsafe fn map_levels(res: &ID3D12Resource, levels: Option<&[u32]>) ->
+     let mut g = PAGES.lock().unwrap();
+     for (&dev_key, pages) in g.iter_mut() {
+         let Some(pages) = pages.as_mut() else { continue };
+-        let Some(t) = pages.targets.get(&key) else { continue };
++        let Some(t) = pages.targets.get_mut(&key) else { continue };
++        if levels.is_none() {
++            // (all of it before a GPU write: what the GPU writes is not in the title's memory)
++            if let Some(lv) = t.levels.as_mut() {
++                lv.gpu_written = true;
++            }
++        }
+         let Some(lv) = t.levels.as_ref().filter(|_| t.mapped) else { return Vec::new() };
+         let mut wanted: Vec<usize> = match levels {
+             Some(l) => l.iter().map(|&x| lv.group_of(x)).collect(),
+@@ -5615,6 +5637,10 @@ pub(super) unsafe fn unmap_levels(res: &ID3D12Resource, zero: &[u32]) -> u64 {
+     for pages in g.values_mut().flatten() {
+         let Some(t) = pages.targets.get_mut(&key) else { continue };
+         let Some(lv) = t.levels.as_mut().filter(|_| t.mapped) else { return 0 };
++        if lv.gpu_written {
++            // (its texels are the GPU's: zeros in the title's memory say nothing about them)
++            return 0;
++        }
+         let mut ranges = Vec::new();
+         let (mut gone, mut gone_extra) = (Vec::new(), Vec::new());
+         for k in 0..lv.groups.len() {
