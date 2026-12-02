@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 07:18:38 +0100
+Subject: [PATCH] D3D12.X: two-pass mesh draws use the vertex shader by default
+ on the PS5
+
+A run on the PS5 went past the draws that hung the GPU in every earlier run
+with the mesh form: the same three draws of 92 groups finished and the
+picture was right. XCL_TWO_PASS_DRAW=mesh or vertices picks one anywhere;
+every other adapter keeps the mesh shader.
+
+The form is chosen from the device a pipeline is made on, not from the
+process-wide adapter name: a launch's preparation replays the recorded
+mesh pipelines on a device of its own before that name is known, and
+would have built, and kept for the whole run, the mesh form.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/gpu/recomp/pso.rs           | 55 ++++++++++++++--------
+ crates/xcl/src/hle/d3d12x/real.rs          | 41 +++++++++++++++-
+ crates/xcl/tests/gpu_two_pass_cache_e2e.rs |  5 +-
+ 3 files changed, 77 insertions(+), 24 deletions(-)
+
+diff --git a/crates/xcl/src/gpu/recomp/pso.rs b/crates/xcl/src/gpu/recomp/pso.rs
+index b3c12ab5..599a70a8 100644
+--- a/crates/xcl/src/gpu/recomp/pso.rs
++++ b/crates/xcl/src/gpu/recomp/pso.rs
+@@ -1453,25 +1453,39 @@ pub enum TwoPassDraw {
+ }
+ 
+ impl TwoPassDraw {
+-    pub fn from_env(v: Option<&str>) -> TwoPassDraw {
+-        match v.map(str::trim) {
++    /// `XCL_TWO_PASS_DRAW` as `env` has it; unset or anything else: vertices on the PS5 only.
++    fn chosen(env: Option<&str>, ps5: bool) -> TwoPassDraw {
++        match env.map(str::trim) {
+             Some("vertices") => TwoPassDraw::Vertices,
++            Some("mesh") => TwoPassDraw::Mesh,
++            _ if ps5 => TwoPassDraw::Vertices,
+             _ => TwoPassDraw::Mesh,
+         }
+     }
+ }
+ 
+-/// `XCL_TWO_PASS_DRAW=vertices`: the second pass of a console mesh shader is a vertex shader
+-/// (read once). On the PS5's RADV every mesh output that is not empty hangs the GPU.
+-pub fn two_pass_draw() -> TwoPassDraw {
+-    static DRAW: std::sync::OnceLock<TwoPassDraw> = std::sync::OnceLock::new();
+-    *DRAW.get_or_init(|| {
+-        let draw = TwoPassDraw::from_env(std::env::var("XCL_TWO_PASS_DRAW").ok().as_deref());
+-        if draw == TwoPassDraw::Vertices {
+-            crate::xlog_info!("Recompiler: two-pass mesh pipelines draw with a vertex shader (XCL_TWO_PASS_DRAW=vertices)");
+-        }
+-        draw
+-    })
++/// What the second pass of a console mesh shader is: a mesh shader, or a vertex shader on the
++/// PS5 (`ps5`: the device the pipeline is made on is the PS5's), whose RADV hangs the GPU on every
++/// mesh output that is not empty. `XCL_TWO_PASS_DRAW=mesh` or `=vertices` picks one anywhere.
++pub fn two_pass_draw(ps5: bool) -> TwoPassDraw {
++    static SAID: std::sync::Once = std::sync::Once::new();
++    let draw = TwoPassDraw::chosen(std::env::var("XCL_TWO_PASS_DRAW").ok().as_deref(), ps5);
++    if draw == TwoPassDraw::Vertices || ps5 {
++        SAID.call_once(|| {
++            let with = if draw == TwoPassDraw::Vertices { "vertex" } else { "mesh" };
++            crate::xlog_info!("Recompiler: two-pass mesh pipelines draw with a {with} shader (XCL_TWO_PASS_DRAW=mesh or vertices picks one)");
++        });
++    }
++    draw
++}
++
++#[cfg(test)]
++#[test]
++fn two_pass_draws_use_a_vertex_shader_on_the_ps5_unless_told_otherwise() {
++    use TwoPassDraw::{Mesh, Vertices};
++    for (env, pc, ps5) in [(None, Mesh, Vertices), (Some("mesh"), Mesh, Mesh), (Some(" vertices "), Vertices, Vertices), (Some("1"), Mesh, Vertices)] {
++        assert_eq!((TwoPassDraw::chosen(env, false), TwoPassDraw::chosen(env, true)), (pc, ps5), "{env:?}");
++    }
+ }
+ 
+ fn finish_two_pass_compiled(cs: Compiled, record: super::MsInterface, ps: Option<&[u8]>, draw: TwoPassDraw) -> Result<TwoPass, String> {
+@@ -1568,10 +1582,11 @@ fn console_mesh_with(
+     windows: u32,
+     cache_dir: &std::path::Path,
+     cache: &Mutex<ShaderCache>,
++    draw: TwoPassDraw,
+     compile: impl FnOnce(&[u8], Vec<(u32, Vec<u32>)>, &super::MsInterface, bool) -> Result<Compiled, String>,
+ ) -> Result<TwoPass, String> {
+     let (cs, record) = console_mesh_cs_with(blob, split_wave64, windows, cache_dir, cache, compile)?;
+-    finish_two_pass_compiled(cs, record, ps, two_pass_draw())
++    finish_two_pass_compiled(cs, record, ps, draw)
+ }
+ 
+ /// The compute producer pass of a console MS container (independent of linked PS and fixed state),
+@@ -1586,11 +1601,11 @@ pub fn console_mesh_cs_in(blob: &[u8], split_wave64: bool, windows: u32) -> Resu
+ }
+ 
+ /// The mesh-shader (NGG) program of a console MS container; the pass-through carries what
+-/// the pixel shader `ps` (its container: console or PC) reads.
+-pub fn console_mesh(blob: &[u8], ps: Option<&[u8]>, split_wave64: bool) -> Result<TwoPass, String> {
++/// the pixel shader `ps` (its container: console or PC) reads, and is of the form `draw`.
++pub fn console_mesh(blob: &[u8], ps: Option<&[u8]>, split_wave64: bool, draw: TwoPassDraw) -> Result<TwoPass, String> {
+     let windows = windows_for_stage(mem_windows(), Stage::Mesh);
+     let dir = dxc::cache_dir();
+-    console_mesh_with(blob, ps, split_wave64, windows, &dir, shader_cache(), |code, rodata, ms, wave64| {
++    console_mesh_with(blob, ps, split_wave64, windows, &dir, shader_cache(), draw, |code, rodata, ms, wave64| {
+         compile_console_mesh(blob, code, rodata, ms, wave64, windows, split_wave64)
+     })
+ }
+@@ -2833,7 +2848,7 @@ mod shader_cache_tests {
+         let compiles = AtomicUsize::new(0);
+ 
+         let run = |c: &Mutex<ShaderCache>| {
+-            console_mesh_with(&blob, None, false, 1, &dir, c, |code, rodata, ms, wave64| {
++            console_mesh_with(&blob, None, false, 1, &dir, c, TwoPassDraw::Mesh, |code, rodata, ms, wave64| {
+                 compiles.fetch_add(1, Ordering::SeqCst);
+                 compile_console_mesh(&blob, code, rodata, ms, wave64, 1, false)
+             })
+@@ -2859,8 +2874,8 @@ mod shader_cache_tests {
+         }
+ 
+         // Public entry point also populates the global cache so a cached_only repeat succeeds.
+-        let pub_first = console_mesh(&blob, None, false).expect("public console_mesh");
+-        let (pub_second, missed) = dxc::cached_only(|| console_mesh(&blob, None, false));
++        let pub_first = console_mesh(&blob, None, false, TwoPassDraw::Mesh).expect("public console_mesh");
++        let (pub_second, missed) = dxc::cached_only(|| console_mesh(&blob, None, false, TwoPassDraw::Mesh));
+         let pub_second = pub_second.expect("cached_only console_mesh hit");
+         assert!(!missed);
+         assert_eq!(pub_second.cs, pub_first.cs);
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 2fc67efa..8a1d667e 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -18,7 +18,7 @@
+ 
+ #![allow(non_snake_case)]
+ 
+-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
++use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+ use std::ffi::c_void;
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+@@ -999,6 +999,43 @@ fn graphics_wave32(device: *mut c_void) -> bool {
+     }
+ }
+ 
++/// The name of the adapter `device` is on, from DXGI. `adapter_name` is the process-wide device's
++/// and empty before it exists, and a launch's preparation makes pipelines on a device of its own
++/// before that.
++fn device_adapter_name(device: *mut c_void) -> Option<String> {
++    let dev = unsafe { ID3D12Device::from_raw_borrowed(&device) }?;
++    let luid = unsafe { dev.GetAdapterLuid() };
++    static NAMES: Mutex<BTreeMap<(i32, u32), Option<String>>> = Mutex::new(BTreeMap::new());
++    NAMES
++        .lock()
++        .unwrap()
++        .entry((luid.HighPart, luid.LowPart))
++        .or_insert_with(|| unsafe {
++            let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
++            let desc = factory.EnumAdapterByLuid::<IDXGIAdapter>(luid).ok()?.GetDesc().ok()?;
++            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
++            Some(String::from_utf16_lossy(&desc.Description[..end]))
++        })
++        .clone()
++}
++
++/// `pso::two_pass_draw` for a pipeline made on `device`.
++fn two_pass_draw(device: *mut c_void) -> TwoPassDraw {
++    let ps5 = crate::util::under_wine() && super::vram::adapter_is_ps5(&device_adapter_name(device).unwrap_or_else(adapter_name));
++    crate::gpu::recomp::pso::two_pass_draw(ps5)
++}
++
++#[cfg(test)]
++#[test]
++fn the_adapter_of_a_device_is_known_without_the_titles_device() {
++    let (Ok(dev), Ok(name)) = (crate::gpu::recomp::runner::device(), crate::gpu::recomp::runner::adapter()) else {
++        return crate::gpu::recomp::runner::skip_test("no GPU");
++    };
++    let got = device_adapter_name(dev.as_raw()).expect("the adapter of a live device");
++    assert!(!got.is_empty() && (name.starts_with(&got) || name.starts_with("WARP")), "{got:?} of {name:?}");
++    assert_eq!(device_adapter_name(std::ptr::null_mut()), None);
++}
++
+ /// Create the process-wide D3D12 device (the adapter `d3d12_adapter` / `XCL_ADAPTER` chooses,
+ /// by default the high-performance GPU → WARP); once – later calls
+ /// return the existing device's adapter.
+@@ -10563,7 +10600,7 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
+     let console_ps = ps;
+     let (rt_count, rt_formats) = stream_rt_formats(&subs);
+     let rt32 = rt32_mask_d3d12(rt_count, &rt_formats);
+-    let (tp, (ps, ps_samplers)) = match (console_mesh(ms, ps, wave32_only(this)), two_pass_ps(ps, graphics_wave32(this), rt32)) {
++    let (tp, (ps, ps_samplers)) = match (console_mesh(ms, ps, wave32_only(this), two_pass_draw(this)), two_pass_ps(ps, graphics_wave32(this), rt32)) {
+         (Ok(tp), Ok(ps)) => (tp, ps),
+         (Err(e), _) => {
+             note_translation_error(format!("MS: {e}"));
+diff --git a/crates/xcl/tests/gpu_two_pass_cache_e2e.rs b/crates/xcl/tests/gpu_two_pass_cache_e2e.rs
+index 0a4e56a6..f15a6875 100644
+--- a/crates/xcl/tests/gpu_two_pass_cache_e2e.rs
++++ b/crates/xcl/tests/gpu_two_pass_cache_e2e.rs
+@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
+ use windows::core::Interface;
+ 
+ use xcl::gpu::rdna2::encode;
+-use xcl::gpu::recomp::pso::{two_pass_draw, TwoPassDraw};
++use xcl::gpu::recomp::pso::TwoPassDraw;
+ use xcl::gpu::recomp::{dxc, runner, IO_GS_PRIMS};
+ use xcl::hle::d3d12x::{pso_async, real};
+ use xcl::modules;
+@@ -190,7 +190,8 @@ fn build_ms_pso(dev: &ID3D12Device, rs: &ID3D12RootSignature, ms: &[u8], ps: &[u
+     .expect("CreatePipelineState two-pass MS");
+     let raw = pso_async::resolve_wait(pso.as_raw() as usize);
+     let tp = real::two_pass_of(raw).expect("two-pass MS entry");
+-    assert_eq!((tp.kind, tp.draw), ("MS", two_pass_draw()));
++    let vertices = std::env::var("XCL_TWO_PASS_DRAW").is_ok_and(|v| v == "vertices");
++    assert_eq!((tp.kind, tp.draw), ("MS", if vertices { TwoPassDraw::Vertices } else { TwoPassDraw::Mesh }));
+     pso
+ }
+ 
