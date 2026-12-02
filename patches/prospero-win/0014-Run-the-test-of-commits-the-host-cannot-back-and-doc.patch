@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 01:07:12 +0100
+Date: Wed, 2 Dec 2026 01:35:14 +0100
 Subject: [PATCH] Run the test of commits the host cannot back and document
  Wine patch 0994
 
@@ -18,12 +18,18 @@ test, the three files and the Wine patch are allowlisted as 0009 does for
 the overlay's other files, and docs/WINE_PS5_BUILD.md describes 0994 in
 its table of the series.
 
+tools/build_host_wine.sh stages the toast headers as 0002 does for the
+console build (the title-toast ABI, pw_toast.h and the rasterizer): the
+win32u toast overlay patch includes them, and without them the PC's Wine
+did not configure, so none of its tests could run.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  Makefile                  | 2 ++
  PUBLICATION_ALLOWLIST.txt | 4 ++++
  docs/WINE_PS5_BUILD.md    | 1 +
- 3 files changed, 7 insertions(+)
+ tools/build_host_wine.sh  | 6 ++++++
+ 4 files changed, 13 insertions(+)
 
 diff --git a/Makefile b/Makefile
 index 8f450c4..2fe42aa 100644
@@ -77,6 +83,25 @@ index c6b0ef8..ac97744 100644
  
  ## Allocator
  
+diff --git a/tools/build_host_wine.sh b/tools/build_host_wine.sh
+index d43ef68..3d9d6af 100755
+--- a/tools/build_host_wine.sh
++++ b/tools/build_host_wine.sh
+@@ -65,8 +65,14 @@ cp "$root/wine/ps5/time/pw_qpc_clock.h" "$tree/dlls/ntdll/pw_qpc_clock.h" ||
+     fail "cannot stage shared-clock ABI"
+ cp "$root/wine/ps5/menu/pw_title_menu.h" "$tree/dlls/ntdll/pw_title_menu.h" ||
+     fail "cannot stage title-menu ABI"
++cp "$root/wine/ps5/menu/pw_title_toast.h" "$tree/dlls/ntdll/pw_title_toast.h" ||
++    fail "cannot stage title-toast ABI"
+ cp "$root/wine/ps5/input/pw_key_shared.h" "$tree/dlls/win32u/pw_key_shared.h" ||
+     fail "cannot stage shared-input ABI"
++cp "$root/src/pw_toast.h" "$tree/dlls/win32u/pw_toast.h" ||
++    fail "cannot stage toast header"
++cp "$root/src/pw_toast.c" "$tree/dlls/win32u/pw_toast_impl.h" ||
++    fail "cannot stage toast rasterizer"
+ 
+ configure_args="--prefix=/usr --enable-archs=i386,x86_64 --disable-tests"
+ stamp=$({ printf '%s\n' "$commit" "$configure_args"
 -- 
 2.48.1.windows.1
 
