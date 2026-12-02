@@ -8,7 +8,8 @@
  * Run by tests/test_wine_commit_no_memory.py under tests/wine_mprotect_fail.c,
  * which makes mprotect fail with ENOMEM in a window of addresses while the
  * file named on the command line holds the window ("armed"). The program
- * picks the window itself. A fault in the window is handled as a program
+ * reserves its regions before anything else can take their addresses, and
+ * arms one region at a time. A fault in the window is handled as a program
  * that frees a reserve on low memory would: the window is disarmed, a
  * reserved page is committed, and the access runs again. A watchdog ends the
  * program if a step does not finish, which is how the endless fault shows. */
@@ -37,18 +38,19 @@ static volatile LONG seen;
 static volatile DWORD seen_code, seen_params;
 static volatile ULONG_PTR seen_info[3];
 
-/* Arms the window by writing it into the shim's file (renamed into place, so
- * the shim never reads half of it), or disarms it by removing the file. */
-static int arm(int on)
+/* Arms a region by writing it into the shim's file (renamed into place, so
+ * the shim never reads half of it), or disarms it (base NULL) by removing
+ * the file. */
+static int arm(const void *base, SIZE_T size)
 {
     char text[64];
     HANDLE file;
     DWORD done;
     int ok;
 
-    if (!on) return DeleteFileA(arm_path) || GetLastError() == ERROR_FILE_NOT_FOUND;
-    snprintf(text, sizeof(text), "%llx %llx\n", (unsigned long long)(ULONG_PTR)window,
-             (unsigned long long)WINDOW);
+    if (!base) return DeleteFileA(arm_path) || GetLastError() == ERROR_FILE_NOT_FOUND;
+    snprintf(text, sizeof(text), "%llx %llx\n", (unsigned long long)(ULONG_PTR)base,
+             (unsigned long long)size);
     file = CreateFileA(arm_temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) return 0;
     ok = WriteFile(file, text, (DWORD)strlen(text), &done, NULL) && done == strlen(text);
@@ -70,7 +72,7 @@ static LONG CALLBACK handler(EXCEPTION_POINTERS *info)
     seen_params = rec->NumberParameters;
     for (i = 0; i < 3; i++) seen_info[i] = i < rec->NumberParameters ? rec->ExceptionInformation[i] : 0;
     /* memory comes back, as when the program frees a reserve */
-    arm(0);
+    arm(NULL, 0);
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
         !VirtualAlloc((void *)((ULONG_PTR)addr & ~(ULONG_PTR)(PAGE - 1)), PAGE, MEM_COMMIT, PAGE_READWRITE))
         return EXCEPTION_CONTINUE_SEARCH;
@@ -116,7 +118,7 @@ static int commit_fails(void)
     int ok;
 
     step = "commit";
-    ok = VirtualAlloc(base, 0x100000, MEM_RESERVE, PAGE_READWRITE) == base && arm(1);
+    ok = arm(base, REGION);
     got = VirtualAlloc(base, REGION, MEM_COMMIT, PAGE_READWRITE);
     error = GetLastError();
     printf("commit-no-memory commit returned %p, error %lu\n", got, error);
@@ -133,7 +135,7 @@ static int commit_fails(void)
      * reserved pages after it fails and leaves each as it was. */
     step = "commit over a committed page";
     bytes[0] = 0x5a;
-    ok = arm(1) && ok;
+    ok = arm(base, REGION) && ok;
     got = VirtualAlloc(base, REGION, MEM_COMMIT, PAGE_READWRITE);
     error = GetLastError();
     ok = check("commit over a committed page fails", !got && error == ERROR_NOT_ENOUGH_MEMORY) && ok;
@@ -141,7 +143,7 @@ static int commit_fails(void)
     ok = check("next page stays reserved", state_is(base + PAGE, MEM_RESERVE, 0, 0)) && ok;
     seen = 0;
     ok = check("committed page keeps its contents", bytes[0] == 0x5a && seen == 0) && ok;
-    return arm(0) && ok;
+    return arm(NULL, 0) && ok;
 }
 
 /* A protection the host cannot give fails and leaves the old one. */
@@ -153,12 +155,12 @@ static int protect_fails(void)
     int ok;
 
     step = "protect";
-    ok = VirtualAlloc(page, PAGE, MEM_COMMIT, PAGE_NOACCESS) == page && arm(1);
+    ok = VirtualAlloc(page, PAGE, MEM_COMMIT, PAGE_NOACCESS) == page && arm(page, PAGE);
     done = VirtualProtect(page, PAGE, PAGE_READWRITE, &old);
     error = GetLastError();
     ok = check("protect fails with ERROR_NOT_ENOUGH_MEMORY", ok && !done && error == ERROR_NOT_ENOUGH_MEMORY) && ok;
     ok = check("page keeps PAGE_NOACCESS", state_is(page, MEM_COMMIT, PAGE_NOACCESS, 0)) && ok;
-    return arm(0) && ok;
+    return arm(NULL, 0) && ok;
 }
 
 /* A placeholder that cannot be replaced by committed memory stays a placeholder. */
@@ -172,14 +174,13 @@ static int placeholder_stays(void)
 
     step = "placeholder";
     if (!alloc2) return check("VirtualAlloc2 exists", 0);
-    ok = alloc2(GetCurrentProcess(), base, REGION, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0) == base;
-    ok = arm(1) && ok;
+    ok = arm(base, REGION);
     got = alloc2(GetCurrentProcess(), base, REGION, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
                  PAGE_READWRITE, NULL, 0);
     error = GetLastError();
     printf("commit-no-memory replace returned %p, error %lu\n", got, error);
     ok = check("replacing the placeholder fails", !got && error == ERROR_NOT_ENOUGH_MEMORY) && ok;
-    ok = arm(0) && ok;
+    ok = arm(NULL, 0) && ok;
     got = alloc2(GetCurrentProcess(), base, REGION, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
                  PAGE_READWRITE, NULL, 0);
     ok = check("the placeholder can be replaced afterwards", got == base) && ok;
@@ -199,8 +200,8 @@ static int write_watch_raises(void)
     int ok;
 
     step = "write watch";
-    ok = VirtualAlloc(base, REGION, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) == base;
-    ok = arm(1) && ok;
+    ok = VirtualAlloc(base, REGION, MEM_COMMIT, PAGE_READWRITE) == base && arm(base, REGION);
+    if (!ok) return check("committing the write-watch region", 0);
     seen = 0;
     ((volatile unsigned char *)base)[100] = 7;
     printf("commit-no-memory write watch: %ld exception(s), code %#lx, %lu parameters, %#lx %p %#lx\n",
@@ -212,7 +213,7 @@ static int write_watch_raises(void)
     ok = check("the write went through afterwards", base[100] == 7) && ok;
     ok = check("the write is watched",
                !GetWriteWatch(0, base, REGION, written, &count, &granularity) && count >= 1 && written[0] == base) && ok;
-    return arm(0) && ok;
+    return arm(NULL, 0) && ok;
 }
 
 /* With 16 KiB host pages a write-watched page beside a read-only one takes a
@@ -226,13 +227,35 @@ static int write_watch_beside_read_only(void)
     int ok;
 
     step = "write watch beside a read-only page";
-    ok = VirtualAlloc(base, REGION, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) == base;
+    ok = VirtualAlloc(base, REGION, MEM_COMMIT, PAGE_READWRITE) == base;
     ok = ok && VirtualProtect(base + PAGE, PAGE, PAGE_READONLY, &old);
+    if (!ok) return check("committing the write-watch region", 0);
     seen = 0;
     bytes[0] = 1;
     bytes[2 * PAGE] = 2;
     return check("writes beside a read-only page go through unseen",
                  ok && bytes[0] == 1 && bytes[2 * PAGE] == 2 && seen == 0);
+}
+
+/* Reserves the regions the steps use in a window of free addresses: found by
+ * reserving the whole window and giving it back, then taken again at once,
+ * before another allocation (a thread's stack) can land there. */
+static int reserve_regions(void)
+{
+    virtual_alloc2_fn alloc2 = (virtual_alloc2_fn)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "VirtualAlloc2");
+    void *got[4];
+    int i, ok;
+
+    window = VirtualAlloc(NULL, WINDOW, MEM_RESERVE, PAGE_NOACCESS);
+    if (!window || !VirtualFree(window, 0, MEM_RELEASE)) return check("finding a window", 0);
+    got[0] = VirtualAlloc(window, 0x100000, MEM_RESERVE, PAGE_READWRITE);
+    got[1] = VirtualAlloc(window + 0x100000, REGION, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE);
+    got[2] = alloc2 ? alloc2(GetCurrentProcess(), window + 0x200000, REGION, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                             PAGE_NOACCESS, NULL, 0) : NULL;
+    got[3] = VirtualAlloc(window + 0x300000, REGION, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE);
+    printf("commit-no-memory window %p regions %p %p %p %p\n", window, got[0], got[1], got[2], got[3]);
+    for (i = 0, ok = 1; i < 4; i++) ok = ok && got[i] == window + i * 0x100000;
+    return check("reserving the regions", ok);
 }
 
 int main(int argc, char **argv)
@@ -247,17 +270,17 @@ int main(int argc, char **argv)
     arm_path = argv[1];
     snprintf(arm_temp, sizeof(arm_temp), "%s.tmp", arm_path);
     setvbuf(stdout, NULL, _IONBF, 0);
-    /* a window of free addresses: reserved once to find it, then given back */
-    window = VirtualAlloc(NULL, WINDOW, MEM_RESERVE, PAGE_NOACCESS);
-    ok = window && VirtualFree(window, 0, MEM_RELEASE) && AddVectoredExceptionHandler(1, handler) &&
-         CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
-    printf("commit-no-memory window %p\n", window);
-    ok = ok && commit_fails();
-    ok = protect_fails() && ok;
-    ok = placeholder_stays() && ok;
-    ok = write_watch_raises() && ok;
-    ok = write_watch_beside_read_only() && ok;
-    arm(0);
+    ok = AddVectoredExceptionHandler(1, handler) && CreateThread(NULL, 0, watchdog, NULL, 0, NULL) &&
+         reserve_regions();
+    if (ok)
+    {
+        ok = commit_fails();
+        ok = protect_fails() && ok;
+        ok = placeholder_stays() && ok;
+        ok = write_watch_raises() && ok;
+        ok = write_watch_beside_read_only() && ok;
+    }
+    arm(NULL, 0);
     printf("commit-no-memory verdict=%s\n", ok ? "pass" : "fail");
     fflush(stdout);
     return ok ? 0 : 1;
