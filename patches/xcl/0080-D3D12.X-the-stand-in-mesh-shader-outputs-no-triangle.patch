@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:35:41 +0100
+Subject: [PATCH] D3D12.X: the stand-in mesh shader outputs no triangle
+
+The draws of a mesh pipeline whose build failed keep the stand-in, which
+put out one degenerate triangle. On the PS5's RADV any mesh output that is
+not empty hangs the GPU, so a failed build could have looked like a hang
+of the draw's own shaders. The counts are zero now, behind a test DXC
+cannot fold, as it wants every output written.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/real.rs | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 3b6cfe09..2fc67efa 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -5295,13 +5295,15 @@ struct Dummy {
+     cs: Vec<u8>,
+ }
+ 
+-/// Stand-in mesh shader and pixel shader (DXIL, as mesh pipelines need): one degenerate
+-/// triangle (DXC wants every output written), nothing drawn.
++/// Stand-in mesh shader and pixel shader (DXIL, as mesh pipelines need): nothing drawn. The
++/// counts are zero behind a test DXC cannot fold (it wants every output written, and a group ID
++/// is always far below 2^31): on the PS5's RADV even one degenerate triangle hangs the GPU, and
++/// the draws of a pipeline whose build failed keep the stand-in.
+ fn dummy_mesh() -> Option<&'static (Vec<u8>, Vec<u8>)> {
+     static D: OnceLock<Option<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
+     D.get_or_init(|| {
+         use crate::gpu::recomp::dxc::compile;
+-        let ms = "struct V { float4 p : SV_Position; };\n[outputtopology(\"triangle\")]\n[numthreads(1, 1, 1)]\nvoid main(out vertices V v[1], out indices uint3 t[1]) { SetMeshOutputCounts(1, 1); v[0].p = float4(0, 0, 0, 1); t[0] = uint3(0, 0, 0); }\n";
++        let ms = "struct V { float4 p : SV_Position; };\n[outputtopology(\"triangle\")]\n[numthreads(1, 1, 1)]\nvoid main(uint3 g : SV_GroupID, out vertices V v[1], out indices uint3 t[1]) { uint n = g.x < 0x7FFFFFFFu ? 0u : 1u; SetMeshOutputCounts(n, n); v[0].p = float4(0, 0, 0, 1); t[0] = uint3(0, 0, 0); }\n";
+         let ps = "float4 main() : SV_Target { return float4(1, 0, 1, 1); }\n";
+         match (compile(ms, "main", "ms_6_5", &[]), compile(ps, "main", "ps_6_0", &[])) {
+             (Ok(m), Ok(p)) => Some((m, p)),
