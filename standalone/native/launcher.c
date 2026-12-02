@@ -21,6 +21,8 @@ int sceSystemServiceLoadExec(const char *path, char *const arguments[]);
 
 int trinityxsx_prepare_storage(const char *source, const char *parent, const char *root, const char **step);
 int trinityxsx_sync_runtime(const char *source, const char *root, const char **step);
+int trinityxsx_keep_registry(const char *source, const char *root, void (*log)(const char *event, int status),
+                             char *failed, size_t failed_size);
 
 static int library_ready(const char *index)
 {
@@ -118,6 +120,16 @@ int main(int argc, char **argv)
                 }
             } else if (synced > 0) {
                 boot_log("runtime-updated", 0);
+            }
+        }
+        /* Wine does not start with an empty or cut registry. pw_runner.bin does this
+         * again once elevated, for a prefix that only UID 0 may write. */
+        char failed[64] = "registry";
+        if (trinityxsx_keep_registry(SEED_ROOT, STORAGE_ROOT, boot_log, failed, sizeof(failed)) != 0) {
+            if (errno == EPERM || errno == EACCES) {
+                boot_log("registry-deferred", 0);
+            } else {
+                boot_log(failed, errno);
             }
         }
         boot_log("runner-start", 0);

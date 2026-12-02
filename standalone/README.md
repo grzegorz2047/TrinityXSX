@@ -63,6 +63,16 @@ directory. Wine records `startup.log` and `wineserver-startup.log` in the
 new directory. The PS5 must expose `/mnt/ext1` to the title for this layout
 to work.
 
+Before Wine starts, the launcher and again the elevated runner look at the
+prefix's `system.reg`, `user.reg` and `userdef.reg`, which a power loss can
+leave empty or cut; Wine then ends right after the start. Each good file is
+copied to `<name>.good`. A missing, empty or damaged one is restored from that
+copy, or from the clean prefix in the image when there is none (the registry
+entries of installed programs are then lost, the files are not), and a damaged
+file is kept as `<name>.damaged`. `startup.log` gets a
+`registry-restored <name> <state> from=<source>` line. The host tests cover
+this; it has not been tested on a console.
+
 For a local rebuild, use Clang 18, LLD and the published PS5 SDK. The launcher
 and runner builds use the native application boilerplate's startup and image
 tools at `38c9175869f101c8ab7f2c14195c69c5e581e905`. The runtime files come
