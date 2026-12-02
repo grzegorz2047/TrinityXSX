@@ -531,7 +531,7 @@ jobs:
 
       - name: Restore the host Wine built from this series
         id: host-wine
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .work/wine-host/install
           key: host-wine-v1-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/**') }}
@@ -540,6 +540,14 @@ jobs:
         if: steps.host-wine.outputs.cache-hit != 'true'
         run: |
           sh .work/pw/tools/build_host_wine.sh --source "$PWD/.work/wine-source" --work "$PWD/.work/wine-host"             --jobs "$(nproc)" || { tail -n 60 .work/wine-host/make.log .work/wine-host/configure.log 2>/dev/null; exit 1; }
+
+      # Saved before the tests run, so that a failing test does not cost the next run the build.
+      - name: Save the host Wine
+        if: steps.host-wine.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .work/wine-host/install
+          key: ${{ steps.host-wine.outputs.cache-primary-key }}
 
       - name: Run the virtual memory tests
         run: |
