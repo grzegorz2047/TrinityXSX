@@ -1,0 +1,78 @@
+From 269d59b7b8d6cd62956cf5b85686355530e4fc85 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:51:33 +0100
+Subject: [PATCH] server: Sync a saved registry file before it replaces the old
+ one.
+
+save_branch writes a branch to a temporary file, closes it and renames it
+over system.reg, user.reg or userdef.reg. That keeps the old file when the
+server dies, but not when the power goes: nothing makes the data reach the
+disk before the rename does, and the file system may write the new name
+first. The registry file is then empty or cut after the restart, and the
+old one is gone. The server saves changed branches every 30 seconds, all
+of them in one go, and syncs none.
+
+A system.reg without a valid first line leaves the prefix type unknown, so
+the server takes it for a 32-bit prefix and the 64-bit process ends during
+init_environment. On the PS5 the title is back on the home screen a second
+and a half after each start. Three files of 0 bytes were found there, saved
+a few minutes into a run that worked; that the console lost power just
+then is likely, not proven.
+
+Flush and fsync the temporary file before it is closed and renamed. If the
+data does not reach the disk (EIO, ENOSPC, EDQUOT), or stdio failed to write
+some of it, the temporary file goes and the old file stays, as for a failed
+close so far; the branch stays dirty and the next save tries again. Any
+other error means that the file cannot be synced there, which is no reason
+not to save it.
+
+The server handles no request while it syncs, as while it writes. How long
+that takes on the console has not been measured.
+
+tests/test_wine_registry_sync.py checks the order and both failures with
+the PC's wineserver.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server/registry.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/server/registry.c b/server/registry.c
+index 364b72e..f568a0a 100644
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -2041,6 +2041,21 @@ static void save_registry( struct key *key, obj_handle_t handle )
+     }
+ }
+ 
++/* Write a saved file's data to the disk. Without this, the rename that follows can be on the disk
++ * before the data is, and a power loss then leaves an empty or cut registry file in place of the old
++ * one. Fails only if the data did not reach the disk: where a file cannot be synced for another
++ * reason, it is saved all the same. */
++static int sync_saved_file( FILE *f, int fd )
++{
++    if (fflush( f ) || ferror( f )) return 0;
++    while (fsync( fd ) == -1)
++    {
++        if (errno == EINTR) continue;
++        return errno != EIO && errno != ENOSPC && errno != EDQUOT;
++    }
++    return 1;
++}
++
+ /* save a registry branch to a file */
+ static int save_branch( struct key *key, const char *filename )
+ {
+@@ -2097,7 +2112,8 @@ static int save_branch( struct key *key, const char *filename )
+     }
+ 
+     save_all_subkeys( key, f );
+-    ret = !fclose(f);
++    ret = sync_saved_file( f, fd );
++    if (fclose( f )) ret = 0;
+ 
+     if (tmp[0])
+     {
+-- 
+2.53.0
+
