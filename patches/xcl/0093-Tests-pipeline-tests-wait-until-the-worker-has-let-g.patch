@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:50:03 +0100
+Subject: [PATCH] Tests: pipeline tests wait until the worker has let go of
+ their fake
+
+Two tests of `pso_async` put a fake pipeline on their stack and give a build of it
+to the worker threads. A worker wakes the waiters first and drops its handle of
+the build a moment later, and with it a reference on the fake. The test could be
+over by then: its count of references was wrong, or the worker called Release
+through a stack that was gone (access violation, the whole run ends).
+
+With 50 ms of sleep put in before the worker's drop, 5 of 5 runs of the module
+failed and ended with an access violation. With the tests waiting until theirs is
+the last handle, none of 5 did.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/pso_async.rs | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/pso_async.rs b/crates/xcl/src/hle/d3d12x/pso_async.rs
+index a8ce660e..eb1a3856 100644
+--- a/crates/xcl/src/hle/d3d12x/pso_async.rs
++++ b/crates/xcl/src/hle/d3d12x/pso_async.rs
+@@ -5436,6 +5436,16 @@ mod used_tests {
+         (*(this as *mut RebuildFakePso)).refs.fetch_sub(1, Ordering::Relaxed) as u32 - 1
+     }
+ 
++    /// Waits until the caller has the last handle of `build`: a worker keeps its own for a moment
++    /// after it has woken the waiters, and with it a reference on a fake on the test's stack.
++    fn wait_for_the_worker_to_let_go(build: &Arc<Build>) {
++        let start = std::time::Instant::now();
++        while Arc::strong_count(build) > 1 {
++            assert!(start.elapsed() < std::time::Duration::from_secs(30), "a handle of the build is still held");
++            std::thread::yield_now();
++        }
++    }
++
+     thread_local! {
+         static RESTORE_REENTER_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+         static EVICTION_RELEASE_PROBE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+@@ -6383,7 +6393,9 @@ mod used_tests {
+ 
+         assert!(Arc::ptr_eq(&PENDING.remove(original).unwrap(), &replacement));
+         let raw_owner = build.real.swap(0, Ordering::AcqRel);
+-        drop(generation); drop(resolution); drop(old); drop(build); drop(recipe); release(raw_owner);
++        drop(generation); drop(resolution); drop(old);
++        wait_for_the_worker_to_let_go(&build);
++        drop(build); drop(recipe); release(raw_owner);
+         assert_eq!(native.refs.load(Ordering::Relaxed), 0);
+     }
+ 
+@@ -6578,7 +6590,9 @@ mod used_tests {
+         assert_eq!(selected, raw);
+         let raw_owner = exact_build.real.swap(0, Ordering::AcqRel);
+         release(raw_owner);
+-        drop(generation); drop(exact); drop(exact_build);
++        drop(generation); drop(exact);
++        wait_for_the_worker_to_let_go(&exact_build);
++        drop(exact_build);
+         assert_eq!(native.refs.load(Ordering::Relaxed), 0);
+ 
+         let (graphics_build, graphics_pending, graphics_finish) = pending_build(false);

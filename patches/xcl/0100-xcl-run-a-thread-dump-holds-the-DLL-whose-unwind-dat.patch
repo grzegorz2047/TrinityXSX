@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 06:23:08 +0100
+Subject: [PATCH] xcl run: a thread dump holds the DLL whose unwind data it
+ reads
+
+A thread dump copies a thread's stack, lets the thread go on and unwinds the copy.
+Meanwhile another thread can unload a DLL the frames are in, such as a graphics
+driver with its last device. RtlLookupFunctionEntry and the unwinding then read the
+image's function table and unwind data after it was gone, and the process ended with
+an access violation. The whole suite ended so once in 81 runs, in
+thread_dumps_while_threads_run_and_exit: it read the unloaded image's base plus the
+frame's UnwindData.
+
+Each frame's DLL is now held (GetModuleHandleExW) while its data is read. The
+unwinding ends at a frame whose address is in no loaded DLL and not in private memory,
+where the title's images and XCL's own code are. Holding only for the unwinding was
+not enough: the lookup itself crashed in 1 of 20 runs.
+
+The new test unwinds in a DLL that another thread loads and unloads all the time: 8
+of 8 runs end with an access violation without the change, none of 100 with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/eh.rs | 68 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 68 insertions(+)
+
+diff --git a/crates/xcl/src/eh.rs b/crates/xcl/src/eh.rs
+index 5913818a..2b9b8a0c 100644
+--- a/crates/xcl/src/eh.rs
++++ b/crates/xcl/src/eh.rs
+@@ -909,6 +909,31 @@ unsafe fn copy_stack(rsp: u64, buf: &mut [u8]) -> Option<usize> {
+     (n >= 8 && ReadProcessMemory(cur, rsp as *const c_void, buf.as_mut_ptr() as *mut c_void, n, &mut read) != 0 && read == n).then_some(n)
+ }
+ 
++/// A loaded DLL that stays loaded while this exists.
++struct HeldModule(*mut c_void);
++
++impl HeldModule {
++    /// The one `addr` is in. None: the loader has none there (or is unloading it).
++    unsafe fn at(addr: u64) -> Option<Self> {
++        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS};
++        let mut h = std::ptr::null_mut();
++        (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, addr as *const u16, &mut h) != 0).then_some(Self(h))
++    }
++}
++
++impl Drop for HeldModule {
++    fn drop(&mut self) {
++        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
++    }
++}
++
++/// Whether there is private memory at `addr`: an image XCL mapped itself, or code it wrote.
++unsafe fn is_private(addr: u64) -> bool {
++    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_PRIVATE};
++    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++    VirtualQuery(addr as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0 && mbi.Type == MEM_PRIVATE
++}
++
+ /// The return addresses of the frames from `ctx` on (its RIP first), unwound with the
+ /// functions' unwind data (registered for the title's images too); up to `n`. `stack` is the
+ /// thread's stack from `ctx.Rsp` on, copied while it was stopped: the thread has gone on (or
+@@ -934,6 +959,12 @@ unsafe fn unwind(ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTE
+             break;
+         }
+         out.push(rip as usize);
++        // (the thread has gone on: the DLL it was in may be unloaded while the lookup and the
++        // unwinding read its data)
++        let module = HeldModule::at(rip);
++        if module.is_none() && !is_private(rip) {
++            break;
++        }
+         let mut base = 0u64;
+         let f = RtlLookupFunctionEntry(rip, &mut base, std::ptr::null_mut());
+         if f.is_null() {
+@@ -1331,6 +1362,43 @@ mod tests {
+         busy.into_iter().for_each(|t| { t.join().unwrap(); });
+     }
+ 
++    /// A thread dump goes through the frames of a DLL that another thread unloads meanwhile: a
++    /// dump read its unwind data after it was gone, and the process ended.
++    #[test]
++    fn a_dll_unloaded_during_the_unwinding_is_not_read() {
++        use std::sync::atomic::AtomicBool;
++        use windows_sys::Win32::Foundation::FreeLibrary;
++        use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, CONTEXT};
++        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
++        static STOP: AtomicBool = AtomicBool::new(false);
++        // (one nothing else in the process loads)
++        let load = || unsafe { LoadLibraryA(c"cabinet.dll".as_ptr().cast()) };
++        let rip = unsafe {
++            let h = load();
++            assert!(!h.is_null());
++            let at = GetProcAddress(h, c"FDICreate".as_ptr().cast()).expect("FDICreate") as usize as u64 + 4;
++            assert!(!RtlLookupFunctionEntry(at, &mut 0, std::ptr::null_mut()).is_null(), "a function with unwind data");
++            FreeLibrary(h);
++            at
++        };
++        let loader = std::thread::spawn(move || {
++            while !STOP.load(Ordering::Relaxed) {
++                unsafe { FreeLibrary(load()) };
++            }
++        });
++        #[repr(align(16))]
++        struct Aligned(CONTEXT);
++        let stack = vec![0u8; 0x4000];
++        let start = std::time::Instant::now();
++        while start.elapsed() < std::time::Duration::from_secs(3) {
++            let mut c: Aligned = unsafe { std::mem::zeroed() };
++            (c.0.Rip, c.0.Rsp) = (rip, stack.as_ptr() as u64);
++            assert_eq!(unsafe { unwind(&mut c.0, 1, &stack[..0x2000]) }, [rip as usize]);
++        }
++        STOP.store(true, Ordering::Relaxed);
++        loader.join().unwrap();
++    }
++
+     #[test]
+     fn the_process_ends_while_another_thread_holds_the_heap() {
+         static HELD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);

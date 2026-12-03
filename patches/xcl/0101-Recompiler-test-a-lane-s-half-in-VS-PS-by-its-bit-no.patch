@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 04:52:43 +0100
+Subject: [PATCH] Recompiler: test a lane's half in VS / PS by its bit, not by
+ a compare
+
+A wave64 pixel shader of the direct DXIL path picks the mask word that
+holds a lane's bit with `lane >= 32`. On NVIDIA (32-lane waves only) that
+compare is always false. When the program samples a texture with implicit
+derivatives behind a branch and tests its launch EXEC again after it, the
+driver's compiler takes the (empty) upper word for that last test: the
+lanes read as dead and their pixels are discarded.
+
+`if (c) colour = constant; else colour = sample(...)` is enough. In a
+retail title two full-screen passes lost up to all of their pixels that
+way, seen as rows of dots and stale memory on the screen.
+
+The condition is now `(lane & 32) != 0`, which the compiler gets right, for
+all of the graphics stages. mbcnt's low mask uses the same value instead of
+a second compare. Nothing changes for 64-lane waves. The HLSL path draws the
+same programs right and is unchanged.
+
+Measured on an RTX 3060 Laptop with the programs of the two passes: 53248
+and 65536 of 65536 pixels unwritten before, none after, and no pixel differs
+from the HLSL path. Not tested on AMD or Intel.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/gpu/dxil/lower_gfx.rs  |  5 +-
+ crates/xcl/src/gpu/dxil/lower_valu.rs |  3 +-
+ crates/xcl/src/gpu/recomp/tests.rs    | 70 +++++++++++++++++++++++++++
+ 3 files changed, 75 insertions(+), 3 deletions(-)
+
+diff --git a/crates/xcl/src/gpu/dxil/lower_gfx.rs b/crates/xcl/src/gpu/dxil/lower_gfx.rs
+index 48692318..e8f0a48b 100644
+--- a/crates/xcl/src/gpu/dxil/lower_gfx.rs
++++ b/crates/xcl/src/gpu/dxil/lower_gfx.rs
+@@ -94,7 +94,10 @@ impl Lw {
+         }
+         let lane = self.lane;
+         self.lane31 = self.andc(lane, 31);
+-        self.upper = self.cmpc(Pred::UGe, lane, 32);
++        // a bit test, not `lane >= 32`: NVIDIA's compiler loses the compare in a pixel shader that
++        // uses it again after a region with control flow, and takes the (empty) upper mask word
++        let hi = self.andc(lane, 32);
++        self.upper = self.nz(hi);
+         self.half = self.lshrc(lane, 5);
+     }
+ 
+diff --git a/crates/xcl/src/gpu/dxil/lower_valu.rs b/crates/xcl/src/gpu/dxil/lower_valu.rs
+index d98e6a36..c54c3840 100644
+--- a/crates/xcl/src/gpu/dxil/lower_valu.rs
++++ b/crates/xcl/src/gpu/dxil/lower_valu.rs
+@@ -1535,8 +1535,7 @@ impl Lw {
+             let m = self.bin(BinOp::LShr, all, s);
+             let z = self.cmpc(Pred::Eq, l, 0);
+             let m = self.selc(z, 0, m);
+-            let up = self.cmpc(Pred::UGe, l, 32);
+-            self.sel(up, all, m)
++            self.sel(self.upper, all, m)
+         } else {
+             // lane <= 32 ? 0 : ~0 >> (64 - lane)
+             let k = self.c(64);
+diff --git a/crates/xcl/src/gpu/recomp/tests.rs b/crates/xcl/src/gpu/recomp/tests.rs
+index 32934cc3..af9206c0 100644
+--- a/crates/xcl/src/gpu/recomp/tests.rs
++++ b/crates/xcl/src/gpu/recomp/tests.rs
+@@ -2814,6 +2814,76 @@ fn check_ps_depth_mip(ps: &[u8], coord_scale: f32, mip_at: impl Fn(usize) -> u32
+     Ok(())
+ }
+ 
++/// A pixel shader that writes a constant where `v_cmpx` holds, samples a texture with
++/// implicit derivatives elsewhere and then goes back to its launch EXEC: every pixel is exported.
++/// In a wave64 program NVIDIA's compiler took the upper mask word for the last test of the lane's
++/// EXEC bit when it was selected by `lane >= 32`: the pixels of the first branch were discarded.
++#[test]
++fn gpu_ps_exports_every_pixel_after_a_branch_that_samples() {
++    if !gpu_ready() {
++        return;
++    }
++    use windows::Win32::Graphics::Direct3D12::*;
++    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC};
++    // texel (x, y) holds (x + 1, y + 1, 7, 1)
++    let data: Vec<u8> = (0..32 * 32).flat_map(|i| [(i % 32) as f32 + 1.0, (i / 32) as f32 + 1.0, 7.0, 1.0]).flat_map(f32::to_le_bytes).collect();
++    let res = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 32, Height: 32, DepthOrArraySize: 1, MipLevels: 1,
++        Format: DXGI_FORMAT_R32G32B32A32_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
++    };
++    let mut srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
++        Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default()
++    };
++    srv.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() };
++    let tex = runner::ViewTexture { res, srv, data, row_bytes: 32 * 16 };
++    // clamp U/V/W, point filter
++    let sampler = [2 | 2 << 3 | 2 << 6, 0xFFF << 12, 1 << 26, 0];
++    let mut sgprs = [0; 32];
++    sgprs[16..24].copy_from_slice(&tsharp(0, 77, 9));
++    sgprs[24..28].copy_from_slice(&sampler);
++    let samplers = [crate::gpu::desc::sampler_d3d12(&sampler, true)];
++    let vs = super::dxc::compile(
++        "struct V { float4 p : SV_Position; float4 c : COLOR0; }; V main(float2 p : POSITION) { V v; v.p = float4(p, 0.5, 1); v.c = 0; return v; }",
++        "main", "vs_6_6", &[],
++    ).unwrap();
++    let layout = [runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 }];
++    // the constant in every pixel, in the left half, in none
++    let waves = if runner::wave32_supported() == Ok(true) { &[true, false][..] } else { &[true][..] };
++    for (wave64, cut) in waves.iter().flat_map(|&w| [1e9f32, 16.0, -1.0].map(|c| (w, c))) {
++        let (mov, wqm, and, andn2) = if wave64 { ("S_MOV_B64", "S_WQM_B64", "S_AND_B64", "S_ANDN2_B64") } else { ("S_MOV_B32", "S_WQM_B32", "S_AND_B32", "S_ANDN2_B32") };
++        let code = prog(&[
++            (mov, "ENC_SOP1", &[("SDST", 28), ("SSRC0", 126)], None),
++            (wqm, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)], None),
++            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 14), ("SRC0", 255), ("VSRC1", 2)], Some((1.0f32 / 32.0).to_bits())),
++            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 15), ("SRC0", 255), ("VSRC1", 3)], Some((1.0f32 / 32.0).to_bits())),
++            (mov, "ENC_SOP1", &[("SDST", 30), ("SSRC0", 126)], None),
++            ("V_CMPX_GT_F32", "ENC_VOPC", &[("SRC0", 255), ("VSRC1", 2)], Some(cut.to_bits())),
++            ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 1)], None),
++            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 242)], None),
++            (andn2, "ENC_SOP2", &[("SDST", 126), ("SSRC0", 30), ("SSRC1", 126)], None),
++            ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 2)], None),
++            ("IMAGE_SAMPLE", "ENC_MIMG", &[("VDATA", 6), ("VADDR", 14), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)], None),
++            (mov, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)], None),
++            (and, "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 28)], None),
++            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 6), ("VSRC1", 7), ("VSRC2", 8), ("VSRC3", 9), ("DONE", 1), ("VM", 1)], None),
++        ]);
++        let opt = Options { wave64, ..runner::options(Mode::Pixel(draw_psi())) };
++        let t = translate(&code, &opt).unwrap();
++        assert!(t.complete(), "{:?}", t.unsupported_why);
++        let hlsl = super::dxc::compile(&t.hlsl, "main", "ps_6_6", &[]).unwrap_or_else(|e| panic!("{e}
++{}", t.hlsl));
++        let o = crate::gpu::dxil::kernel::KernelOptions { wave64, split: wave64 && opt.split_wave64, mem_windows: 1, sampler_base: 0 };
++        let direct = crate::gpu::dxil::kernel::translate_pixel(&code, o, &draw_psi()).expect("direct DXIL").dxil;
++        for (path, ps) in [("HLSL", &hlsl), ("direct DXIL", &direct)] {
++            let px = runner::draw_views(&vs, ps, &layout, &[-1.0, -1.0, -1.0, 3.0, 3.0, -1.0], 8, &sgprs, &[], std::slice::from_ref(&tex), &samplers, 32, [-1.0; 4]).unwrap();
++            let want = |i: usize| if (i % 32) as f32 + 0.5 < cut { 1.0 } else { (i % 32) as f32 + 1.0 };
++            let bad: Vec<(usize, usize, f32)> = (0..1024).filter(|&i| px[i][0] != want(i)).map(|i| (i % 32, i / 32, px[i][0])).collect();
++            assert!(bad.is_empty(), "wave64 {wave64}, {path}, constant left of x = {cut}: {} of 1024 pixels wrong, first {:?}", bad.len(), &bad[..bad.len().min(4)]);
++        }
++    }
++}
++
+ /// `image_sample_o` in a pixel shader, implicit LOD between two mips (trilinear): the console
+ /// moves each mip's texel coordinate by the offset in that mip's texels. A 4-level texture
+ /// (8², 4², 2², 1²; level k texel x holds 100·k + x), point min / mag, linear mip, clamp;

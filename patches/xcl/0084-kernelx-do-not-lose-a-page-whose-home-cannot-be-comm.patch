@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:11:44 +0100
+Subject: [PATCH] kernelx: do not lose a page whose home cannot be committed
+
+When the title maps something else over a physical page, XCL copies the page
+to its home first. The home gave its memory back when the page left it, so it
+is committed again for the copy. If that failed (out of memory), XCL logged it,
+copied nothing and released the address all the same: the only copy of the
+page was gone, and the title went on with a page of zeros.
+
+The commit now frees XCL's ballast and is asked again, as the first use of a
+lazy page is. If there is still no memory, the process ends and says for what,
+as it does there. DirectStorage writes by page number free the ballast too
+before they report a failure.
+
+Test: a_page_is_not_lost_when_its_home_cannot_be_committed, in a process of its
+own with a commit that fails: with a ballast the page's bytes are at its home,
+without one the process ends with the status for a failed commit.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/kernelx.rs      | 78 ++++++++++++++++++++++--------
+ crates/xcl/src/hle/kernelx/lazy.rs | 24 ++++++++-
+ 2 files changed, 80 insertions(+), 22 deletions(-)
+
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index dab5fce6..2bda6fdd 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -2693,7 +2693,7 @@ unsafe fn resolve_physical_pages(away: Option<&Away>, pages: &[usize], offset: u
+             if mem::VirtualAlloc(start as *const c_void, run_len, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
+                 // Fall back page-by-page if the run crosses separate reservation bases.
+                 for &(h, _) in &to_commit_homes[i..j] {
+-                    if mem::VirtualAlloc(h as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
++                    if lazy::commit_or_spend_ballast(h, PHYS_PAGE).is_some() {
+                         crate::xlog_warn!("physical page: its home {h:#x} could not be committed again");
+                         return None;
+                     }
+@@ -2851,21 +2851,15 @@ unsafe fn give_back_homes(away: &mut Away) {
+     }
+ }
+ 
+-/// The page's home, committed again if `move_home_away` gave it back (None: it could not be).
+-/// When `gpu_visible` is false (cold backup storage for an unmapped physical page), only CPU
+-/// memory is committed: no sparse GPU tile is allocated until the title maps the page at `home`.
+-unsafe fn home_again(home: usize, gpu_visible: bool) -> Option<usize> {
++/// The home of a page that is unmapped, committed again if `move_home_away` gave it back. Only CPU
++/// memory: no sparse GPU tile is allocated until the title maps the page at `home`.
++/// The only copy of the page's bytes goes there next: if it cannot be committed, the process ends
++/// (`lazy::commit_or_end`), as for a lazy page. Unmapping the page all the same would lose it.
++unsafe fn home_again(home: usize) {
+     if lazy_home(home) && !committed_page(home) {
+-        if mem::VirtualAlloc(home as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
+-            crate::xlog_warn!("physical page: its home {home:#x} could not be committed again");
+-            return None;
+-        }
++        lazy::commit_or_end(home, PHYS_PAGE, "the home of a page that is unmapped");
+         lazy::unmark_sparse(home, PHYS_PAGE);
+-        if gpu_visible && crate::gpu::uma::get().is_some_and(|u| u.is_sparse(home)) {
+-            crate::hle::d3d12x::sparse::committed(home, PHYS_PAGE);
+-        }
+     }
+-    Some(home)
+ }
+ 
+ /// The pages of a scatter whose homes are committed ahead together: they and the memory the pages
+@@ -3084,15 +3078,13 @@ unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usi
+         }
+         pagelog::note("page unmapped (copied home)", at, 0, page);
+         // (a home this call has not given back yet is still committed)
+-        let own = page_home(page);
++        let home = page_home(page);
+         let pending = away.gone.len();
+-        away.gone.retain(|&h| Some(h) != own);
+-        let home = if away.gone.len() < pending || own.is_some_and(|h| committed.contains(&h) || away.ready.remove(&h)) {
+-            own
+-        } else {
+-            own.and_then(|h| home_again(h, false))
+-        };
++        away.gone.retain(|&h| Some(h) != home);
+         if let Some(home) = home {
++            if away.gone.len() >= pending && !committed.contains(&home) && !away.ready.remove(&home) {
++                home_again(home);
++            }
+             std::ptr::copy_nonoverlapping(at as *const u8, home as *mut u8, PHYS_PAGE);
+             #[cfg(test)]
+             tests::HOME_COPIES.with(|c| c.set(c.get() + 1));
+@@ -5691,6 +5683,52 @@ mod tests {
+         }
+     }
+ 
++    /// A page is unmapped while its home cannot be committed again: with XCL's ballast the home is
++    /// got after all and has the page's bytes; without, the process ends instead of going on with
++    /// a page that lost them. (In a process of its own: the ballast is one for all tests.)
++    #[test]
++    fn a_page_is_not_lost_when_its_home_cannot_be_committed() {
++        const CHILD: &str = "XCL_TEST_HOME_COMMIT_CHILD";
++        let Ok(mode) = std::env::var(CHILD) else {
++            for (mode, code) in [("ballast", 0), ("none", lazy::COMMIT_FAILED_STATUS)] {
++                let output = std::process::Command::new(std::env::current_exe().unwrap())
++                    .args(["--exact", "hle::kernelx::tests::a_page_is_not_lost_when_its_home_cannot_be_committed", "--nocapture"])
++                    .env(CHILD, mode)
++                    .output()
++                    .unwrap();
++                let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
++                assert_eq!(output.status.code(), Some(code), "{mode}: {out}\n{err}");
++            }
++            return;
++        };
++        unsafe {
++            let skipped = || std::process::exit(if mode == "ballast" { 0 } else { lazy::COMMIT_FAILED_STATUS });
++            if crate::gpu::uma::get().is_none() {
++                skipped();
++            }
++            let (mut n, mut page) = (1usize, 0usize);
++            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, &mut page), 1);
++            let home = page_home(page).unwrap();
++            if !lazy_home(home) {
++                skipped();
++            }
++            let r = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
++            assert_eq!(MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, &mut page) as usize, r);
++            *(r as *mut u32) = 0x1234_5678;
++            assert!(!committed_page(home), "a home is given back while its page is away");
++            if mode == "ballast" {
++                assert!(crate::alloc_guard::set_ballast(PHYS_PAGE));
++            }
++            lazy::FAIL_COMMITS.set(1);
++            let mut none = 0usize;
++            MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, &mut none);
++            assert_eq!(mode, "ballast", "the page was unmapped with no memory for its home");
++            assert!(!crate::alloc_guard::ballast_held(), "freed for the home");
++            assert!(committed_page(home));
++            assert_eq!(*(home as *const u32), 0x1234_5678);
++        }
++    }
++
+     /// A page mapped away from a home in a sparse window is committed once: the home gives its
+     /// memory back while the page is away and has the page's contents again when it returns.
+     #[test]
+diff --git a/crates/xcl/src/hle/kernelx/lazy.rs b/crates/xcl/src/hle/kernelx/lazy.rs
+index a06b8ecc..8661fd1e 100644
+--- a/crates/xcl/src/hle/kernelx/lazy.rs
++++ b/crates/xcl/src/hle/kernelx/lazy.rs
+@@ -41,7 +41,7 @@ pub(crate) const PAGE: usize = 0x1_0000;
+ const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+ const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+ /// The status the process ends with when a lazy page cannot be committed.
+-const COMMIT_FAILED_STATUS: i32 = 0xE0DE_0C01u32 as i32;
++pub(super) const COMMIT_FAILED_STATUS: i32 = 0xE0DE_0C01u32 as i32;
+ 
+ /// The pages (64 KiB) mapped or committed but not committed yet:
+ /// - `phys`: physical pages mapped away (`AWAY.at`) into plain reservations (non-sparse).
+@@ -456,7 +456,7 @@ pub(super) fn coalesce_page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
+ 
+ /// `commit_run`, asked once more after freeing XCL's ballast when it fails (direct memory ran
+ /// out): the first page that could still not be committed.
+-unsafe fn commit_or_spend_ballast(start: usize, len: usize) -> Option<usize> {
++pub(super) unsafe fn commit_or_spend_ballast(start: usize, len: usize) -> Option<usize> {
+     let failed = commit_run(start, len)?;
+     if !crate::alloc_guard::release_ballast() {
+         return Some(failed);
+@@ -468,11 +468,31 @@ unsafe fn commit_or_spend_ballast(start: usize, len: usize) -> Option<usize> {
+     failed
+ }
+ 
++/// `commit_or_spend_ballast` for memory that takes the only copy of bytes the title still has: it
++/// is committed, or the process ends and says what for (`commit_failed`).
++pub(super) unsafe fn commit_or_end(start: usize, len: usize, what: &str) {
++    if let Some(page) = commit_or_spend_ballast(start, len) {
++        let err = GetLastError();
++        commit_failed(page, len, err, what);
++    }
++}
++
++#[cfg(test)]
++thread_local! {
++    /// Tests: the commits `commit_run` fails next on this thread, as without memory.
++    pub(super) static FAIL_COMMITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++}
++
+ /// Commit a contiguous run `[start, start + len)` of lazy pages in one `VirtualAlloc(MEM_COMMIT)`
+ /// call so the host kernel maps a single VM/dmem run instead of one per 64 KiB page. Falls back
+ /// page-by-page if the run crosses a reservation boundary. Returns the first page that could not
+ /// be committed.
+ unsafe fn commit_run(start: usize, len: usize) -> Option<usize> {
++    #[cfg(test)]
++    if FAIL_COMMITS.get() > 0 {
++        FAIL_COMMITS.set(FAIL_COMMITS.get() - 1);
++        return Some(start);
++    }
+     if !VirtualAlloc(start as *const c_void, len, MEM_COMMIT, PAGE_READWRITE).is_null() {
+         return None;
+     }

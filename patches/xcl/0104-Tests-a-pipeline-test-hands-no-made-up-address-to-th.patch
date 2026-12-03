@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 12:08:17 +0100
+Subject: [PATCH] Tests: a pipeline test hands no made-up address to the
+ workers
+
+`graphics_first_use_carries_the_exact_serialized_recipe_identity` gives a build
+that returns 0x4332 and lets go of the stand-in without waiting for it. The
+workers that build ahead may have started it by then: the pipeline is nobody's,
+so the worker releases it, through 0x4332. The whole run of the library's tests
+ended there (misaligned pointer, abort).
+
+Seen once in a full run on a busy PC. With 300 ms of sleep in the build the test
+ends that way every time, and passes when the build gives no pipeline. The other
+tests with made-up addresses wait for the build and take the address back.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/pso_async.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/pso_async.rs b/crates/xcl/src/hle/d3d12x/pso_async.rs
+index eb1a3856..d0132414 100644
+--- a/crates/xcl/src/hle/d3d12x/pso_async.rs
++++ b/crates/xcl/src/hle/d3d12x/pso_async.rs
+@@ -10580,7 +10580,9 @@ mod used_tests {
+     fn graphics_first_use_carries_the_exact_serialized_recipe_identity() {
+         let standin = 0x7E57_7013usize;
+         let payload = b"canonical graphics recipe".to_vec();
+-        submit_lazy(standin, false, Box::new(|| 0x4332), 0x5EED_0013);
++        // (no made-up pipeline: a worker that builds it ahead releases what it made when the
++        // test is over first)
++        submit_lazy(standin, false, Box::new(|| 0), 0x5EED_0013);
+         on_first_use_graphics(standin, payload.clone());
+         let pending = entry(standin).unwrap();
+         assert_eq!(pending.manifest_recipe.load(Ordering::Acquire), super::super::gfx_records::payload_key(&payload));
