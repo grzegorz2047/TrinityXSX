@@ -56,8 +56,8 @@ def _pe_modules(*names: str) -> tuple[str, ...]:
     return tuple(f"{arch}/{name}.dll" for name in names for arch in ("x86_64-windows", "i386-windows"))
 
 
-# Files below win/wine/lib/wine that upstream's Wine patches change and the older release archive has
-# without them. The xinput DLLs and xinput1_3.prx exchange structures that 0471 changed, and the .prx
+# Files below win/wine/lib/wine that Wine patches change and the older release archive has without
+# them. The xinput DLLs and xinput1_3.prx exchange structures that 0471 changed, and the .prx
 # calls functions that only the rebuilt ntdll.prx exports, so all of them are replaced together.
 # xinput9_1_0.dll only forwards to xinput1_4.dll. After a change here, raise the version of the
 # wine-cache key in .github/workflows/ci.yml and release.yml.
@@ -69,6 +69,7 @@ PATCHED_MODULES = {
     ),
     "0956-gdi32-keep-a-window-s-pixel-format-with-a-native-opengl32.patch": _pe_modules("gdi32"),
     "0957-kernelbase-fall-back-to-the-stored-computer-name.patch": _pe_modules("kernelbase"),
+    "0985-ntdll-take-a-waiter-off-the-queue-before-clearing-its-address.patch": _pe_modules("ntdll"),
 }
 
 

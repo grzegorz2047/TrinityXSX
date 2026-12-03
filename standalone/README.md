@@ -79,8 +79,8 @@ tools at `38c9175869f101c8ab7f2c14195c69c5e581e905`. The runtime files come
 from the verified prospero-win v0.3.0 archive. With `--wine-build <dir>` (the
 work directory of prospero-win's `tools/build_wine_ps5.sh`) the runner takes
 `wineserver.prx`, `ntdll.prx` and `win32u.prx` from that build, and the files
-that upstream's Wine patches 0471, 0956 and 0957 change: `xinput1_3.prx` and the
-xinput, `gdi32` and `kernelbase` DLLs for 64-bit and 32-bit programs
+that the Wine patches 0471, 0956, 0957 and 0985 change: `xinput1_3.prx` and the
+xinput, `gdi32`, `kernelbase` and `ntdll` DLLs for 64-bit and 32-bit programs
 (`PATCHED_MODULES` in `native/build_runner.py`). Each must match the SHA-256 in
 the build's `report.json`; `SOURCES.txt` lists them.
 Apply `tools/apply-prospero-win.sh` (which overlays `standalone/prospero-win-overlay/`

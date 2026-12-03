@@ -679,7 +679,7 @@ class StandaloneTests(unittest.TestCase):
 
         build, _ = self.make_wine_build()
         rebuilt = rebuilt_patched_modules(build)
-        names = ("xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4", "xinputuap", "gdi32", "kernelbase")
+        names = ("xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4", "xinputuap", "gdi32", "kernelbase", "ntdll")
         expected = {f"{arch}-windows/{name}.dll" for arch in ("x86_64", "i386") for name in names}
         expected.add("x86_64-unix/xinput1_3.prx")
         self.assertEqual(set(rebuilt), expected)
