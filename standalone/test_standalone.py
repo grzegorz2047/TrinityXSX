@@ -806,9 +806,12 @@ class StandaloneTests(unittest.TestCase):
         (self.root / "launcher.c").write_text(source, encoding="utf-8")
         (self.root / "load_exec.c").write_text(
             """
+            #include <stdio.h>
+            extern char trinityxsx_problem_last_notice[1024];
             int sceSystemServiceLoadExec(const char *path, char *const arguments[]);
             int sceSystemServiceLoadExec(const char *path, char *const arguments[]) {
-                (void)path; (void)arguments;
+                (void)arguments;
+                printf("%s|%s\\n", path, trinityxsx_problem_last_notice);
                 return 0;
             }
             """,
@@ -853,12 +856,27 @@ class StandaloneTests(unittest.TestCase):
                 (install / "prefix").chmod(0o755)
             self.assertEqual((install / "prefix/system.reg").read_bytes(), b"")
 
+        # A notification says that something happens, unless a program is started from the library.
+        def notice(*arguments: str) -> str:
+            # the PS5 passes no program name, so the arguments start at argv[0]
+            done = subprocess.run(arguments or ["launcher"], executable=str(launcher), capture_output=True, text=True)
+            return done.stdout.splitlines()[0]
+
+        runner = "/app0/runtime/pw_runner.bin|"
+        self.assertEqual(notice(), runner + "TrinityXSX is starting...")
+        self.assertEqual(notice("profile=trinityxsx-pc-game", "cycle=2"), runner)
+        self.assertEqual(notice("launcher=1"), "exit|")
+        (install / "restart.flag").touch()
+        self.assertEqual(notice("launcher=1"), runner + "TrinityXSX is starting...")
+        (install / "profiles/profiles.lst").unlink()
+        self.assertTrue(notice().startswith(runner + "TrinityXSX is setting itself up. This takes a few minutes"))
+
     def build_seed_harness(self) -> Path:
         """The elevated runner's first-time setup (0027), runtime sync (0007) and registry step (0016), taken
         from the patches, as a program: `seed setup|sync|start <root>` prints the startup events; `start` does
         all three as a start does. The seed is app/data-seed in the working directory. READDIR_FAIL=n makes the
         n-th readdir fail with EIO, MARKER_FAIL=open|close the marker of a complete setup, and DISK_FREE=n
-        every write after n bytes with ENOSPC."""
+        every write after n bytes with ENOSPC. Notifications that are no problem go to stderr."""
         if os.name != "posix":
             self.skipTest("POSIX C11 host test for the runner's setup runs on Linux/CI")
         cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
@@ -912,6 +930,7 @@ class StandaloneTests(unittest.TestCase):
                 printf("%s %d %d\\n", stage, status, detail);
             }
             static void trinityxsx_problem(const char *stage, int code) { printf("problem %s %d\\n", stage, code); }
+            static int trinityxsx_notice(const char *text) { fprintf(stderr, "notice %s\\n", text); return 0; }
 
             struct dirent *__real_readdir(DIR *dir);
             struct dirent *__wrap_readdir(DIR *dir)
@@ -983,8 +1002,10 @@ class StandaloneTests(unittest.TestCase):
         return binary
 
     def run_seed(self, binary: Path, step: str, root: Path, **env: str) -> list[str]:
-        return subprocess.run([str(binary), step, str(root)], cwd=self.root, env={**os.environ, **env},
-                              capture_output=True, text=True, check=True).stdout.splitlines()
+        done = subprocess.run([str(binary), step, str(root)], cwd=self.root, env={**os.environ, **env},
+                              capture_output=True, text=True, check=True)
+        self.notices = [line for line in done.stderr.splitlines() if line.startswith("notice ")]
+        return done.stdout.splitlines()
 
     def missing_from(self, install: Path, folder: str) -> list[str]:
         seed = self.root / "app/data-seed"
@@ -1023,9 +1044,12 @@ class StandaloneTests(unittest.TestCase):
         (self.root / "app/data-seed" / module).write_text("seed", encoding="utf-8")
         (install / module).parent.mkdir()  # there, but empty
         self.assertEqual(self.run_seed(binary, "setup", install), ["seed-repair-elevated 0 1"])
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("Only this start takes longer.", self.notices[0])
         self.assertEqual((install / module).read_text(encoding="utf-8"), "seed")
         self.assertEqual((install / "prefix/drive_c/windows/win.ini").read_text(encoding="utf-8"), "user")
         self.assertEqual(self.run_seed(binary, "setup", install), [])
+        self.assertEqual(self.notices, [])
 
     def test_an_update_without_room_for_every_file_still_updates_what_runs(self):
         binary = self.build_seed_harness()
@@ -1093,6 +1117,7 @@ class StandaloneTests(unittest.TestCase):
                                  [f"seed-repair-elevated 2 {error}"])
                 self.assertEqual(self.missing_from(install, "."), [])
                 self.assertEqual(self.run_seed(binary, "setup", install), ["seed-repair-elevated 0 0"])
+                self.assertEqual(self.notices, [])  # nothing was copied
 
     def test_a_runtime_sync_that_could_not_read_the_seed_is_not_stamped(self):
         binary = self.build_seed_harness()

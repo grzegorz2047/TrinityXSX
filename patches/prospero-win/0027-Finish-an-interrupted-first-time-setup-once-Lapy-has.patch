@@ -19,7 +19,8 @@ sandbox user may write there on later starts, and marks the prefix
 complete (prefix/.trinityxsx-seed-complete-2) so the walk runs once. A seed
 folder that cannot be read to its end is a failed copy and leaves no mark.
 A copy that still fails says why in TRINITYXSX-PROBLEM.txt; for a library
-that is installed it does so only when the storage is full.
+that is installed it does so only when the storage is full. A notification
+says that the start takes longer when there is something to copy.
 
 The same walk gives an installed library the files that a newer seed has
 and it lacks. It then comes after the runtime sync and the registry files,
@@ -30,14 +31,14 @@ The registry files are left to trinityxsx_keep_registry_elevated (0016),
 which restores a missing one from the user's last good copy before it
 takes the seed's.
 ---
- native/wine64_main.c | 163 ++++++++++++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 161 insertions(+), 2 deletions(-)
+ native/wine64_main.c | 168 ++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 166 insertions(+), 2 deletions(-)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
 index 2a33655..25032df 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
-@@ -1353,6 +1353,154 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
+@@ -1353,6 +1353,159 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
      return rc;
  }
  
@@ -83,6 +84,11 @@ index 2a33655..25032df 100644
 +                break;
 +            }
 +        } else if (S_ISREG(st.st_mode) && lstat(to, &have) != 0) {
++            if (*copied == 0) {
++                int refused = trinityxsx_notice("TrinityXSX is copying files it needs. Only this start takes longer. "
++                                                "Please keep the PS5 on.");
++                if (refused) trinityxsx_startup("copy-notice-refused", refused, 0);
++            }
 +            if (trinityxsx_copy_file_atomic(from, to) != 0) {
 +                int err = errno;
 +                PS5LOG_LOG("PW_WINE64 seed_repair copy failed %s errno=%d", to, err);
@@ -192,7 +198,7 @@ index 2a33655..25032df 100644
  /* Refresh prefix/drive_c/XCL runtime binaries after Lapy elevates this process
   * to UID 0, so files owned by UID 0 (e.g. FTP or prior ProsperoStore installs)
   * update cleanly without EPERM while preserving saves, profiles, and games.
-@@ -1448,6 +1596,18 @@ static void trinityxsx_keep_registry_elevated(const char *root)
+@@ -1448,6 +1601,18 @@ static void trinityxsx_keep_registry_elevated(const char *root)
          PS5LOG_LOG("PW_WINE64 registry status=good seed=%s", seed_found ? seed_found : "none");
  }
  
@@ -211,7 +217,7 @@ index 2a33655..25032df 100644
  /* If the single-program fixed profile (e.g. trinityxsx-library) is missing or
   * unreadable even under forward-compatible parsing, preserve the broken file
   * alongside it and restore the bundled seed profile from data-seed so the
-@@ -1583,8 +1743,7 @@ static int open_library(void)
+@@ -1583,8 +1748,7 @@ static int open_library(void)
                             mount.helper_completed && !mount.helper_errno ? 10 : mount.helper_errno);
      }
      if (status != 0) return -1;

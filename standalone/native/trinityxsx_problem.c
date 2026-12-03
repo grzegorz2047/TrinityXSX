@@ -195,14 +195,15 @@ int trinityxsx_problem_notice(const char *stage, int code, int with_file, char *
 #ifdef TRINITYXSX_PROBLEM_HOST
 /* Host tests: the notification goes to a buffer they can read. */
 char trinityxsx_problem_last_notice[1024];
-static void notify(const char *text)
+static int notify(const char *text)
 {
     snprintf(trinityxsx_problem_last_notice, sizeof(trinityxsx_problem_last_notice), "%s", text);
+    return 0;
 }
 #else
 int sceKernelSendNotificationRequest(int device, void *request, size_t size, int blocking);
 
-static void notify(const char *text)
+static int notify(const char *text)
 {
     /* The text notification layout of the PS5 SDK's userland notify sample: target_id -1 at 0x10,
      * the message from byte 45. */
@@ -212,9 +213,17 @@ static void notify(const char *text)
     size_t length = strlen(text);
     if (length > 1024) length = 1024;
     memcpy(request + 45, text, length);
-    (void)sceKernelSendNotificationRequest(0, request, sizeof(request), 0);
+    return sceKernelSendNotificationRequest(0, request, sizeof(request), 0);
 }
 #endif
+
+int trinityxsx_notice(const char *text)
+{
+    int saved_errno = errno;
+    int result = notify(text);
+    errno = saved_errno;
+    return result;
+}
 
 static int reported;
 
@@ -247,7 +256,7 @@ int trinityxsx_problem_report(const char *root, const char *stage, int code)
         }
     }
     char notice[1024];
-    if (trinityxsx_problem_notice(stage, code, written, notice, sizeof(notice)) > 0) notify(notice);
+    if (trinityxsx_problem_notice(stage, code, written, notice, sizeof(notice)) > 0) (void)notify(notice);
     errno = saved_errno;
     return written;
 }

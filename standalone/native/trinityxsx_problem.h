@@ -34,4 +34,8 @@ int trinityxsx_problem_notice(const char *stage, int code, int with_file, char *
  * ones after it are its effects. Returns 1 when the file was written, 0 otherwise. */
 int trinityxsx_problem_report(const char *root, const char *stage, int code);
 
+/* Show a PS5 notification that is not a failure, e.g. that a start takes longer. Returns 0, or
+ * what the PS5 answered when it refused. Leaves errno alone. */
+int trinityxsx_notice(const char *text);
+
 #endif
