@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:50:02 +0100
+Subject: [PATCH] D3D12.X: a wait ends when another thread reclaims the buffers
+
+`wait_oldest_fenced_until` waits for a submitted batch when the two-pass buffers
+are at their cap, and looked only at what it reclaimed itself. Every recording
+that takes a buffer reclaims completed batches too. When one did so first, there
+was nothing left to reclaim for the waiting thread: it stood until its deadline
+with the buffer free, gave up, and kept all waits off for 250 ms.
+
+Seen as a failure of later_queue_completion_during_sleep_reclaims_before_wait_deadline
+when another test reclaimed its batch. Reclaims are now counted, and a wait ends
+when any thread made one.
+
+The new test lets another thread take the batch: 5 of 5 runs fail without the
+count, none of 5 with it. `bind::tests`: 30 of 30 runs clean.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/bind.rs | 33 +++++++++++++++++++++++++++----
+ 1 file changed, 29 insertions(+), 4 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index ff920460..373f6201 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -481,6 +481,8 @@ const FENCE_WAIT_YIELD_POLLS: u32 = 64;
+ const FENCE_WAIT_SLEEP: std::time::Duration = std::time::Duration::from_micros(200);
+ const FENCE_WAIT_BACKOFF_MS: u64 = 250;
+ static WAIT_BACKOFF_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
++/// Times `reclaim_fenced`, on any thread, put completed batches into `FREE_RES`.
++static RECLAIMS: AtomicU64 = AtomicU64::new(0);
+ 
+ fn epoch_ms() -> u64 {
+     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+@@ -504,7 +506,8 @@ enum WaitStep {
+ 
+ /// Poll the oldest healthy submitted `FencedBatch` up to `deadline` when cap pressure prevents
+ /// allocation, skipping or stopping on removed-device batches. Reclaim completed batches
+-/// on other queues periodically during the wait and again when it ends.
++/// on other queues periodically during the wait and again when it ends. What another thread
++/// reclaims meanwhile counts too: its buffers are free for this one to take.
+ fn wait_oldest_fenced_until(deadline: std::time::Instant) -> WaitStep {
+     #[cfg(not(test))]
+     let now = std::time::Instant::now;
+@@ -513,6 +516,8 @@ fn wait_oldest_fenced_until(deadline: std::time::Instant) -> WaitStep {
+     if FENCED_BYTES.load(Ordering::Acquire) == 0 || now() >= deadline {
+         return WaitStep::Stopped;
+     }
++    let reclaims = RECLAIMS.load(Ordering::Acquire);
++    let reclaimed = || reclaim_fenced() > 0 || RECLAIMS.load(Ordering::Acquire) != reclaims;
+     let marks = {
+         let fenced = FENCED_RES.lock().unwrap();
+         let Some(oldest) = fenced.iter().find(|b| !b.marks.iter().any(|(f, v)| unsafe { fence_state(f, *v) == FenceState::Removed })) else {
+@@ -543,7 +548,7 @@ fn wait_oldest_fenced_until(deadline: std::time::Instant) -> WaitStep {
+                         break 'wait;
+                     }
+                     if polled_at >= next_reclaim {
+-                        if reclaim_fenced() > 0 {
++                        if reclaimed() {
+                             note_two_pass(TP_WAITED);
+                             return WaitStep::Progressed;
+                         }
+@@ -559,7 +564,7 @@ fn wait_oldest_fenced_until(deadline: std::time::Instant) -> WaitStep {
+             }
+         }
+     }
+-    if reclaim_fenced() > 0 {
++    if reclaimed() {
+         note_two_pass(TP_WAITED);
+         return WaitStep::Progressed;
+     }
+@@ -698,6 +703,9 @@ fn reclaim_fenced() -> u64 {
+         }
+     }
+     put_free_bufs(reclaimed_bufs);
++    if reclaimed > 0 {
++        RECLAIMS.fetch_add(1, Ordering::Release);
++    }
+     reclaimed
+ }
+ 
+@@ -10062,6 +10070,8 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
+         oldest: ID3D12Fence,
+         later_value: Arc<AtomicU64>,
+         now: std::time::Instant,
++        /// another thread reclaims the batch before the one that waits looks again
++        taken_by_another: bool,
+     }
+ 
+     thread_local! {
+@@ -10086,6 +10096,9 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
+                 }
+                 if polls == FENCE_WAIT_YIELD_POLLS + 8 && schedule.oldest.as_raw() == fence.as_raw() {
+                     schedule.later_value.store(1, Ordering::Release);
++                    if schedule.taken_by_another {
++                        std::thread::spawn(reclaim_fenced).join().unwrap();
++                    }
+                 }
+             }
+         });
+@@ -10210,6 +10223,18 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
+ 
+     #[test]
+     fn later_queue_completion_during_sleep_reclaims_before_wait_deadline() {
++        later_queue_completion_ends_the_wait(false);
++    }
++
++    /// Every recording that takes a buffer reclaims the completed batches, on its own thread: one
++    /// that does so first leaves nothing for the waiting thread to reclaim. Before, that one stood
++    /// until its deadline with the buffer free, gave up and kept all waits off for a while.
++    #[test]
++    fn a_batch_another_thread_reclaims_ends_the_wait() {
++        later_queue_completion_ends_the_wait(true);
++    }
++
++    fn later_queue_completion_ends_the_wait(taken_by_another: bool) {
+         let _warp_guard = lock_warp_tests();
+         let Some(dev) = warp_device_for_test() else { return };
+         let key = dev.as_raw() as usize;
+@@ -10226,7 +10251,7 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
+         let start = std::time::Instant::now();
+         let deadline = start + FENCE_WAIT_LIMIT;
+         LATER_FENCE_COMPLETION.with_borrow_mut(|schedule| {
+-            *schedule = Some(LaterFenceCompletion { oldest: oldest_fence, later_value: later_value.clone(), now: start });
++            *schedule = Some(LaterFenceCompletion { oldest: oldest_fence, later_value: later_value.clone(), now: start, taken_by_another });
+         });
+         let result = wait_oldest_fenced_until(deadline);
+         let finished_at = LATER_FENCE_COMPLETION.with_borrow_mut(Option::take).unwrap().now;

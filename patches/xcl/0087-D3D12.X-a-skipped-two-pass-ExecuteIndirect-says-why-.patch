@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 19:49:02 +0100
+Subject: [PATCH] D3D12.X: a skipped two-pass ExecuteIndirect says why, each
+ reason apart
+
+The first eight skipped calls had a line each, whatever the reason, and no
+numbers. Now each reason has its own lines (the first four, then each power of
+two) with the buffer, the maximum and the bytes left. In a large title this
+showed that its black world came from an argument buffer in plain memory.
+
+A call with a count buffer whose maximum is larger than its argument buffer was
+skipped too. It now runs with the commands the buffer holds: the GPU takes the
+smaller of the count and the maximum. No title seen so far does this. Without a
+count buffer the maximum is the number of commands, and the call is skipped.
+
+Tests: an_indirect_draw_runs_the_commands_its_buffer_holds,
+each_reason_to_skip_an_indirect_draw_gets_its_own_lines.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/bind.rs | 74 +++++++++++++++++++++++++++----
+ 1 file changed, 66 insertions(+), 8 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index 2355a5b6..ff920460 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -271,7 +271,12 @@ fn refuse_two_pass(what: &str, bytes: u64, cap: u64) -> String {
+             cap >> 20
+         );
+     }
+-    format!("the two-pass buffers alive are at {} MiB (XCL_TWO_PASS_MB)", cap >> 20)
++    two_pass_full(cap)
++}
++
++/// (the figure in parentheses: the cap moves with the video memory's budget, see `indirect_skip_to_log`)
++fn two_pass_full(cap: u64) -> String {
++    format!("the two-pass buffers alive are at their cap ({} MiB, XCL_TWO_PASS_MB)", cap >> 20)
+ }
+ 
+ /// Cap two-pass buffers dynamically to 25% of remaining local VRAM headroom, with a card-scaled
+@@ -3389,6 +3394,35 @@ fn scale_views(consts: u64, fb: Option<u64>, src: u64, dst: u64, count: Option<u
+     [(0, consts), (1, fb.unwrap_or(consts)), (2, src), (3, dst), (4, count.unwrap_or(consts))]
+ }
+ 
++/// How many of the `max` commands of `stride` bytes an ExecuteIndirect may run lie in the `n` bytes
++/// behind its arguments' offset. With a count buffer the GPU runs the smaller of the count and the
++/// maximum: a title whose count fits its buffer gets the same draws from a maximum cut to the
++/// buffer. (The PC's runtime refuses such a maximum; that the console takes it is not proven.)
++fn commands_in(n: usize, stride: u32, max: u32) -> u32 {
++    (n / (stride as usize).max(1)).min(max as usize) as u32
++}
++
++/// An ExecuteIndirect with a count buffer asked for `max` commands at most and its arguments' `n`
++/// bytes hold `fits`.
++fn note_clamped_indirect(max: u32, fits: u32, n: usize) {
++    static N: AtomicU64 = AtomicU64::new(0);
++    let k = N.fetch_add(1, Ordering::Relaxed) + 1;
++    if k <= 4 || k.is_power_of_two() {
++        crate::xlog_info!("D3D12.X: two-pass ExecuteIndirect: a maximum of {max} commands cut to the {fits} its argument buffer holds ({n} B, {k} such calls so far)");
++    }
++}
++
++/// Whether a skipped two-pass ExecuteIndirect is worth a line: the first 4 of a reason (`e` up to its
++/// figures in parentheses) and then each power of two, with their number.
++fn indirect_skip_to_log(e: &str) -> Option<u64> {
++    static SEEN: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
++    let reason = e.split(" (").next().unwrap_or(e);
++    let mut g = SEEN.lock().unwrap();
++    let n = g.entry(reason.to_owned()).or_default();
++    *n += 1;
++    (*n <= 4 || n.is_power_of_two()).then_some(*n)
++}
++
+ /// The arguments of `max` commands at UMA address `src`, rewritten for the two passes
+ /// (`SCALE_ARGS_HLSL`) into a scratch block: the block (INDIRECT_ARGUMENT until the caller puts
+ /// it back to COMMON; with `batch` it stays there until the next rewrite into it,
+@@ -3869,11 +3903,19 @@ unsafe fn execute_indirect_snapshot(
+                 if max == 0 || args == 0 {
+                     return Ok(());
+                 }
+-                let commands = max as usize * msig.byte_stride as usize;
+-                let src = match commands_at {
+-                    Some((p, n)) if commands <= n => p,
+-                    _ => return Err("its arguments are not in a console buffer in unified memory".into()),
++                let Some((src, n)) = commands_at else {
++                    return Err(format!("its arguments are not in a console buffer in unified memory (buffer {args:#x} + {args_off_title:#x}, {max} commands of {} B)", msig.byte_stride));
+                 };
++                let fits = commands_in(n, msig.byte_stride, max);
++                // (without a count buffer `max` is the number of commands itself)
++                if fits == 0 || (fits < max && count_buf == 0) {
++                    return Err(format!("its commands do not fit its argument buffer (buffer {args:#x} + {args_off_title:#x}, {n} B left, {max} commands of {} B, count buffer {count_buf:#x})", msig.byte_stride));
++                }
++                if fits < max {
++                    note_clamped_indirect(max, fits, n);
++                }
++                let max = fits;
++                let commands = max as usize * msig.byte_stride as usize;
+                 let record_bytes = tp.record.record_dwords() as u64 * 4;
+                 let batch = two_pass_batch();
+                 let fb_dev = super::real::list_device(this);
+@@ -3939,9 +3981,8 @@ unsafe fn execute_indirect_snapshot(
+                 Err(e) => {
+                     mesh_work(this, super::targets::SKIPPED);
+                     count(DRAWS_SKIPPED);
+-                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+-                    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+-                        crate::xlog_warn!("D3D12.X: two-pass ExecuteIndirect skipped: {e}");
++                    if let Some(n) = indirect_skip_to_log(&e) {
++                        crate::xlog_warn!("D3D12.X: two-pass ExecuteIndirect skipped: {e} ({n} for this reason so far)");
+                     }
+                 }
+             }
+@@ -5549,6 +5590,23 @@ mod tests {
+     use super::super::{device_x, list_x, pso_async, real, title_list};
+     use super::*;
+ 
++    #[test]
++    fn an_indirect_draw_runs_the_commands_its_buffer_holds() {
++        assert_eq!(commands_in(120, 12, 4), 4, "all the title asked for");
++        assert_eq!(commands_in(120, 12, 100), 10, "a maximum past the buffer's end");
++        assert_eq!(commands_in(130, 12, u32::MAX), 10, "no part of a command");
++        assert_eq!(commands_in(8, 12, 1), 0);
++    }
++
++    #[test]
++    fn each_reason_to_skip_an_indirect_draw_gets_its_own_lines() {
++        let log = |e: &str| indirect_skip_to_log(e);
++        assert_eq!((1..=9).map(|k| log(&format!("a test's reason (buffer {k})"))).collect::<Vec<_>>(), [Some(1), Some(2), Some(3), Some(4), None, None, None, Some(8), None]);
++        assert_eq!(log("another test's reason (buffer 1)"), Some(1), "not used up by the first");
++        let reason = |cap: u64| two_pass_full(cap << 20).split(" (").next().unwrap().to_owned();
++        assert_eq!(reason(300), reason(301), "a cap that moves is no new reason");
++    }
++
+     #[test]
+     fn a_slice_size_is_a_positive_number_of_groups() {
+         assert_eq!(slice_from(None), None);

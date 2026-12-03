@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:57:18 +0100
+Subject: [PATCH] Tests: the page history test waits for a busy log
+
+A crash report does not wait for the page log (it says nothing while another
+thread notes something), and the test asked once. It failed in a parallel
+run when another test noted at that moment.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/kernelx.rs | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index 996d9c28..dab5fce6 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -5195,13 +5195,20 @@ mod tests {
+         pagelog::note("page mapped (never used: zeros on first touch)", other, 0, q);
+         pagelog::note("DirectStorage write", at - 0x100, 0, 0x200); // bytes, over the page's start
+         pagelog::note("DirectStorage write", 0x7e70_0000_0000, 0, p); // bytes that happen to equal the page number
+-        let h = pagelog::page_history(at + 0x40);
++        // (a crash report does not wait for the log: while another test notes something it says nothing)
++        let history = |a: usize| {
++            (0..500).find_map(|_| Some(pagelog::page_history(a)).filter(|h| !h.is_empty()).or_else(|| {
++                std::thread::sleep(std::time::Duration::from_millis(1));
++                None
++            }))
++        };
++        let h = history(at + 0x40).expect("the page's history");
+         assert!(h.starts_with(&format!("page {p:#x}: ")), "the page placed at the address last (moved there): {h}");
+         for e in ["page mapped elsewhere", "page mapped at its home", "page unmapped (copied home)", "page mapped (never used", "first touch by a write", "DirectStorage write at 0x7e2fffffff00"] {
+             assert!(h.contains(e), "{e} in {h}");
+         }
+         assert!(!h.contains("0x7e7000000000"), "a DirectStorage count of bytes is not a page number: {h}");
+-        assert!(pagelog::page_history(other).starts_with(&format!("page {q:#x}: ")), "the page placed there after the other one left");
++        assert!(history(other).is_some_and(|h| h.starts_with(&format!("page {q:#x}: "))), "the page placed there after the other one left");
+         assert_eq!(pagelog::page_history(0x7e60_0000_0000), "", "nothing was ever placed there");
+ 
+         unsafe {

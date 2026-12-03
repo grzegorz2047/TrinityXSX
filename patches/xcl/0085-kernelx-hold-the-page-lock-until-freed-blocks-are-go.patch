@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:11:44 +0100
+Subject: [PATCH] kernelx: hold the page lock until freed blocks are gone
+
+FreeTitlePhysicalPages forgot the pages' mappings with the lock of the mapped
+pages held, dropped it, and then released the memory of blocks with no live
+page. DirectStorage reads and writes a page by its number with that lock held:
+one that came in between still found the page's home and copied to or from
+memory that was being released.
+
+The lock is held to the end now. Its order before the blocks and the sparse
+state is the one the map calls use.
+
+Test: a_read_by_page_number_waits_for_the_pages_being_freed.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/kernelx.rs | 45 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index 2bda6fdd..26bdd79f 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -3229,14 +3229,23 @@ pub unsafe extern "system" fn AllocateTitlePhysicalPages(_p: HANDLE, _t: u32, nu
+     1
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    /// Tests: run once by this thread's next `FreeTitlePhysicalPages`, between the mappings and the blocks.
++    static BEFORE_BLOCKS_GO: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
++}
++
+ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: *mut usize) -> BOOL {
+     let Some(u) = crate::gpu::uma::get() else { return 0 };
+     if arr.is_null() {
+         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
+         return 0;
+     }
++    // (held until the blocks are gone: DirectStorage reads and writes a page by its number with it
++    // held, and would go on in memory that is released)
++    let mut held = AWAY.lock().unwrap();
+     // freed pages mapped elsewhere: that address keeps whatever it holds, the mapping goes
+-    if let Some(away) = AWAY.lock().unwrap().as_mut() {
++    if let Some(away) = held.as_mut() {
+         for i in 0..n {
+             if let Some(at) = away.page.remove(&*arr.add(i)) {
+                 away.at.remove(&at);
+@@ -3254,6 +3263,10 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr:
+             away.title.retain(|_, p| !freed.contains(p));
+         }
+     }
++    #[cfg(test)]
++    if let Some(f) = BEFORE_BLOCKS_GO.take() {
++        f();
++    }
+     let mut g = PHYS_BLOCKS.lock().unwrap();
+     for i in 0..n {
+         let Some(page) = page_index(*arr.add(i)) else { continue };
+@@ -5683,6 +5696,36 @@ mod tests {
+         }
+     }
+ 
++    /// A read by page number that comes while its pages are being freed finds them gone; it does not
++    /// read memory that is released meanwhile.
++    #[test]
++    fn a_read_by_page_number_waits_for_the_pages_being_freed() {
++        unsafe {
++            if crate::gpu::uma::get().is_none() {
++                return;
++            }
++            let (mut n, mut page) = (1usize, 0usize);
++            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, &mut page), 1);
++            assert!(write_physical_pages(&[page], 0, &[7; 16]));
++            let reader = std::rc::Rc::new(std::cell::RefCell::new(None));
++            let r = reader.clone();
++            BEFORE_BLOCKS_GO.set(Some(Box::new(move || {
++                let (started, go) = std::sync::mpsc::channel();
++                *r.borrow_mut() = Some(std::thread::spawn(move || {
++                    started.send(()).unwrap();
++                    let mut b = [0u8; 16];
++                    read_physical_pages(&[page], 0, &mut b)
++                }));
++                go.recv().unwrap();
++                // (time for a read that does not wait; one that does needs none)
++                std::thread::sleep(std::time::Duration::from_millis(100));
++            })));
++            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, &mut page), 1);
++            let read = reader.borrow_mut().take().unwrap().join().unwrap();
++            assert!(!read, "the page was read while its block was going");
++        }
++    }
++
+     /// A page is unmapped while its home cannot be committed again: with XCL's ballast the home is
+     /// got after all and has the page's bytes; without, the process ends instead of going on with
+     /// a page that lost them. (In a process of its own: the ballast is one for all tests.)

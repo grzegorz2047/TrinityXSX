@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:50:02 +0100
+Subject: [PATCH] D3D12.X: an Intel GPU runs the tile mappings of several
+ queues in turn
+
+Four tests of `sparse` failed now and then on a PC whose default adapter is an
+Intel GPU: a tile that was just mapped read zeros, and writes to it were dropped.
+
+It is the driver (UHD Graphics, 31.0.101.4255). A program of plain D3D12 calls,
+with a queue, a reserved buffer and a heap for each of 4 threads, loses
+mappings for good when UpdateTileMappings of different queues run at once:
+
+  nothing around the calls                    220 of  8154 mappings lost
+  UpdateTileMappings under one lock            26 of 14864
+  under one lock and sent twice                 0 of 41411 (but see below)
+  each waits on the GPU for the one before      0 of 49880
+  the same program on an RTX 3060               0
+
+Under a lock and sent twice, the new test still lost one tile in 37 runs of the
+whole suite. So every mapping now waits on the GPU for the one before it on the
+device, by a fence all queues share. Only XCL's own queues send mappings. They
+wait for no title queue, so the order cannot stop them. Other vendors' drivers
+get the call alone, as before.
+
+mappings_sent_by_several_threads_at_once_all_hold fails without this in 9 of 10
+runs and passes in 60 of 60 with it. The pair of tests that failed most
+(a_buffer_over_a_remapped_*, a_buffer_placed_in_a_gpu_view_*) failed in 11 of 30
+runs together, now in none of 60. Not measured: what the waits cost a title on an
+Intel GPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../xcl/src/gpu/recomp/heap_window_tests.rs   |  2 +-
+ crates/xcl/src/hle/d3d12x/real.rs             | 39 ++++++++
+ crates/xcl/src/hle/d3d12x/sparse.rs           | 91 ++++++++++++++-----
+ crates/xcl/src/hle/d3d12x/uma_driver.rs       |  2 +-
+ crates/xcl/src/hle/d3d12x/vram.rs             | 78 ++++++++--------
+ 5 files changed, 149 insertions(+), 63 deletions(-)
+
+diff --git a/crates/xcl/src/gpu/recomp/heap_window_tests.rs b/crates/xcl/src/gpu/recomp/heap_window_tests.rs
+index 4245f3b1..6b796306 100644
+--- a/crates/xcl/src/gpu/recomp/heap_window_tests.rs
++++ b/crates/xcl/src/gpu/recomp/heap_window_tests.rs
+@@ -132,7 +132,7 @@ void main(uint l : SV_GroupThreadID) {
+         let coords = [0u64, top].map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: (o / TILE) as u32, ..Default::default() });
+         let regions = [D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }; 2];
+         let flags = [D3D12_TILE_RANGE_FLAG_NONE; 2];
+-        queue.UpdateTileMappings(&win, 2, Some(coords.as_ptr()), Some(regions.as_ptr()), &heap, 2, Some(flags.as_ptr()), Some([0u32, 1].as_ptr()), Some([1u32; 2].as_ptr()), D3D12_TILE_MAPPING_FLAG_NONE);
++        crate::hle::d3d12x::real::send_tile_mapping(&queue, || queue.UpdateTileMappings(&win, 2, Some(coords.as_ptr()), Some(regions.as_ptr()), &heap, 2, Some(flags.as_ptr()), Some([0u32, 1].as_ptr()), Some([1u32; 2].as_ptr()), D3D12_TILE_MAPPING_FLAG_NONE));
+         let dh: ID3D12DescriptorHeap = dev
+             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 })
+             .unwrap();
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 979fc466..86bca042 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -1294,6 +1294,45 @@ pub(crate) unsafe fn native_queue_wait(queue: &ID3D12CommandQueue, fence: &ID3D1
+     })
+ }
+ 
++/// `send`, which is UpdateTileMappings on `queue`, one of XCL's own. Intel's driver (UHD Graphics,
++/// 31.0.101.4255) now and then loses a mapping when the GPU runs those of two queues at the same
++/// time: the tile reads zeros and drops writes for good. There each waits on the GPU for the one
++/// before it on the device, whatever queue that was sent on. Other drivers get the call alone.
++pub(crate) unsafe fn send_tile_mapping(queue: &ID3D12CommandQueue, send: impl Fn()) {
++    /// device → (fence, its value after the last mapping)
++    static LAST: Mutex<BTreeMap<usize, (ID3D12Fence, u64)>> = Mutex::new(BTreeMap::new());
++    let Some(dev) = intel_device_of(queue) else { return send() };
++    super::queue_submit::with(queue.as_raw() as usize, || {
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        let key = dev.as_raw() as usize; // (the fence keeps the device, so its address is not used again)
++        if !last.contains_key(&key) {
++            let Ok(fence) = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) else { return send() };
++            last.insert(key, (fence, 0));
++        }
++        let (fence, value) = last.get_mut(&key).unwrap();
++        if *value != 0 {
++            let _ = native_queue_wait(queue, fence, *value);
++        }
++        send();
++        if native_queue_signal(queue, fence, *value + 1).is_ok() {
++            *value += 1;
++        }
++    })
++}
++
++/// `queue`'s device, if it is an Intel GPU's.
++unsafe fn intel_device_of(queue: &ID3D12CommandQueue) -> Option<ID3D12Device> {
++    static INTEL: Mutex<BTreeMap<(i32, u32), bool>> = Mutex::new(BTreeMap::new());
++    let mut dev: Option<ID3D12Device> = None;
++    let dev = queue.GetDevice(&mut dev).ok().and(dev)?;
++    let luid = dev.GetAdapterLuid();
++    let intel = *INTEL.lock().unwrap().entry((luid.HighPart, luid.LowPart)).or_insert_with(|| {
++        let desc = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter>(luid)).and_then(|a| a.GetDesc());
++        desc.is_ok_and(|d| d.VendorId == 0x8086)
++    });
++    intel.then_some(dev)
++}
++
+ pub(crate) unsafe fn native_fence_completed(fence: &ID3D12Fence) -> u64 {
+     let raw = fence.as_raw();
+     let slot = std::mem::offset_of!(ID3D12Fence_Vtbl, GetCompletedValue) / std::mem::size_of::<usize>();
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index 5ae40f92..9ce6589a 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -4169,18 +4169,20 @@ impl State {
+                 counts.push(run);
+                 i += run as usize;
+             }
+-            self.queue.UpdateTileMappings(
+-                res,
+-                coords.len() as u32,
+-                Some(coords.as_ptr()),
+-                Some(regions.as_ptr()),
+-                self.pools[h as usize].as_ref().expect("a pool tile of a live pool"),
+-                flags.len() as u32,
+-                Some(flags.as_ptr()),
+-                Some(offsets.as_ptr()),
+-                Some(counts.as_ptr()),
+-                D3D12_TILE_MAPPING_FLAG_NONE,
+-            );
++            super::real::send_tile_mapping(&self.queue, || {
++                self.queue.UpdateTileMappings(
++                    res,
++                    coords.len() as u32,
++                    Some(coords.as_ptr()),
++                    Some(regions.as_ptr()),
++                    self.pools[h as usize].as_ref().expect("a pool tile of a live pool"),
++                    flags.len() as u32,
++                    Some(flags.as_ptr()),
++                    Some(offsets.as_ptr()),
++                    Some(counts.as_ptr()),
++                    D3D12_TILE_MAPPING_FLAG_NONE,
++                );
++            });
+         }
+     }
+ 
+@@ -4217,18 +4219,20 @@ impl State {
+             i += run as usize;
+         }
+         count_tile_calls(res_base, true, 1, tiles.len());
+-        self.queue.UpdateTileMappings(
+-            res,
+-            coords.len() as u32,
+-            Some(coords.as_ptr()),
+-            Some(regions.as_ptr()),
+-            fallback,
+-            flags.len() as u32,
+-            Some(flags.as_ptr()),
+-            fallback.map(|_| offsets.as_ptr()),
+-            Some(counts.as_ptr()),
+-            D3D12_TILE_MAPPING_FLAG_NONE,
+-        );
++        super::real::send_tile_mapping(&self.queue, || {
++            self.queue.UpdateTileMappings(
++                res,
++                coords.len() as u32,
++                Some(coords.as_ptr()),
++                Some(regions.as_ptr()),
++                fallback,
++                flags.len() as u32,
++                Some(flags.as_ptr()),
++                fallback.map(|_| offsets.as_ptr()),
++                Some(counts.as_ptr()),
++                D3D12_TILE_MAPPING_FLAG_NONE,
++            );
++        });
+     }
+ 
+     /// `XCL_VIEW_POISON`: every tile of `res` (`tiles` of them) onto the poison tile, before the
+@@ -4241,7 +4245,7 @@ impl State {
+         let coord = D3D12_TILED_RESOURCE_COORDINATE::default();
+         let region = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() };
+         let (flag, off) = (D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE, 0u32);
+-        self.queue.UpdateTileMappings(res, 1, Some(&coord), Some(&region), &p.heap, 1, Some(&flag), Some(&off), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE);
++        super::real::send_tile_mapping(&self.queue, || self.queue.UpdateTileMappings(res, 1, Some(&coord), Some(&region), &p.heap, 1, Some(&flag), Some(&off), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE));
+     }
+ 
+     /// `XCL_VIEW_POISON`: a tile of video memory filled with `pattern`, and every tile of the
+@@ -12724,6 +12728,43 @@ mod tests {
+         drop(lazy);
+     }
+ 
++    /// Mappings sent by threads with a queue and a window each all hold. Before, an Intel GPU ran
++    /// those of several queues at once, and some tiles read zeros for good
++    /// (`real::send_tile_mapping`).
++    #[test]
++    fn mappings_sent_by_several_threads_at_once_all_hold() {
++        let lost: usize = std::thread::scope(|scope| {
++            let threads: Vec<_> = (0..4u64)
++                .map(|t| {
++                    scope.spawn(move || unsafe {
++                        let dev = test_device();
++                        (0..40u64).filter(|round| !one_mapping_holds(&dev, t * 1000 + round)).count()
++                    })
++                })
++                .collect();
++            threads.into_iter().map(|t| t.join().unwrap()).sum()
++        });
++        assert_eq!(lost, 0, "tiles of 160 that do not hold what was copied into them");
++    }
++
++    /// A window of one tile in a state of its own: whether it reads the bytes uploaded to it.
++    unsafe fn one_mapping_holds(dev: &ID3D12Device, seed: u64) -> bool {
++        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE};
++        let base = VirtualAlloc(std::ptr::null(), TILE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
++        assert!(base != 0 && base % TILE == 0);
++        let mut buf: Option<ID3D12Resource> = None;
++        dev.CreateReservedResource(&buffer_desc(TILE as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut buf).expect("CreateReservedResource");
++        let mut s = new_state(dev, vec![(base, buf.expect("reserved buffer"))]).expect("state");
++        let queue = s.queue.clone();
++        s.commit_range(base, TILE);
++        let dirty = write_tile(base, seed);
++        s.before_execute_on(&queue, &dirty, PAGE);
++        let holds = window_bytes(&mut s, base, TILE) == std::slice::from_raw_parts(base as *const u8, TILE);
++        drop(s);
++        assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
++        holds
++    }
++
+     /// Bytes that found no video memory at an upload are owed and go up whole once there is some.
+     #[test]
+     fn bytes_that_found_no_memory_go_up_once_there_is_some() {
+diff --git a/crates/xcl/src/hle/d3d12x/uma_driver.rs b/crates/xcl/src/hle/d3d12x/uma_driver.rs
+index 5d41c303..2b5db534 100644
+--- a/crates/xcl/src/hle/d3d12x/uma_driver.rs
++++ b/crates/xcl/src/hle/d3d12x/uma_driver.rs
+@@ -532,7 +532,7 @@ unsafe fn remake_mixed(device: &ID3D12Device, base: usize, size: usize, vram_ran
+             let coord = D3D12_TILED_RESOURCE_COORDINATE { X: (*off / TILE) as u32, ..Default::default() };
+             let region = D3D12_TILE_REGION_SIZE { NumTiles: count, UseBox: false.into(), ..Default::default() };
+             let flag = D3D12_TILE_RANGE_FLAG_NONE;
+-            queue.UpdateTileMappings(&res, 1, Some(&coord), Some(&region), heap, 1, Some(&flag), Some(&0u32), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE);
++            super::real::send_tile_mapping(&queue, || queue.UpdateTileMappings(&res, 1, Some(&coord), Some(&region), heap, 1, Some(&flag), Some(&0u32), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE));
+         }
+         queue.Signal(&fence, 1).map_err(|e| format!("Signal: {e}"))?;
+         crate::gpu::fence::wait(&fence, 1, device, None, 2000).map_err(|e| format!("tile mapping wait: {e}"))?;
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index d05b2f20..2a3906de 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -3839,18 +3839,20 @@ impl Pages {
+             }
+             let coord = D3D12_TILED_RESOURCE_COORDINATE { Subresource: sub, ..Default::default() };
+             let region = D3D12_TILE_REGION_SIZE { NumTiles: num_tiles, UseBox: false.into(), ..Default::default() };
+-            self.queue.UpdateTileMappings(
+-                res,
+-                1,
+-                Some(&coord),
+-                Some(&region),
+-                heap,
+-                ranges.len() as u32,
+-                Some(self.scratch_flags.as_ptr()),
+-                Some(self.scratch_offsets.as_ptr()),
+-                Some(self.scratch_counts.as_ptr()),
+-                D3D12_TILE_MAPPING_FLAG_NONE,
+-            );
++            super::real::send_tile_mapping(&self.queue, || {
++                self.queue.UpdateTileMappings(
++                    res,
++                    1,
++                    Some(&coord),
++                    Some(&region),
++                    heap,
++                    ranges.len() as u32,
++                    Some(self.scratch_flags.as_ptr()),
++                    Some(self.scratch_offsets.as_ptr()),
++                    Some(self.scratch_counts.as_ptr()),
++                    D3D12_TILE_MAPPING_FLAG_NONE,
++                );
++            });
+         }
+         self.value += 1;
+         let _ = super::real::native_queue_signal(&self.queue, &self.fence, self.value);
+@@ -3871,18 +3873,20 @@ impl Pages {
+         let coord = D3D12_TILED_RESOURCE_COORDINATE { Subresource: sub, ..Default::default() };
+         let region = D3D12_TILE_REGION_SIZE { NumTiles: total, UseBox: false.into(), ..Default::default() };
+         let flag = D3D12_TILE_RANGE_FLAG_NULL;
+-        self.queue.UpdateTileMappings(
+-            res,
+-            1,
+-            Some(&coord),
+-            Some(&region),
+-            None,
+-            1,
+-            Some(&flag),
+-            None,
+-            Some(&total),
+-            D3D12_TILE_MAPPING_FLAG_NONE,
+-        );
++        super::real::send_tile_mapping(&self.queue, || {
++            self.queue.UpdateTileMappings(
++                res,
++                1,
++                Some(&coord),
++                Some(&region),
++                None,
++                1,
++                Some(&flag),
++                None,
++                Some(&total),
++                D3D12_TILE_MAPPING_FLAG_NONE,
++            );
++        });
+         self.value += 1;
+         let _ = super::real::native_queue_signal(&self.queue, &self.fence, self.value);
+     }
+@@ -3901,18 +3905,20 @@ impl Pages {
+         let coord = D3D12_TILED_RESOURCE_COORDINATE { Subresource: sub, ..Default::default() };
+         let region = D3D12_TILE_REGION_SIZE { NumTiles: n, UseBox: false.into(), ..Default::default() };
+         fill_zero_tile_ranges(n, zero_tiles, &mut self.scratch_flags, &mut self.scratch_offsets, &mut self.scratch_counts);
+-        self.queue.UpdateTileMappings(
+-            res,
+-            1,
+-            Some(&coord),
+-            Some(&region),
+-            &zero_heap,
+-            self.scratch_flags.len() as u32,
+-            Some(self.scratch_flags.as_ptr()),
+-            Some(self.scratch_offsets.as_ptr()),
+-            Some(self.scratch_counts.as_ptr()),
+-            D3D12_TILE_MAPPING_FLAG_NONE,
+-        );
++        super::real::send_tile_mapping(&self.queue, || {
++            self.queue.UpdateTileMappings(
++                res,
++                1,
++                Some(&coord),
++                Some(&region),
++                &zero_heap,
++                self.scratch_flags.len() as u32,
++                Some(self.scratch_flags.as_ptr()),
++                Some(self.scratch_offsets.as_ptr()),
++                Some(self.scratch_counts.as_ptr()),
++                D3D12_TILE_MAPPING_FLAG_NONE,
++            );
++        });
+         self.value += 1;
+         let _ = super::real::native_queue_signal(&self.queue, &self.fence, self.value);
+     }
