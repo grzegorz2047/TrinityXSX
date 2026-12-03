@@ -14,7 +14,7 @@ with zero extra syscalls.
  1 file changed, 18 insertions(+), 1 deletion(-)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 5cccad3..6a32798 100644
+index 7958268..59c9444 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -551,7 +551,7 @@ static void log_page_tables(void)

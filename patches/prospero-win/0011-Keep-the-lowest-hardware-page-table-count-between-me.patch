@@ -22,7 +22,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 38 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 65d374e..3e95c3c 100644
+index cdec389..14364b8 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -374,6 +374,39 @@ static uint64_t now_ns(void)
@@ -76,7 +76,7 @@ index 65d374e..3e95c3c 100644
  }
  
  /* [runtime] fast_clock: the readers pw_tsc_measure takes. */
-@@ -3301,6 +3338,7 @@ int main(int argc, char **argv)
+@@ -3307,6 +3344,7 @@ int main(int argc, char **argv)
                  static int holders_logged;
                  size_t flexible = 0;
  

@@ -16,21 +16,22 @@ runner copies whatever the seed's prefix/ and profiles/ have that the
 storage lacks, keeping every existing file (saves, settings), leaves
 runtime-stamp.txt to the runtime sync, gives the folders mode 0777 so the
 sandbox user may write there on later starts, and marks the prefix
-complete (prefix/.trinityxsx-seed-complete) so the walk runs once. A copy
-that still fails says why in TRINITYXSX-PROBLEM.txt.
+complete (prefix/.trinityxsx-seed-complete) so the walk runs once. A seed
+folder that cannot be read to its end is a failed copy and leaves no mark.
+A copy that still fails says why in TRINITYXSX-PROBLEM.txt.
 
 The registry files are left to trinityxsx_keep_registry_elevated (0016),
 which runs right after: it restores a missing one from the user's last
 good copy before it takes the seed's.
 ---
- native/wine64_main.c | 107 +++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 107 insertions(+)
+ native/wine64_main.c | 120 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 120 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 0fa1d46..8d569c1 100644
+index 2a33655..2e986f4 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
-@@ -1347,6 +1347,112 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
+@@ -1353,6 +1353,125 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
      return rc;
  }
  
@@ -47,7 +48,13 @@ index 0fa1d46..8d569c1 100644
 +    if (!dir) return -1;
 +    int rc = 0;
 +    struct dirent *ent;
-+    while ((ent = readdir(dir)) != NULL) {
++    for (;;) {
++        errno = 0; /* tells the end of the folder from a failed read; the calls below change it */
++        ent = readdir(dir);
++        if (!ent) {
++            if (errno) rc = -1;
++            break;
++        }
 +        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
 +        if (strcmp(ent->d_name, "runtime-stamp.txt") == 0) continue;
 +        if (strcmp(ent->d_name, "system.reg") == 0 || strcmp(ent->d_name, "user.reg") == 0 ||
@@ -135,7 +142,14 @@ index 0fa1d46..8d569c1 100644
 +        }
 +    }
 +    int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0666);
-+    if (fd >= 0) close(fd);
++    if (fd < 0 || close(fd) != 0) {
++        /* everything is there, so this start goes on; without the marker the next one walks again */
++        int err = errno;
++        if (fd >= 0) (void)unlink(marker);
++        trinityxsx_startup("seed-repair-elevated", 2, err);
++        PS5LOG_LOG("PW_WINE64 seed_repair status=marker-failed errno=%d copied=%u", err, copied);
++        return;
++    }
 +    trinityxsx_startup("seed-repair-elevated", 0, (int)copied);
 +    PS5LOG_LOG("PW_WINE64 seed_repair status=complete copied=%u uid=%ld", copied, (long)getuid());
 +}
@@ -143,7 +157,7 @@ index 0fa1d46..8d569c1 100644
  /* Refresh prefix/drive_c/XCL runtime binaries after Lapy elevates this process
   * to UID 0, so files owned by UID 0 (e.g. FTP or prior ProsperoStore installs)
   * update cleanly without EPERM while preserving saves, profiles, and games.
-@@ -1577,6 +1683,7 @@ static int open_library(void)
+@@ -1583,6 +1702,7 @@ static int open_library(void)
                             mount.helper_completed && !mount.helper_errno ? 10 : mount.helper_errno);
      }
      if (status != 0) return -1;

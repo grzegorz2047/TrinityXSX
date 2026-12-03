@@ -37,7 +37,7 @@ index 00a0fc9..abbab26 100644
  src/pw_script_input.c
  src/pw_script_input.h
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 6a32798..7dfa870 100644
+index 59c9444..54d98e9 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -27,6 +27,7 @@
@@ -48,7 +48,7 @@ index 6a32798..7dfa870 100644
  #undef PS5LOG_LOG
  #define PS5LOG_LOG(...) pw_diagnostics_log(__VA_ARGS__)
  #ifndef PW_BUILD_ID
-@@ -1394,6 +1395,33 @@ static void trinityxsx_sync_runtime_elevated(const char *root)
+@@ -1400,6 +1401,33 @@ static void trinityxsx_sync_runtime_elevated(const char *root)
      PS5LOG_LOG("PW_WINE64 runtime_sync status=updated seed=%s uid=%ld", seed_xcl, (long)getuid());
  }
  
@@ -82,7 +82,7 @@ index 6a32798..7dfa870 100644
  /* If the single-program fixed profile (e.g. trinityxsx-library) is missing or
   * unreadable even under forward-compatible parsing, preserve the broken file
   * alongside it and restore the bundled seed profile from data-seed so the
-@@ -1523,6 +1551,7 @@ static int open_library(void)
+@@ -1529,6 +1557,7 @@ static int open_library(void)
                 mount.settled_ms, status == 0 ? library_root : "unavailable");
      if (status != 0) return -1;
      trinityxsx_sync_runtime_elevated(library_root);

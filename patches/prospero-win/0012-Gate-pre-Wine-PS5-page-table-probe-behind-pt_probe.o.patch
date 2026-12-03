@@ -10,7 +10,7 @@ Keep normal startup free of direct-memory probe overhead by running probe_gpu_on
  1 file changed, 119 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 3e95c3c..5cccad3 100644
+index 14364b8..7958268 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -298,6 +298,13 @@ int sceKernelGetModuleInfo(int32_t handle, void *info);
@@ -145,7 +145,7 @@ index 3e95c3c..5cccad3 100644
  /* How many hardware page tables the process's mappings take, estimated from
   * the mappings (pw_page_tables.h): every 2 MiB block mapped other than as one
   * aligned direct-memory superpage takes one, on the CPU and, with GPU access,
-@@ -2215,6 +2333,7 @@ int main(int argc, char **argv)
+@@ -2221,6 +2339,7 @@ int main(int argc, char **argv)
      status = pw_diagnostics_open(library_root, PW_BUILD_ID,
                                   launch.app ? launch.app->id : "launcher", launch.cycle);
      trinityxsx_startup("library-ready", status, launch.mode);

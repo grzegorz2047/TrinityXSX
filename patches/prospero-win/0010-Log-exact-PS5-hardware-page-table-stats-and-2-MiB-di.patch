@@ -13,7 +13,7 @@ sceKernelAvailableDirectMemorySize, and the direct/RADV mapping counts.
  1 file changed, 20 insertions(+), 4 deletions(-)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 909fd3e..65d374e 100644
+index 8642c87..cdec389 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -296,6 +296,9 @@ int32_t sceKernelLoadStartModule(const char *path, size_t argc, const void *argv

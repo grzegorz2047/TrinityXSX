@@ -734,6 +734,171 @@ class StandaloneTests(unittest.TestCase):
                 (install / "prefix").chmod(0o755)
             self.assertEqual((install / "prefix/system.reg").read_bytes(), b"")
 
+    def build_seed_harness(self) -> Path:
+        """The elevated runner's first-time setup (0027) and runtime sync (0007), taken from the patches, as
+        a program: `seed setup|sync <root>` prints the startup events. The seed is app/data-seed in the
+        working directory. READDIR_FAIL=n makes the n-th readdir fail with EIO, MARKER_FAIL=open|close the
+        marker of a complete setup."""
+        if os.name != "posix":
+            self.skipTest("POSIX C11 host test for the runner's setup runs on Linux/CI")
+        cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available on host")
+        patches = Path(__file__).resolve().parents[1] / "patches/prospero-win"
+        functions = []
+        for title, names in (
+            ("TrinityXSX-runner-main-loop", ("trinityxsx_read_stamp", "trinityxsx_copy_file_atomic",
+                                             "trinityxsx_copy_xcl_tree",
+                                             "trinityxsx_sync_runtime_elevated")),
+            ("Finish-an-interrupted-first-time-setup", ("trinityxsx_fill_missing_tree",
+                                                        "trinityxsx_complete_seed_elevated")),
+        ):
+            (patch,) = patches.glob(f"*-{title}*.patch")
+            added = "".join(line[1:] + "\n" for line in patch.read_text(encoding="utf-8").split("\n")
+                            if line.startswith("+") and not line.startswith("+++ "))
+            for name in names:
+                found = re.search(rf"^static \w+ {name}\(.*?^}}\n", added, re.M | re.S)
+                self.assertIsNotNone(found, f"{name} is not in {patch.name}")
+                functions.append(found.group())
+        harness = self.root / "test_seed.c"
+        binary = self.root / "seed"
+        harness.write_text(
+            """
+            #define _GNU_SOURCE
+            #include <dirent.h>
+            #include <errno.h>
+            #include <fcntl.h>
+            #include <limits.h>
+            #include <stdarg.h>
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <string.h>
+            #include <sys/stat.h>
+            #include <unistd.h>
+            #define PS5LOG_LOG(...) ((void)fprintf(stderr, __VA_ARGS__), (void)fputc(10, stderr))
+            #define TRINITYXSX_SEED_COMPLETE "/prefix/.trinityxsx-seed-complete"
+            static const char *const runtime_roots[] = { "app" };
+            static void trinityxsx_startup(const char *stage, int status, int detail)
+            {
+                printf("%s %d %d\\n", stage, status, detail);
+            }
+            static void trinityxsx_problem(const char *stage, int code) { printf("problem %s %d\\n", stage, code); }
+
+            struct dirent *__real_readdir(DIR *dir);
+            struct dirent *__wrap_readdir(DIR *dir)
+            {
+                static int calls;
+                const char *fail = getenv("READDIR_FAIL");
+                if (fail && ++calls == atoi(fail)) { errno = EIO; return NULL; }
+                return __real_readdir(dir);
+            }
+            static int marker_fd = -1;
+            int __real_open(const char *path, int flags, ...);
+            int __wrap_open(const char *path, int flags, ...)
+            {
+                const char *fail = getenv("MARKER_FAIL");
+                int marker = strstr(path, TRINITYXSX_SEED_COMPLETE) != NULL;
+                va_list list;
+                va_start(list, flags);
+                int mode = flags & O_CREAT ? va_arg(list, int) : 0;
+                va_end(list);
+                if (marker && fail && !strcmp(fail, "open")) { errno = EACCES; return -1; }
+                int fd = __real_open(path, flags, mode);
+                if (marker) marker_fd = fd;
+                return fd;
+            }
+            int __real_close(int fd);
+            int __wrap_close(int fd)
+            {
+                const char *fail = getenv("MARKER_FAIL");
+                int result = __real_close(fd);
+                if (fd == marker_fd && fail && !strcmp(fail, "close")) { errno = EIO; return -1; }
+                return result;
+            }
+            """
+            + "\n".join(functions)
+            + """
+            int main(int argc, char **argv)
+            {
+                if (argc != 3) return 2;
+                if (!strcmp(argv[1], "setup")) trinityxsx_complete_seed_elevated(argv[2]);
+                else trinityxsx_sync_runtime_elevated(argv[2]);
+                return 0;
+            }
+            """,
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--wrap=readdir,--wrap=open,--wrap=close",
+             str(harness), "-o", str(binary)],
+            check=True,
+        )
+        for name in ("prefix/drive_c/XCL/xcl-library.exe", "prefix/drive_c/XCL/D3D12/core.dll",
+                     "prefix/drive_c/windows/system32/ntdll.dll", "prefix/drive_c/windows/win.ini",
+                     "profiles/profiles.lst", "profiles/trinityxsx-library.profile",
+                     "prefix/drive_c/XCL/runtime-stamp.txt"):
+            file = self.root / "app/data-seed" / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(f"seed {file.name}", encoding="utf-8")
+        return binary
+
+    def run_seed(self, binary: Path, step: str, root: Path, **env: str) -> list[str]:
+        return subprocess.run([str(binary), step, str(root)], cwd=self.root, env={**os.environ, **env},
+                              capture_output=True, text=True, check=True).stdout.splitlines()
+
+    def missing_from(self, install: Path, folder: str) -> list[str]:
+        seed = self.root / "app/data-seed"
+        return [str(file.relative_to(seed)) for file in sorted((seed / folder).rglob("*"))
+                if file.is_file() and file.name != "runtime-stamp.txt"
+                and not (install / file.relative_to(seed)).is_file()]
+
+    def test_a_setup_that_could_not_read_the_seed_is_not_marked_complete(self):
+        binary = self.build_seed_harness()
+        failed = [f"seed-repair-elevated 1 {errno.EIO}"]
+        for call in range(1, 1000):
+            install = self.root / f"setup-{call}"
+            (install / "prefix").mkdir(parents=True)
+            events = self.run_seed(binary, "setup", install, READDIR_FAIL=str(call))
+            marker = install / "prefix/.trinityxsx-seed-complete"
+            if marker.exists() and not self.missing_from(install, "."):
+                break  # the walk has fewer calls than this
+            with self.subTest(failed_readdir=call):
+                self.assertEqual(events[:1], failed)
+                self.assertFalse(marker.exists())
+                self.assertEqual(self.run_seed(binary, "setup", install)[0].split()[:2], ["seed-repair-elevated", "0"])
+                self.assertEqual(self.missing_from(install, "."), [])
+                self.assertTrue(marker.exists())
+                self.assertEqual(self.run_seed(binary, "setup", install), [])  # the walk runs once
+        self.assertGreater(call, 20)
+
+    def test_a_setup_without_its_marker_is_not_called_complete(self):
+        binary = self.build_seed_harness()
+        for step, error in (("open", errno.EACCES), ("close", errno.EIO)):
+            with self.subTest(step=step):
+                install = self.root / f"marker-{step}"
+                (install / "prefix").mkdir(parents=True)
+                self.assertEqual(self.run_seed(binary, "setup", install, MARKER_FAIL=step),
+                                 [f"seed-repair-elevated 2 {error}"])
+                self.assertEqual(self.missing_from(install, "."), [])
+                self.assertEqual(self.run_seed(binary, "setup", install), ["seed-repair-elevated 0 0"])
+
+    def test_a_runtime_sync_that_could_not_read_the_seed_is_not_stamped(self):
+        binary = self.build_seed_harness()
+        for call in range(1, 1000):
+            install = self.root / f"sync-{call}"
+            (install / "prefix").mkdir(parents=True)
+            events = self.run_seed(binary, "sync", install, READDIR_FAIL=str(call))
+            stamp = install / "prefix/drive_c/XCL/runtime-stamp.txt"
+            if stamp.exists() and not self.missing_from(install, "prefix/drive_c/XCL"):
+                break
+            with self.subTest(failed_readdir=call):
+                self.assertEqual(events, [f"runtime-sync-elevated 1 {errno.EIO}"])
+                self.assertFalse(stamp.exists())
+                self.assertEqual(self.run_seed(binary, "sync", install)[0].split()[0], "runtime-updated-elevated")
+                self.assertEqual(self.missing_from(install, "prefix/drive_c/XCL"), [])
+                self.assertEqual(self.run_seed(binary, "sync", install)[0].split()[0], "runtime-current-elevated")
+        self.assertGreater(call, 5)
+
     def test_sce_sys_prosperostore_metadata_is_valid(self):
         repo_root = Path(__file__).resolve().parent.parent
         param = json.loads((repo_root / "sce_sys/param.json").read_text(encoding="utf-8-sig"))
