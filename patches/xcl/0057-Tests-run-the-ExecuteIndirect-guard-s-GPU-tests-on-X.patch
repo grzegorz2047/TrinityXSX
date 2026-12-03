@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 11:40:20 +0100
+Subject: [PATCH] Tests: run the ExecuteIndirect guard's GPU tests on XCL's
+ adapter
+
+indirect_guard's tests made their device with D3D12CreateDevice(None), the
+default adapter. On a laptop with an Intel UHD beside an RTX 3060 that is
+the Intel GPU, which XCL does not run on (it takes XCL_ADAPTER, else the
+first adapter in high-performance order). There the dispatch read the
+counts its slot held before the guard's write: [7, 1, 1] ran 0 groups
+alone (a zeroed slot) and 42 after the draw test (its first case, 3 x 2 x
+7, left in slot 0). The tests now use the GPU test bench's device
+(runner::device()), the same adapter choice as the title's device and the
+clamp and bind GPU tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/indirect_guard.rs | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/indirect_guard.rs b/crates/xcl/src/hle/d3d12x/indirect_guard.rs
+index e34169cf..076c14c5 100644
+--- a/crates/xcl/src/hle/d3d12x/indirect_guard.rs
++++ b/crates/xcl/src/hle/d3d12x/indirect_guard.rs
+@@ -450,21 +450,25 @@ fn report(g: &Guard) {
+ mod tests {
+     use super::super::list_x;
+     use super::*;
+-    use crate::gpu::{fence, recomp::runner::skip_test};
+-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
++    use crate::gpu::{fence, recomp::runner::{self, skip_test}};
+ 
+     type Close = unsafe extern "system" fn(*mut c_void) -> windows::core::HRESULT;
+ 
+     /// the guard (and its count of what was out of range) is the device's: one test at a time
+     static ONE: Mutex<()> = Mutex::new(());
+ 
++    /// The device on the adapter XCL runs on (`XCL_ADAPTER`, else the first in high-performance
++    /// order). `D3D12CreateDevice(None)` takes the default adapter instead: on a laptop with two
++    /// GPUs its integrated one, where the dispatch read the counts the slot held before the
++    /// program's write (Intel UHD: 0 groups alone, 42 after the draw test).
+     unsafe fn device() -> Option<ID3D12Device> {
+-        let mut dev: Option<ID3D12Device> = None;
+-        if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+-            skip_test("no GPU");
+-            return None;
++        match runner::device() {
++            Ok(dev) => Some(dev),
++            Err(_) => {
++                skip_test("no GPU");
++                None
++            }
+         }
+-        dev
+     }
+ 
+     /// A buffer the CPU and the GPU see, and its mapping.
+-- 
+2.48.1.windows.1
+

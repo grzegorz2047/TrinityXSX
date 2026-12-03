@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:08:24 +0100
+Subject: [PATCH] D3D12.X: say a two-pass mesh pipeline's views, and
+ XCL_TWO_PASS_NO_VIEW_INSTANCING
+
+On the PS5 the GPU hangs when the two-pass pass-through mesh shader outputs anything (zero
+output passes; a PS that does nothing and degenerate positions still hang). RADV there gives a
+mesh shader a per-primitive layer output when the pipeline has views, and runs a group of more
+than 85 triangles in parts that wait on each other. The two-pass pipeline copies the title's
+VIEW_INSTANCING. The first 8 such pipelines now log their view count and the pass-through's
+vertices / triangles a group; XCL_TWO_PASS_NO_VIEW_INSTANCING=1 leaves the views out (a diagnostic).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/real.rs | 48 ++++++++++++++++++++++++++++++-
+ 1 file changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index e9e7e052..00220eba 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -9849,6 +9849,41 @@ pub(crate) unsafe fn replay_mesh_record(
+ }
+ 
+ /// The passthrough mesh shader emits triangles for both translated MS and GS pipelines.
++/// `XCL_TWO_PASS_NO_VIEW_INSTANCING=1` (diagnostic): a console MS's two-pass mesh pipeline leaves
++/// out the title's view instancing. With views, RADV on the PS5 gives a mesh shader a per-primitive
++/// layer output, and one of more than 85 triangles then runs in parts that wait on each other.
++fn two_pass_no_view_instancing() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("XCL_TWO_PASS_NO_VIEW_INSTANCING").is_ok_and(|v| v.trim() == "1");
++        if on {
++            crate::xlog_warn!("D3D12.X: two-pass mesh pipelines leave out the title's view instancing (XCL_TWO_PASS_NO_VIEW_INSTANCING=1)");
++        }
++        on
++    })
++}
++
++/// The view instance count of a pipeline stream's VIEW_INSTANCING subobject (0: none).
++fn view_instance_count(subs: &[(u32, &[u8])]) -> u32 {
++    subs.iter()
++        .find(|(ty, p)| *ty == 22 && p.len() >= 4)
++        .map(|(_, p)| u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
++        .unwrap_or(0)
++}
++
++/// Says (for the first few) how many views a two-pass mesh pipeline has and how many triangles
++/// its pass-through outputs a group: with views and over 85 triangles RADV on the PS5 splits it.
++fn note_two_pass_view_instancing(subs: &[(u32, &[u8])], record: &crate::gpu::recomp::MsInterface) {
++    static N: AtomicU64 = AtomicU64::new(0);
++    let n = N.fetch_add(1, Ordering::Relaxed);
++    if n < 8 {
++        crate::xlog_info!(
++            "D3D12.X: two-pass mesh pipeline #{}: {} view instance(s), pass-through of {} vertices / {} triangles a group",
++            n + 1, view_instance_count(subs), record.max_vertices, record.max_primitives
++        );
++    }
++}
++
+ /// A pixel shader that reads only the position and writes nothing (`XCL_TWO_PASS_TRIVIAL_PS`).
+ const TRIVIAL_PS: &str = "void main(float4 p : SV_Position) {}\n";
+ 
+@@ -9877,6 +9912,15 @@ fn two_pass_mesh_stream(rs: *mut c_void, ms: &[u8], ps: Option<&[u8]>) -> Stream
+     out
+ }
+ 
++#[cfg(test)]
++#[test]
++fn a_streams_view_instance_count_is_read_from_its_view_instancing_subobject() {
++    let views = 4u32.to_le_bytes();
++    assert_eq!(view_instance_count(&[(8, &[0u8; 8][..]), (22, &views[..])]), 4);
++    assert_eq!(view_instance_count(&[(8, &[0u8; 8][..])]), 0, "none");
++    assert_eq!(view_instance_count(&[(22, &[1u8, 0][..])]), 0, "too short");
++}
++
+ #[cfg(test)]
+ #[test]
+ fn the_trivial_two_pass_pixel_shader_compiles() {
+@@ -10498,8 +10542,10 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
+     };
+     // the title's state (blend, rasteriser, depth, formats …) with XCL's RS and shaders
+     let mut out = two_pass_mesh_stream(rs, &tp.ms, ps.as_deref());
++    note_two_pass_view_instancing(&subs, &tp.record);
+     for (ty, payload) in &subs {
+-        let skip = [0, 2, 14, 19, 24, 25].contains(ty); // RS, PS, topology, cached PSO, AS, MS
++        // (XCL_TWO_PASS_NO_VIEW_INSTANCING: the title's view instancing left out, a diagnostic)
++        let skip = [0, 2, 14, 19, 24, 25].contains(ty) || (*ty == 22 && two_pass_no_view_instancing()); // RS, PS, topology, cached PSO, AS, MS
+         if !skip {
+             let (_, palign) = super::null::subobject_payload(*ty).unwrap_or((0, 4));
+             // BLEND: clear BlendEnable / LogicOpEnable on integer render targets (PC D3D12 rejects them)

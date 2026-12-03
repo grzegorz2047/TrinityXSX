@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:52:23 +0100
+Subject: [PATCH] Run the test of synced registry saves and document Wine patch
+ 0995
+
+Wine patch 0995 (from the TrinityXSX overlay) makes the server sync a saved
+registry file before it renames it over the old one. Its PC test,
+tests/test_wine_registry_sync.py, preloads tests/wine_registry_sync.c into
+the host Wine's server to see what was synced at each rename and to make
+fsync fail; both files come from the overlay too.
+
+The test runs in make's test and wine-check targets after the test of
+commits the host cannot back, the files and the Wine patch are allowlisted
+as 0014 does, and docs/WINE_PS5_BUILD.md describes 0995 in its table of
+the series.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Makefile                  | 2 ++
+ PUBLICATION_ALLOWLIST.txt | 3 +++
+ docs/WINE_PS5_BUILD.md    | 1 +
+ 3 files changed, 6 insertions(+)
+
+diff --git a/Makefile b/Makefile
+index a1cf350..0995a26 100644
+--- a/Makefile
++++ b/Makefile
+@@ -196,6 +196,7 @@ test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/classify_x86 $(BUILD)/dbt_differe
+ 	python3 tests/test_wine_builtin_classes.py
+ 	python3 tests/test_wine_fiber_stacks.py
+ 	python3 tests/test_wine_commit_no_memory.py
++	python3 tests/test_wine_registry_sync.py
+ 	python3 tests/test_d3d12_control.py
+ 	python3 tests/test_wine_dib_section.py
+ 	python3 tests/test_wow64native_scaffold.py
+@@ -273,6 +274,7 @@ wine-check: test
+ 	python3 tests/test_wine_builtin_classes.py
+ 	python3 tests/test_wine_fiber_stacks.py
+ 	python3 tests/test_wine_commit_no_memory.py
++	python3 tests/test_wine_registry_sync.py
+ 	python3 tests/test_d3d12_control.py
+ 	python3 tests/test_wine_dib_section.py
+ 
+diff --git a/PUBLICATION_ALLOWLIST.txt b/PUBLICATION_ALLOWLIST.txt
+index abbab26..2fdff0b 100644
+--- a/PUBLICATION_ALLOWLIST.txt
++++ b/PUBLICATION_ALLOWLIST.txt
+@@ -455,6 +455,8 @@ tests/wine_fiber_stacks.c
+ tests/test_wine_commit_no_memory.py
+ tests/wine_commit_no_memory.c
+ tests/wine_mprotect_fail.c
++tests/test_wine_registry_sync.py
++tests/wine_registry_sync.c
+ tests/test_d3d12_control.py
+ tests/d3d12_control.c
+ wine/patches/0884-server-ps5-poll-for-directory-changes.patch
+@@ -668,4 +670,5 @@ wine/patches/0983-ntdll-ps5-name-the-occupant-of-a-refused-reservation.patch
+ wine/patches/0984-win32u-ps5-tell-windows-when-the-controller-comes-or-goes.patch
+ wine/patches/0986-ntdll-keep-a-host-page-whole-when-accesses-beside-an-inaccessible-page-run-hot.patch
+ wine/patches/0994-ntdll-undo-a-commit-the-host-cannot-back.patch
++wine/patches/0995-server-sync-a-saved-registry-file-before-it-replaces-the-old-one.patch
+ tests/test_wine_mouse_wheel.py
+diff --git a/docs/WINE_PS5_BUILD.md b/docs/WINE_PS5_BUILD.md
+index 3c9a01f..1639b9e 100644
+--- a/docs/WINE_PS5_BUILD.md
++++ b/docs/WINE_PS5_BUILD.md
+@@ -141,6 +141,7 @@ before evaluating a candidate built from that cache.
+ | 0984 | `win32u`: when the title's gamepad connects or disconnects (`pw_wine_pad_changes`, which also wakes the input fd), the PS5 user driver posts `WM_DEVICECHANGE` with `DBT_DEVNODES_CHANGED` to the top-level windows, as Windows does through the plug and play service a title cannot run. Some games only look for a lost XInput controller again when told (Unreal Engine 4); see [XInput controller](#xinput-controller) |
+ | 0986 | `ntdll`: accesses that 0974 steps over beside a protected page are counted, reads too. When a host page has had 256 of them, a write beside a read-only page is still reported there, and any other access gives the host page the union of its pages' protections, as before 0974, until a protection in it changes. Beside an inaccessible page nothing ended the stepping: Unity's Mono garbage collector (Darkwood) took about 13,000 steps a second and ran at 5 fps |
+ | 0994 | `ntdll`: a commit the host cannot back leaves no page committed. On the PS5 a page that becomes accessible needs direct memory, which `__wine_ps5_mprotect` gives; when none was left it failed, but `set_vprot` had already marked the pages committed, and a write to such a page in a write-watch view was taken as resolved without the page ever being backed, so the thread faulted on the same instruction forever. `set_vprot` now puts the pages' protections back (kept as runs on the stack), gives their host pages their old protections and releases the whole host pages left uncommitted; the commit, protection change or placeholder replacement fails with `STATUS_NO_MEMORY` and a reserved page touched afterwards is an access violation. A fault whose committed page cannot be backed (ending a write watch or a guard page, the subpage steps of 0974 and 0986) is raised as `STATUS_IN_PAGE_ERROR` with `STATUS_NO_MEMORY` as its third parameter, and a stack that cannot grow (0604) raises `STATUS_STACK_OVERFLOW` and keeps its guard page. On a PC, `tests/test_wine_commit_no_memory.py` preloads `tests/wine_mprotect_fail.c`, which makes `mprotect` fail with `ENOMEM` in a window of addresses the test program arms, with 4 KiB and with 16 KiB host pages (`WINE_HOST_PAGE_SIZE`) |
++| 0995 | `server`: a saved registry file is flushed and synced before it is renamed over `system.reg`, `user.reg` or `userdef.reg`. The rename used to be all there was, so a power loss could leave the new name on the disk without its data: an empty registry file, with which the server ends during `init_environment`. If the data does not reach the disk the old file stays and the next save tries again; where a file cannot be synced at all it is saved as before. The server handles no request meanwhile, and only branches that changed are saved, every 30 seconds. On a PC, `tests/test_wine_registry_sync.py` preloads `tests/wine_registry_sync.c` into the host Wine's server and checks what was synced at each rename |
+ 
+ ## Allocator
+ 

@@ -1,0 +1,316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:37:53 +0100
+Subject: [PATCH] Use 2 MiB superpages for large direct-memory commits on PS5
+
+On PS5, each process shares a fixed pool of 16,384 hardware CPU page tables
+and 16,384 GPU page tables. Previously, pw_wine_dmem_ps5 allocated and mapped
+every direct-memory commit with 16 KiB alignment, so multi-MiB and multi-GiB
+commitments (such as 3+ GiB contiguous windows or coalesced memory pools)
+burned one L1 hardware page table per 2 MiB (thousands of page tables).
+
+Isolate any 2 MiB-aligned interior span in pw_wine_dmem when the run table
+has room, and request 2 MiB physical/map alignment in pw_wine_dmem_ps5 for
+whole 2 MiB multiples with automatic fallback to 16 KiB on fragmentation or
+kernel refusal.
+---
+ tests/test_pw_wine_dmem.c     | 42 ++++++++++++++++++++++++++
+ tests/test_pw_wine_dmem_ps5.c | 57 +++++++++++++++++++++++++++++++----
+ wine/ps5/pw_wine_dmem.c       | 47 +++++++++++++++++++++++++++--
+ wine/ps5/pw_wine_dmem_ps5.c   | 33 +++++++++++++++-----
+ 4 files changed, 163 insertions(+), 16 deletions(-)
+
+diff --git a/tests/test_pw_wine_dmem.c b/tests/test_pw_wine_dmem.c
+index 430eb12..14a890b 100644
+--- a/tests/test_pw_wine_dmem.c
++++ b/tests/test_pw_wine_dmem.c
+@@ -354,6 +354,47 @@ static void test_remove_regions(void)
+     model_unmap(NULL, at(450), 8 * PAGE);
+ }
+ 
++/* Spanning a 2 MiB-aligned interior isolates it and rolls back cleanly on failure. */
++static void test_superpage_split_and_rollback(void)
++{
++    const size_t large = (size_t)2 << 20;
++    const uintptr_t base = at(16);
++    const uintptr_t mid = (base + large - 1) & ~(uintptr_t)(large - 1);
++    if (mid > base && mid + large + PAGE <= at(272)) {
++        /* Partial failure on the middle piece rolls back the head cleanly. */
++        fail_allocate = 2;
++        assert(pw_wine_dmem_replace(&dmem, mid - PAGE, large + 2 * PAGE, 3) == -1);
++        assert(allocated_pages() == 0 && dmem.run_count == 0);
++        check_consistent();
++
++        /* Partial failure on the tail piece rolls back head + middle cleanly. */
++        fail_allocate = 3;
++        assert(pw_wine_dmem_replace(&dmem, mid - PAGE, large + 2 * PAGE, 3) == -1);
++        assert(allocated_pages() == 0 && dmem.run_count == 0);
++        check_consistent();
++
++        /* Full commit succeeds and keeps all pages consistent. */
++        assert(pw_wine_dmem_replace(&dmem, mid - PAGE, large + 2 * PAGE, 3) == 0);
++        assert(allocated_pages() == (large / PAGE) + 2);
++        check_consistent();
++        assert(pw_wine_dmem_replace(&dmem, mid - PAGE, large + 2 * PAGE, 0) == 0);
++        assert(allocated_pages() == 0 && dmem.run_count == 0);
++        check_consistent();
++    } else {
++        /* Aligned start: two pieces (2 MiB interior + 1-page tail). */
++        fail_allocate = 2;
++        assert(pw_wine_dmem_replace(&dmem, mid, large + PAGE, 3) == -1);
++        assert(allocated_pages() == 0 && dmem.run_count == 0);
++        check_consistent();
++        assert(pw_wine_dmem_replace(&dmem, mid, large + PAGE, 3) == 0);
++        assert(allocated_pages() == (large / PAGE) + 1);
++        check_consistent();
++        assert(pw_wine_dmem_replace(&dmem, mid, large + PAGE, 0) == 0);
++        assert(allocated_pages() == 0 && dmem.run_count == 0);
++        check_consistent();
++    }
++}
++
+ int main(void)
+ {
+     PwWineDmemStats stats;
+@@ -376,6 +417,7 @@ int main(void)
+     test_merge_and_failures();
+     test_random();
+     test_remove_regions();
++    test_superpage_split_and_rollback();
+     pw_wine_dmem_stats(&dmem, &stats);
+     /* memory was backed on both sides of 4 GiB */
+     assert(!straddles ||
+diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
+index 6c9ac9f..fc0e46d 100644
+--- a/tests/test_pw_wine_dmem_ps5.c
++++ b/tests/test_pw_wine_dmem_ps5.c
+@@ -28,8 +28,9 @@ int __wine_ps5_mprotect(void *address, size_t bytes, int protection);
+ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count);
+ void __wine_ps5_memory_budget(unsigned long long *total, unsigned long long *available);
+ 
+-enum { PAGE = 0x4000, PHYS_PAGES = 1024, COUNTERS = 10 };
+-static int phys_fd, refuse_map, cpu_only_refused;
++enum { PAGE = 0x4000, LARGE_PAGE = 0x200000, PHYS_PAGES = 1024, COUNTERS = 10 };
++static int phys_fd, refuse_map, cpu_only_refused, refuse_large_alloc;
++static unsigned large_alloc_hits, large_map_hits;
+ static unsigned char allocated[PHYS_PAGES];
+ static size_t budget_pool, budget_free;
+ /* budget_from_pages: the free block is the largest run of free pages. */
+@@ -98,10 +99,20 @@ int sceKernelReserveVirtualRange(void **address, size_t bytes, int flags, size_t
+ }
+ int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type, int64_t *offset)
+ {
+-    unsigned count = (unsigned)(bytes / PAGE), run = 0;
+-    assert(alignment == PAGE && type == 0x0c);
++    unsigned count = (unsigned)(bytes / PAGE), align_pages = (unsigned)(alignment / PAGE), run = 0;
++    assert((alignment == PAGE || alignment == LARGE_PAGE) && type == 0x0c);
++    if (alignment == LARGE_PAGE) {
++        if (refuse_large_alloc) return (int)0x8002000c;
++        large_alloc_hits++;
++    }
+     for (unsigned p = 0; p < PHYS_PAGES; p++) {
+-        run = allocated[p] ? 0 : run + 1;
++        if (allocated[p]) {
++            run = 0;
++            continue;
++        }
++        if (run == 0 && (p % align_pages) != 0)
++            continue;
++        run++;
+         if (run == count) {
+             memset(&allocated[p + 1 - count], 1, count);
+             *offset = (int64_t)(p + 1 - count) * PAGE;
+@@ -114,7 +125,8 @@ int sceKernelMapDirectMemory(void **address, size_t bytes, int protection, int f
+                              size_t alignment)
+ {
+     void *at;
+-    (void)alignment;
++    assert(alignment == PAGE || alignment == LARGE_PAGE);
++    if (alignment == LARGE_PAGE) large_map_hits++;
+     if (refuse_map || (protection & 4)) return (int)0x80020016;
+     /* A kernel that wants the GPU bits refuses CPU-only memory. */
+     if (cpu_only_refused && protection == 3) return (int)0x80020016;
+@@ -435,6 +447,39 @@ int main(void)
+         refuse_map = 0;
+     }
+     assert(!__wine_ps5_munmap(base, 8 * PAGE) && used() == 0);
++    /* A multi-MiB commit crossing a 2 MiB boundary isolates the 2 MiB-aligned
++     * interior so allocate() and map() use 2 MiB superpage alignment; if 2 MiB
++     * allocation is refused, it transparently falls back to 16 KiB alignment. */
++    {
++        const size_t span = 3 * LARGE_PAGE;
++        uint8_t *raw = mmap(NULL, span + LARGE_PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        uint8_t *aligned;
++        assert(raw != MAP_FAILED);
++        aligned = (uint8_t *)(((uintptr_t)raw + LARGE_PAGE - 1) & ~(uintptr_t)(LARGE_PAGE - 1));
++        assert(munmap(raw, span + LARGE_PAGE) == 0);
++        assert(!sceKernelReserveVirtualRange((void **)&aligned, span, 0x90, PAGE));
++        __wine_ps5_dmem_region(aligned, span);
++
++        large_alloc_hits = large_map_hits = 0;
++        /* Commit 2 MiB + 2 pages starting 1 page before a 2 MiB boundary. */
++        assert(!__wine_ps5_mprotect(aligned + LARGE_PAGE - PAGE, LARGE_PAGE + 2 * PAGE, PROT_READ | PROT_WRITE));
++        assert(large_alloc_hits == 1 && large_map_hits == 1);
++        assert(used() == (LARGE_PAGE / PAGE) + 2);
++        assert(!__wine_ps5_munmap(aligned, span) && used() == 0);
++
++        /* With 2 MiB allocation refused and page 0 busy (so 16 KiB fallback gets
++         * an unaligned offset), the commit still succeeds via 16 KiB fallback. */
++        assert(!sceKernelReserveVirtualRange((void **)&aligned, span, 0x90, PAGE));
++        __wine_ps5_dmem_region(aligned, span);
++        assert(!__wine_ps5_mprotect(aligned + 2 * LARGE_PAGE, PAGE, PROT_READ | PROT_WRITE));
++        refuse_large_alloc = 1;
++        large_alloc_hits = large_map_hits = 0;
++        assert(!__wine_ps5_mprotect(aligned, LARGE_PAGE + PAGE, PROT_READ | PROT_WRITE));
++        assert(large_alloc_hits == 0 && large_map_hits == 0);
++        assert(used() == (LARGE_PAGE / PAGE) + 2);
++        refuse_large_alloc = 0;
++        assert(!__wine_ps5_munmap(aligned, span) && used() == 0);
++    }
+     test_heap();
+     printf("wine dmem ps5 glue passed: pass-through before and outside the regions, commit, protect, "
+            "a mapping across the edge, private and shared file views, munmap, a region given back and taken again, "
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+index c431421..a8909e5 100644
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -2,7 +2,7 @@
+ #include "pw_wine_dmem.h"
+ #include <string.h>
+ 
+-enum { READ_WRITE = PW_WINE_DMEM_READ | PW_WINE_DMEM_WRITE };
++enum { READ_WRITE = PW_WINE_DMEM_READ | PW_WINE_DMEM_WRITE, LARGE_PAGE = 0x200000 };
+ 
+ static void lock(PwWineDmem *d)
+ {
+@@ -159,6 +159,47 @@ failed:
+     return -1;
+ }
+ 
++/* Back [address, +bytes), isolating any 2 MiB-aligned interior span as its own
++ * run when the table has room so the backend can back it with 2 MiB superpages
++ * instead of consuming one L1 hardware page table per 2 MiB. */
++static int back_aligned(PwWineDmem *d, uintptr_t address, size_t bytes, unsigned protection)
++{
++    const uintptr_t end = address + bytes;
++    const uintptr_t mask = (uintptr_t)LARGE_PAGE - 1;
++    uintptr_t mid_start, mid_end;
++    uint32_t pieces;
++
++    if (d->ops.page >= LARGE_PAGE || (LARGE_PAGE % d->ops.page) != 0 || bytes <= LARGE_PAGE)
++        return back(d, address, bytes, protection);
++
++    mid_start = (address + mask) & ~mask;
++    mid_end = end & ~mask;
++    if (mid_start < address || mid_end <= mid_start || (mid_start == address && mid_end == end))
++        return back(d, address, bytes, protection);
++
++    pieces = (uint32_t)(mid_start > address) + 1u + (uint32_t)(end > mid_end);
++    if (d->run_count + pieces > d->run_capacity)
++        return back(d, address, bytes, protection);
++
++    if (mid_start > address && back(d, address, mid_start - address, protection))
++        return -1;
++    if (back(d, mid_start, mid_end - mid_start, protection)) {
++        if (mid_start > address) {
++            (void)d->ops.unmap(d->ops.context, address, mid_start - address);
++            forget(d, address, mid_start);
++            (void)d->ops.reserve(d->ops.context, address, mid_start - address);
++        }
++        return -1;
++    }
++    if (end > mid_end && back(d, mid_end, end - mid_end, protection)) {
++        (void)d->ops.unmap(d->ops.context, address, mid_end - address);
++        forget(d, address, mid_end);
++        (void)d->ops.reserve(d->ops.context, address, mid_end - address);
++        return -1;
++    }
++    return 0;
++}
++
+ int pw_wine_dmem_init(PwWineDmem *d, const PwWineDmemOps *ops, PwWineDmemRun *runs,
+                       uint32_t capacity, unsigned zero_fill)
+ {
+@@ -280,7 +321,7 @@ int pw_wine_dmem_replace(PwWineDmem *d, uintptr_t address, size_t bytes, unsigne
+     /* If the reservation is refused the range is merely free, and a fixed
+      * map still takes it. */
+     if (d->ops.reserve(d->ops.context, address, bytes)) d->stats.failures++;
+-    status = protection ? back(d, address, bytes, protection) : 0;
++    status = protection ? back_aligned(d, address, bytes, protection) : 0;
+     unlock(d);
+     return status;
+ }
+@@ -321,7 +362,7 @@ int pw_wine_dmem_protect(PwWineDmem *d, uintptr_t address, size_t bytes, unsigne
+             uintptr_t to = i < d->run_count && d->runs[i].address < high ? d->runs[i].address : high;
+             if (protection) {
+                 if (d->run_count + 1 > d->run_capacity) goto failed;
+-                if (back(d, at, to - at, protection)) goto counted;
++                if (back_aligned(d, at, to - at, protection)) goto counted;
+                 i = first_after(d, to);
+             }
+             at = to;
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index 03abb8e..40ca6c3 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -32,6 +32,7 @@ extern int sceKernelAvailableDirectMemorySize(int64_t start, int64_t end, size_t
+ 
+ enum {
+     PAGE = 0x4000,
++    LARGE_PAGE = 0x200000,
+     KERNEL_FIXED = 0x10,
+     KERNEL_NO_OVERWRITE = 0x80,
+     MEMORY_TYPE = 0x0c,       /* as ps5-xash3d's heap */
+@@ -82,27 +83,45 @@ static int reserve(void *context, uintptr_t address, size_t bytes)
+ static int allocate(void *context, size_t bytes, int64_t *offset)
+ {
+     uint64_t t0 = slow_start();
+-    int rc;
++    int rc = 1;
+     (void)context;
+-    rc = sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset) != 0;
++    /* Request 2 MiB physical alignment for whole 2 MiB multiples so the PS5
++     * kernel can back multi-MiB/multi-GiB commits with 2 MiB superpages
++     * instead of burning one L1 hardware page table per 2 MiB. Fall back to
++     * 16 KiB alignment if physical memory is too fragmented. */
++    if (bytes >= LARGE_PAGE && (bytes & (LARGE_PAGE - 1)) == 0)
++        rc = sceKernelAllocateMainDirectMemory(bytes, LARGE_PAGE, MEMORY_TYPE, offset) != 0;
++    if (rc)
++        rc = sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset) != 0;
+     slow_end(t0, "allocate", bytes);
+     return rc;
+ }
+-static int map(void *context, uintptr_t address, size_t bytes, int64_t offset)
++static int map_with_prot(uintptr_t address, size_t bytes, int protection, int64_t offset, size_t align)
+ {
+     void *at = (void *)address;
++    int rc = sceKernelMapDirectMemory(&at, bytes, protection, KERNEL_FIXED, offset, align);
++    if (rc && align != PAGE) {
++        at = (void *)address;
++        rc = sceKernelMapDirectMemory(&at, bytes, protection, KERNEL_FIXED, offset, PAGE);
++    }
++    return rc || at != (void *)address;
++}
++static int map(void *context, uintptr_t address, size_t bytes, int64_t offset)
++{
++    const size_t align = (bytes >= LARGE_PAGE &&
++                          (((uint64_t)address | (uint64_t)bytes | (uint64_t)offset) & (LARGE_PAGE - 1)) == 0)
++                         ? LARGE_PAGE : PAGE;
+     uint64_t t0 = slow_start();
+     int rc;
+     (void)context;
+-    rc = sceKernelMapDirectMemory(&at, bytes, map_protection, KERNEL_FIXED, offset, PAGE);
++    rc = map_with_prot(address, bytes, map_protection, offset, align);
+     slow_end(t0, "map", bytes);
+     if (rc && map_protection == CPU_READ_WRITE) {
+         /* Refused CPU-only: the GPU bits, and keep them if they work. */
+-        at = (void *)address;
+-        rc = sceKernelMapDirectMemory(&at, bytes, CPU_GPU_READ_WRITE, KERNEL_FIXED, offset, PAGE);
++        rc = map_with_prot(address, bytes, CPU_GPU_READ_WRITE, offset, align);
+         if (!rc) map_protection = CPU_GPU_READ_WRITE;
+     }
+-    return rc || at != (void *)address;
++    return rc;
+ }
+ static int protect(void *context, uintptr_t address, size_t bytes, unsigned protection)
+ {

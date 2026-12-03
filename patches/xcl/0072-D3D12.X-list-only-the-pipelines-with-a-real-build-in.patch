@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:11:32 +0100
+Subject: [PATCH] D3D12.X: list only the pipelines with a real build in the 2 s
+ retention line
+
+retention_stats (memory reports on) copied every pending pipeline entry into a Vec every 2 s,
+then skipped those with no real pipeline. On the PS5 that was about 84 000 entries, a 2.6 MB
+allocation: in one run it took the allocation ballast at the memory wall and, 2 s later, failed
+for good and ended the process. The entries with no real pipeline are now left out while
+collecting; the line's numbers are the same (retention_stats_from already skipped them).
+
+No new test: the line's counts are unchanged (retention_stats_from's test) and the size of the
+allocation is not observable from a test without an allocator hook.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/pso_async.rs | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/pso_async.rs b/crates/xcl/src/hle/d3d12x/pso_async.rs
+index 0d01b37b..d4846723 100644
+--- a/crates/xcl/src/hle/d3d12x/pso_async.rs
++++ b/crates/xcl/src/hle/d3d12x/pso_async.rs
+@@ -961,17 +961,22 @@ pub fn retention_stats() -> RetentionStats {
+     if !super::memory_report::enabled() {
+         return RetentionStats::default();
+     }
++    // (only builds with a real pipeline: the others are most entries, tens of thousands, and a
++    // list of them all was a few MB every 2 s, taken when memory is short)
+     let mut builds = Vec::new();
+     for shard in &PENDING.shards {
+         let entries = shard.lock().unwrap();
+-        builds.extend(entries.iter().flat_map(|map| map.values()).map(|pending| {
++        builds.extend(entries.iter().flat_map(|map| map.values()).filter_map(|pending| {
+             let build = &pending.build;
+-            (
+-                Arc::as_ptr(build) as usize,
+-                build.real.load(Ordering::Acquire),
+-                build.last_use_frame.load(Ordering::Relaxed),
+-                build.completed_frame.load(Ordering::Relaxed),
+-            )
++            let real = build.real.load(Ordering::Acquire);
++            (real != 0).then(|| {
++                (
++                    Arc::as_ptr(build) as usize,
++                    real,
++                    build.last_use_frame.load(Ordering::Relaxed),
++                    build.completed_frame.load(Ordering::Relaxed),
++                )
++            })
+         }));
+     }
+     retention_stats_from(super::present::presents(), builds)

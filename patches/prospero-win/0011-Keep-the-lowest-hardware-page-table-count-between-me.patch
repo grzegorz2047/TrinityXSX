@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:38:41 +0100
+Subject: [PATCH] Keep the lowest hardware page-table count between memory
+ ticks
+
+0010 asks sceKernelGetPageTableStats once per memory tick, 300 ticks
+apart. A title that runs out of page tables stops within a second of
+the failing allocation, so the last count logged can be seconds older
+than the moment it ran out.
+
+The count is now also asked every 30 ticks, with the flexible-memory
+check. note_page_table_stats keeps the lowest free count of each side,
+which the memory tick logs after 0010's line (PW_WINE64
+page_tables_low_water), and logs at once the first time either side has
+fewer than 512 free (PW_WINE64 page_tables_low). An answer that fails or
+has no total is left out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ native/wine64_main.c | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 65d374e..3e95c3c 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -374,6 +374,39 @@ static uint64_t now_ns(void)
+     return (uint64_t)value.tv_sec * 1000000000u + (uint64_t)value.tv_nsec;
+ }
+ 
++/* The lowest free count sceKernelGetPageTableStats gave on each side. The
++ * memory tick's line is 300 ticks apart, and a title that runs out of page
++ * tables stops within a second of it, so the count is also asked every 30
++ * ticks (note_page_table_stats); the first time either side has fewer than
++ * PW_PAGE_TABLES_LOW free, that is logged at once. */
++enum { PW_PAGE_TABLES_LOW = 512 };
++
++static struct {
++    int cpu_low, gpu_low, warned;
++    unsigned samples;
++} page_table_low = { INT_MAX, INT_MAX, 0, 0 };
++
++static void note_page_table_stats(int status, int cpu_total, int cpu_free, int gpu_total, int gpu_free)
++{
++    if (status || cpu_total <= 0 || gpu_total <= 0) return;
++    page_table_low.samples++;
++    if (cpu_free < page_table_low.cpu_low) page_table_low.cpu_low = cpu_free;
++    if (gpu_free < page_table_low.gpu_low) page_table_low.gpu_low = gpu_free;
++    if (!page_table_low.warned && (cpu_free < PW_PAGE_TABLES_LOW || gpu_free < PW_PAGE_TABLES_LOW)) {
++        page_table_low.warned = 1;
++        PS5LOG_LOG("PW_WINE64 page_tables_low hw_cpu_free=%d/%d hw_gpu_free=%d/%d", cpu_free, cpu_total, gpu_free,
++                   gpu_total);
++    }
++}
++
++static void sample_page_tables(void)
++{
++    int cpu_total = 0, cpu_free = 0, gpu_total = 0, gpu_free = 0;
++    int status = sceKernelGetPageTableStats(&cpu_total, &cpu_free, &gpu_total, &gpu_free);
++
++    note_page_table_stats(status, cpu_total, cpu_free, gpu_total, gpu_free);
++}
++
+ /* How many hardware page tables the process's mappings take, estimated from
+  * the mappings (pw_page_tables.h): every 2 MiB block mapped other than as one
+  * aligned direct-memory superpage takes one, on the CPU and, with GPU access,
+@@ -414,6 +447,10 @@ static void log_page_tables(void)
+                (unsigned long long)tables.gpu.blocks, (unsigned long long)tables.gpu.split,
+                steps, direct_maps, radv_maps,
+                (unsigned long long)((now_ns() - t0) / 1000u));
++    note_page_table_stats(hw_rc, cpu_total, cpu_free, gpu_total, gpu_free);
++    if (page_table_low.samples)
++        PS5LOG_LOG("PW_WINE64 page_tables_low_water hw_cpu_low=%d hw_gpu_low=%d samples=%u",
++                   page_table_low.cpu_low, page_table_low.gpu_low, page_table_low.samples);
+ }
+ 
+ /* [runtime] fast_clock: the readers pw_tsc_measure takes. */
+@@ -3301,6 +3338,7 @@ int main(int argc, char **argv)
+                 static int holders_logged;
+                 size_t flexible = 0;
+ 
++                sample_page_tables();
+                 (void)sceKernelAvailableFlexibleMemorySize(&flexible);
+                 if ((holders_logged == 0 && flexible < ((size_t)64 << 20)) ||
+                     (holders_logged == 1 && flexible < ((size_t)4 << 20))) {

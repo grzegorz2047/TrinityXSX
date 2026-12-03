@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@localhost>
+Date: Sun, 29 Nov 2026 02:29:24 +0100
+Subject: [PATCH] Wire TrinityXSX overlay sources into build and allowlist
+
+Add network/web keyboard-mouse input and toast overlay sources from
+standalone/prospero-win-overlay/ to Makefile, build_native.sh, and allowlist.
+---
+ Makefile                  |  8 ++++++--
+ PUBLICATION_ALLOWLIST.txt | 17 +++++++++++++++++
+ tools/build_native.sh     |  4 ++--
+ 3 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 9b3bf08..eaad04c 100644
+--- a/Makefile
++++ b/Makefile
+@@ -72,6 +72,9 @@ $(eval $(call test_rule,test_pw_wine_library,tests/test_pw_wine_library.c native
+ $(eval $(call test_rule,test_pw_hid,tests/test_pw_hid.c src/pw_hid.c,))
+ $(eval $(call test_rule,test_pw_spinner,tests/test_pw_spinner.c src/pw_spinner.c,))
+ $(eval $(call test_rule,test_pw_hid_ps5,tests/test_pw_hid_ps5.c native/pw_hid_ps5.c src/pw_hid.c,-DPW_HID_PS5_HOST_TEST))
++$(eval $(call test_rule,test_pw_netinput,tests/test_pw_netinput.c src/pw_netinput.c,))
++$(eval $(call test_rule,test_pw_netinput_ps5,tests/test_pw_netinput_ps5.c native/pw_netinput_ps5.c src/pw_netinput.c,-DPW_NETINPUT_PS5_HOST_TEST))
++$(eval $(call test_rule,test_pw_webinput,tests/test_pw_webinput.c src/pw_webinput.c src/pw_webinput_page.c src/pw_netinput.c,))
+ $(eval $(call test_rule,test_pw_wine_display,tests/test_pw_wine_display.c native/pw_wine_display.c src/pw_game_profile.c src/pw_app_profile.c src/pw_script_input.c,-pthread))
+ $(eval $(call test_rule,test_pw_wine_dl,tests/test_pw_wine_dl.c wine/ps5/pw_wine_dl.c wine/ps5/pw_wine_prx.c,-pthread))
+ # The modules and the test are linked with --wrap for every __wrap_ name
+@@ -91,6 +94,7 @@ $(eval $(call test_rule,test_pw_ws2_32_libc,tests/test_pw_ws2_32_libc.c wine/ps5
+ $(eval $(call test_rule,test_pw_launcher_render,tests/test_pw_launcher_render.c src/pw_launcher_render.c,))
+ $(eval $(call test_rule,test_pw_pad,tests/test_pw_pad.c src/pw_pad.c,))
+ $(eval $(call test_rule,test_pw_game_menu,tests/test_pw_game_menu.c src/pw_game_menu.c,))
++$(eval $(call test_rule,test_pw_toast,tests/test_pw_toast.c src/pw_toast.c,))
+ $(eval $(call test_rule,test_pw_osk,tests/test_pw_osk.c src/pw_osk.c,))
+ $(eval $(call test_rule,test_pw_osk_ps5,tests/test_pw_osk_ps5.c native/pw_osk_ps5.c src/pw_osk.c src/pw_result.c,-DPW_OSK_PS5_HOST_TEST))
+ $(eval $(call test_rule,test_pw_vm,tests/test_pw_vm.c src/pw_vm.c src/pw_vm_posix.c src/pw_result.c,))
+@@ -148,8 +152,8 @@ $(eval $(call test_rule,test_pw_key_shared,tests/test_pw_key_shared.c,))
+ 
+ TESTS := test_pw_qpc_clock test_pw_key_shared test_pw_diagnostics test_pw_x86_hostexec test_pw_app_profile test_pw_profile_catalog test_pw_present \
+ 	test_pw_wine_heap test_pw_wine_dmem test_pw_wine_dmem_ps5 test_pw_wine_prx test_pw_wine_start test_pw_wine_launch test_pw_script_input test_pw_game_profile test_pw_prefix_temp test_pw_tsc_calibrate test_pw_wine_prefix_cpu test_vk_command_stream test_vk_spsc test_vk_replay test_vk_wire test_vk_codec \
+-	test_pw_wine_library test_pw_wine_display test_pw_hid test_pw_hid_ps5 test_pw_spinner test_pw_wine_dl test_pw_wine_sink \
+-	test_pw_wine_threads test_pw_wine_compat test_pw_wine_cwd test_pw_wine_cwd_listing test_pw_ws2_32_libc test_pw_launcher_render test_pw_pad test_pw_game_menu test_pw_osk test_pw_osk_ps5 \
++	test_pw_wine_library test_pw_wine_display test_pw_hid test_pw_hid_ps5 test_pw_netinput test_pw_netinput_ps5 test_pw_webinput test_pw_spinner test_pw_wine_dl test_pw_wine_sink \
++	test_pw_wine_threads test_pw_wine_compat test_pw_wine_cwd test_pw_wine_cwd_listing test_pw_ws2_32_libc test_pw_launcher_render test_pw_pad test_pw_game_menu test_pw_toast test_pw_osk test_pw_osk_ps5 \
+ 	test_pw_guest_fp test_pw_vm test_pw_x86_block test_pw_x86_flat test_pw_x86_cache test_pw_x86_code_pages test_pw_wow_smc_pages test_pw_wow_thread_budget test_pw_wow_tsc_clock test_pw_wow_call_top \
+ 	test_pw_x86_engine test_pw_x86_chaining test_pw_x86_residency test_pw_x86_global_residency test_pw_x86_reencode test_pw_x86_smc test_pw_x86_fault_markers test_pw_x86_lazyflags \
+ 	test_pw_guest_call test_pw_x87 test_pw_x87_native test_pw_audio_ps5 test_pw_audio_mix test_pw_agc_submit_lifecycle \
+diff --git a/PUBLICATION_ALLOWLIST.txt b/PUBLICATION_ALLOWLIST.txt
+index 8914a17..86ea328 100644
+--- a/PUBLICATION_ALLOWLIST.txt
++++ b/PUBLICATION_ALLOWLIST.txt
+@@ -76,6 +76,8 @@ src/pw_pad.c
+ src/pw_pad.h
+ src/pw_game_menu.c
+ src/pw_game_menu.h
++src/pw_toast.c
++src/pw_toast.h
+ src/pw_osk.c
+ src/pw_osk.h
+ src/pw_guest_call.c
+@@ -87,6 +89,7 @@ tests/test_pw_app_profile.c
+ tests/test_pw_pad.c
+ tests/test_pw_game_menu.c
+ tests/test_pw_pad_players.c
++tests/test_pw_toast.c
+ tests/test_pw_pad_ps5.c
+ tests/test_status_vocabulary.py
+ tests/test_classify_x86.py
+@@ -315,6 +318,18 @@ tests/test_pw_hid.c
+ native/pw_hid_ps5.c
+ native/pw_hid_ps5.h
+ tests/test_pw_hid_ps5.c
++src/pw_netinput.c
++src/pw_netinput.h
++tests/test_pw_netinput.c
++native/pw_netinput_ps5.c
++native/pw_netinput_ps5.h
++tests/test_pw_netinput_ps5.c
++src/pw_webinput.c
++src/pw_webinput.h
++src/pw_webinput_page.c
++tests/test_pw_webinput.c
++native/pw_webinput_ps5.c
++native/pw_webinput_ps5.h
+ native/pw_osk_ps5.c
+ native/pw_osk_ps5.h
+ tests/test_pw_osk.c
+@@ -513,6 +528,8 @@ wine/patches/0902-win32u-ps5-send-extended-keys-as-extended.patch
+ wine/patches/0903-ntdll-ps5-keep-the-fs-base-of-a-resumed-64-bit-thread.patch
+ wine/ps5/input/pw_key_shared.h
+ wine/ps5/menu/pw_title_menu.h
++wine/ps5/menu/pw_title_toast.h
++wine/patches/0992-win32u-ps5-vulkan-toast-overlay.patch
+ tests/lab/pw_qpc_bridge.c
+ tests/lab/pw_key_bridge.c
+ tools/test_wine_qpc_bridge.py
+diff --git a/tools/build_native.sh b/tools/build_native.sh
+index 8d08e8b..d535b15 100755
+--- a/tools/build_native.sh
++++ b/tools/build_native.sh
+@@ -193,11 +193,11 @@ sources=(
+     native/wine64_main.c native/pw_diagnostics.c native/pw_audio_ps5.c native/pw_pad_ps5.c native/pw_agc_ps5.c
+     native/pw_agc_submit_lifecycle.c native/pw_videoout_ps5.c native/pw_data_mount.c
+     native/pw_lapy_elevation.c
+-    native/pw_wine_display.c native/pw_wine_library.c native/pw_hid_ps5.c native/pw_osk_ps5.c
++    native/pw_wine_display.c native/pw_wine_library.c native/pw_hid_ps5.c native/pw_netinput_ps5.c native/pw_webinput_ps5.c native/pw_osk_ps5.c
+     native/pw_wine_prefix.c
+     src/pw_result.c src/pw_wine_start.c src/pw_wine_launch.c src/pw_game_profile.c src/pw_prefix_temp.c
+     src/pw_app_profile.c src/pw_profile_catalog.c src/pw_launcher_render.c src/pw_present.c
+-    src/pw_pad.c src/pw_game_menu.c src/pw_osk.c src/pw_hid.c src/pw_spinner.c src/pw_script_input.c
++    src/pw_pad.c src/pw_game_menu.c src/pw_toast.c src/pw_osk.c src/pw_hid.c src/pw_netinput.c src/pw_webinput.c src/pw_webinput_page.c src/pw_spinner.c src/pw_script_input.c
+     src/pw_tsc_calibrate.c
+     wine/ps5/pw_wine_prx.c
+ )

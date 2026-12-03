@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:47:14 +0100
+Subject: [PATCH] Memory: say at a crash where the page under a lazy address
+ came from
+
+Three times the title read a null vtable from an object in a page that XCL had mapped "never
+used: zeros on first touch" in a sparse window milliseconds before. The page log showed only the
+events at that address, not the physical page's own history, so a page the title never wrote
+there, a page written and wiped since, and bytes left in a GPU tile looked the same.
+
+- The lazy pages' fault handler notes the first touch of a mapped physical page (read or write,
+  at the exact address), without waiting for a lock or allocating: the log and its counts are
+  reserved before the handler is installed.
+- The crash report adds the history of the physical page last placed at each register's page,
+  with DirectStorage writes and first touches at the addresses it was at, what its home holds,
+  and how many bytes of the page are not zero now (read with ReadProcessMemory, which cannot
+  fault a second time).
+- New events: a page mapped at its home, mapped lazily while its home holds bytes, mapped lazily
+  over its home's GPU tile, and GPU bytes left out of a copy back because the tile's memory
+  changed since the copy.
+---
+ crates/xcl/src/eh.rs                |   4 +-
+ crates/xcl/src/hle/d3d12x/sparse.rs |   3 +
+ crates/xcl/src/hle/kernelx.rs       | 167 +++++++++++++++++++++++++++-
+ crates/xcl/src/hle/kernelx/lazy.rs  |  19 +++-
+ 4 files changed, 187 insertions(+), 6 deletions(-)
+
+diff --git a/crates/xcl/src/eh.rs b/crates/xcl/src/eh.rs
+index c798c5f4..5913818a 100644
+--- a/crates/xcl/src/eh.rs
++++ b/crates/xcl/src/eh.rs
+@@ -121,7 +121,9 @@ unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i
+                 seen.push(p & !0xFFFF);
+                 let d = crate::hle::kernelx::pagelog::describe(p);
+                 if !d.is_empty() {
+-                    crate::xlog_error!("page of {n}={p:#x}: {d}");
++                    let h = crate::hle::kernelx::pagelog::page_history(p);
++                    let h = if h.is_empty() { String::new() } else { format!(" | history of {h}") };
++                    crate::xlog_error!("page of {n}={p:#x}: {d} | now: {}{h}", crate::hle::kernelx::pagelog::page_bytes(p));
+                 }
+             }
+             crate::xlog_error!("page events so far: {}", crate::hle::kernelx::pagelog::counts());
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index fa9d10cf..5ae40f92 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -4935,6 +4935,9 @@ impl State {
+                     if wrote && self.own_pages.len() < OWN_PAGES_MAX && super::look_stats::deep() {
+                         self.own_pages.push(here + (pg - t));
+                     }
++                } else if (entry.holes & (1u16 << idx) != 0 || entry.gen != gen) && source.iter().any(|&b| b != 0) {
++                    // (at a crash: bytes the GPU wrote that the title's memory there never got)
++                    crate::hle::kernelx::pagelog::note("GPU bytes left out: the tile's memory changed since the copy", at, 0, 0);
+                 }
+             }
+             at += step;
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index efcac346..996d9c28 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -2302,6 +2302,47 @@ pub mod pagelog {
+         T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+     }
+ 
++    /// Kinds of events `COUNTS` has room for without growing.
++    const KINDS: usize = 64;
++
++    /// Room for the whole log and its counts, taken before the lazy pages' fault handler is
++    /// installed: it notes too (`note_from_handler`), and must not allocate on a thread that may
++    /// hold the heap's lock.
++    pub fn reserve() {
++        let _ = now_ms();
++        let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
++        let len = g.len();
++        if g.capacity() < KEEP {
++            g.reserve_exact(KEEP - len);
++        }
++        drop(g);
++        let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
++        let kinds = c.len();
++        if c.capacity() < KINDS {
++            c.reserve_exact(KINDS - kinds);
++        }
++    }
++
++    /// `note` from an exception handler: never waits for a lock and never allocates (the event
++    /// is dropped instead).
++    pub fn note_from_handler(what: &'static str, a: usize, b: usize, n: usize) {
++        let Ok(mut g) = LOG.try_lock() else { return };
++        if g.len() >= KEEP {
++            g.pop_front();
++        } else if g.len() == g.capacity() {
++            return;
++        }
++        g.push_back(Event { at_ms: now_ms(), what, a, b, n });
++        drop(g);
++        let Ok(mut c) = COUNTS.try_lock() else { return };
++        let room = c.len() < c.capacity();
++        match c.iter().position(|e| e.0 == what) {
++            Some(i) => c[i].1 += 1,
++            None if room => c.push((what, 1)),
++            None => {}
++        }
++    }
++
+     /// `what` happened at address `a` (`b`: another address it involves, `n`: a page number or bytes).
+     pub fn note(what: &'static str, a: usize, b: usize, n: usize) {
+         let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
+@@ -2330,7 +2371,83 @@ pub mod pagelog {
+         let Ok(g) = LOG.try_lock() else { return String::new() };
+         let now = now_ms();
+         let hit = |e: &&Event| (e.a..e.a + if e.what.starts_with("DirectStorage") { e.n.max(1) } else { PAGE }).contains(&addr) || e.a & !(PAGE - 1) == page || (e.b != 0 && e.b & !(PAGE - 1) == page);
+-        g.iter().rev().filter(hit).take(6).map(|e| format!("{} ms ago: {} at {:#x}{}{}", now.saturating_sub(e.at_ms), e.what, e.a, if e.b != 0 { format!(" (other address {:#x})", e.b) } else { String::new() }, if e.n != 0 { format!(" [{:#x}]", e.n) } else { String::new() })).collect::<Vec<_>>().join("; ")
++        g.iter().rev().filter(hit).take(6).map(|e| show(e, now)).collect::<Vec<_>>().join("; ")
++    }
++
++    fn show(e: &Event, now: u64) -> String {
++        format!("{} ms ago: {} at {:#x}{}{}", now.saturating_sub(e.at_ms), e.what, e.a, if e.b != 0 { format!(" (other address {:#x})", e.b) } else { String::new() }, if e.n != 0 { format!(" [{:#x}]", e.n) } else { String::new() })
++    }
++
++    /// The last events (up to 12, newest first) of the physical page last mapped at the 64 KiB
++    /// page of `addr`, at whatever address they happened: where the page was before, whether its
++    /// bytes went home, and what DirectStorage wrote or a first touch found at those addresses.
++    /// Then what its home holds now. Empty: no mapping there is kept.
++    pub fn page_history(addr: usize) -> String {
++        let page = addr & !(PAGE - 1);
++        let Ok(g) = LOG.try_lock() else { return String::new() };
++        // (where an event put its page: "mapped elsewhere" names the old address first)
++        let placed_at = |e: &Event| match e.what {
++            w if w.starts_with("page mapped elsewhere") => Some(e.b),
++            w if w.starts_with("page mapped") || w.starts_with("page moved here") || w.starts_with("page aliased") => Some(e.a),
++            _ => None,
++        };
++        let Some(p) = g.iter().rev().find(|e| placed_at(e).is_some_and(|a| a & !(PAGE - 1) == page)).map(|e| e.n).filter(|&p| p != 0) else { return String::new() };
++        let now = now_ms();
++        // (a DirectStorage event's number is bytes, not a page)
++        let of_p = |e: &Event| e.n == p && !e.what.starts_with("DirectStorage");
++        // the 64 KiB pages it was at: what was written there by DirectStorage, or first touched
++        let mut places: Vec<usize> = g.iter().filter(|e| of_p(e)).flat_map(|e| [e.a, e.b]).filter(|&a| a != 0).map(|a| a & !(PAGE - 1)).collect();
++        places.sort_unstable();
++        places.dedup();
++        let at_a_place = |e: &Event| {
++            let len = if e.what.starts_with("DirectStorage") { e.n.max(1) } else { 1 };
++            (e.what.starts_with("DirectStorage") || e.what.starts_with("first touch")) && places.iter().any(|&pl| e.a < pl + PAGE && e.a + len > pl)
++        };
++        let events = g.iter().rev().filter(|e| of_p(e) || at_a_place(e)).take(12).map(|e| show(e, now)).collect::<Vec<_>>();
++        drop(g);
++        // (its home now: the bytes may be there; a busy lock is not waited for in a crash report)
++        let home = super::PHYS_BLOCKS.try_lock().ok().and_then(|b| super::page_home_in(&b, p));
++        let home = home.map_or(String::new(), |h| format!(" (home {h:#x}: {})", page_bytes(h)));
++        format!("page {p:#x}{home}: {}", events.join("; "))
++    }
++
++    /// What the 64 KiB page of `addr` holds now: how many of its bytes that can be read are not
++    /// zero (and of the 256 around `addr`). Read 4 KiB at a time with ReadProcessMemory into the
++    /// stack: a page another thread decommits meanwhile is a failed read, not a second fault in
++    /// the crash report, and a lazy page is not committed by looking at it.
++    pub fn page_bytes(addr: usize) -> String {
++        const PIECE: usize = 0x1000;
++        let page = addr & !(PAGE - 1);
++        let (mut readable, mut nonzero, mut near) = (0usize, 0usize, 0usize);
++        let mut buf = [0u8; PIECE];
++        for at in (page..page + PAGE).step_by(PIECE) {
++            let mut got = 0usize;
++            let ok = unsafe {
++                windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
++                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
++                    at as *const std::ffi::c_void,
++                    buf.as_mut_ptr().cast(),
++                    PIECE,
++                    &mut got,
++                )
++            };
++            if ok == 0 || got != PIECE {
++                continue;
++            }
++            readable += PIECE;
++            for (i, &b) in buf.iter().enumerate() {
++                if b != 0 {
++                    nonzero += 1;
++                    if (addr.saturating_sub(128)..addr + 128).contains(&(at + i)) {
++                        near += 1;
++                    }
++                }
++            }
++        }
++        if readable == 0 {
++            return "not committed".into();
++        }
++        format!("{nonzero} of {readable} readable bytes not zero ({near} of the 256 around the address)")
+     }
+ }
+ 
+@@ -4128,6 +4245,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+         away.gone.retain(|&h| h < home || h >= home + n * PHYS_PAGE);
+         for (i, &p) in pages.iter().enumerate() {
+             away.title.insert(home + i * PHYS_PAGE, p);
++            pagelog::note("page mapped at its home", home + i * PHYS_PAGE, away.page.get(&p).copied().unwrap_or(0), p);
+         }
+         for &p in &pages {
+             if let Some(&at) = away.page.get(&p) {
+@@ -4258,9 +4376,17 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
+         let home_is_committed = if cache_valid { cached_states[i].1 } else { committed_page_in(home, &mut home_run) };
+         let home_was_lazy_sparse = !home_is_committed && home != at && lazy::sparse_is_marked(home);
+         if fresh && defer_cpu && !home_is_committed {
++            // (the title maps the page at its home too, and that home has bytes the call's
++            // snapshot did not see: they stay at the home and `at` starts as zeros)
++            if home != at && away.title.get(&home) == Some(&p) && committed_page(home) {
++                pagelog::note("page mapped lazily while its home holds bytes", at, home, p);
++            }
+             if in_sparse {
+                 lazy::mark_sparse_phys(at);
+-                if !crate::hle::d3d12x::sparse::alias_physical_tile(Some(home), home, at) {
++                if crate::hle::d3d12x::sparse::alias_physical_tile(Some(home), home, at) {
++                    // (the GPU sees the home's tile here; the CPU side starts as zeros)
++                    pagelog::note("page mapped lazily over its home's GPU tile", at, home, p);
++                } else {
+                     sparse_run.add(at);
+                 }
+             } else {
+@@ -5053,6 +5179,43 @@ pub unsafe extern "system" fn DisableThreadLibraryCalls(h: usize) -> BOOL {
+ mod tests {
+     use super::*;
+ 
++    /// At a crash: the history of the page last placed at an address (wherever its events
++    /// were), and what the address holds now.
++    #[test]
++    fn a_crash_report_names_the_page_last_placed_at_the_address_and_its_bytes() {
++        // (addresses no other test notes; the log is shared by the whole process)
++        let (old, home, at, other) = (0x7e10_0000_0000usize, 0x7e20_0000_0000usize, 0x7e30_0000_0000usize, 0x7e40_0000_0000usize);
++        let (p, q) = (0x7e5a, 0x7e5b);
++        pagelog::reserve();
++        pagelog::note("page mapped (never used: zeros on first touch)", old, 0, p);
++        pagelog::note_from_handler("first touch by a write (committed zeros)", old + 0x40, 0, 0);
++        pagelog::note("page unmapped (copied home)", old, 0, p);
++        pagelog::note("page mapped at its home", home, 0, p);
++        pagelog::note("page mapped elsewhere, was never used here", other, at, p);
++        pagelog::note("page mapped (never used: zeros on first touch)", other, 0, q);
++        pagelog::note("DirectStorage write", at - 0x100, 0, 0x200); // bytes, over the page's start
++        pagelog::note("DirectStorage write", 0x7e70_0000_0000, 0, p); // bytes that happen to equal the page number
++        let h = pagelog::page_history(at + 0x40);
++        assert!(h.starts_with(&format!("page {p:#x}: ")), "the page placed at the address last (moved there): {h}");
++        for e in ["page mapped elsewhere", "page mapped at its home", "page unmapped (copied home)", "page mapped (never used", "first touch by a write", "DirectStorage write at 0x7e2fffffff00"] {
++            assert!(h.contains(e), "{e} in {h}");
++        }
++        assert!(!h.contains("0x7e7000000000"), "a DirectStorage count of bytes is not a page number: {h}");
++        assert!(pagelog::page_history(other).starts_with(&format!("page {q:#x}: ")), "the page placed there after the other one left");
++        assert_eq!(pagelog::page_history(0x7e60_0000_0000), "", "nothing was ever placed there");
++
++        unsafe {
++            let a = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
++            assert_ne!(a, 0);
++            assert_eq!(pagelog::page_bytes(a + 0x100), "not committed");
++            assert!(!mem::VirtualAlloc(a as *const c_void, 0x1000, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
++            std::ptr::write_volatile((a + 0x100) as *mut u32, 0x0101_0101);
++            assert_eq!(pagelog::page_bytes(a + 0x100), "4 of 4096 readable bytes not zero (4 of the 256 around the address)");
++            assert_eq!(pagelog::page_bytes(a + 0xF00), "4 of 4096 readable bytes not zero (0 of the 256 around the address)");
++            mem::VirtualFree(a as *mut c_void, 0, mem::MEM_RELEASE);
++        }
++    }
++
+     /// `XCL_COHERENT_HEAPS=sparse[:N]`: which heaps go to the sparse windows
+     #[test]
+     fn sparse_heaps_setting() {
+diff --git a/crates/xcl/src/hle/kernelx/lazy.rs b/crates/xcl/src/hle/kernelx/lazy.rs
+index 766b14a1..1193a792 100644
+--- a/crates/xcl/src/hle/kernelx/lazy.rs
++++ b/crates/xcl/src/hle/kernelx/lazy.rs
+@@ -76,6 +76,7 @@ fn write() -> std::sync::RwLockWriteGuard<'static, Sets> {
+ fn install() {
+     static ONCE: Once = Once::new();
+     ONCE.call_once(|| unsafe {
++        super::pagelog::reserve();
+         AddVectoredExceptionHandler(1, Some(handler));
+     });
+ }
+@@ -154,11 +155,23 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+         return EXCEPTION_CONTINUE_SEARCH;
+     }
+     let page = r.ExceptionInformation[1] & !(PAGE - 1);
+-    let lazy = {
++    // (`mapped`: a physical page mapped away; the sparse windows' other lazy pages are many more
++    // and are not noted: the page log would lose the history of the mapped ones sooner)
++    let (lazy, mapped) = {
+         let g = read();
+-        g.phys.contains(&page) || g.sparse.contains(&page) || g.sparse_phys.contains(&page)
++        let mapped = g.phys.contains(&page) || g.sparse_phys.contains(&page);
++        (mapped || g.sparse.contains(&page), mapped)
+     };
+-    if lazy && commit(page) || allows(r.ExceptionInformation[0], r.ExceptionInformation[1]) {
++    if lazy && commit(page) {
++        // (at a crash this tells a page the title never wrote here from one written and wiped; the
++        // exact address. A write may be XCL's own, landing GPU data: `sparse::copy_back`)
++        let what = if r.ExceptionInformation[0] == 1 { "first touch by a write (committed zeros)" } else { "first touch by a read (committed zeros)" };
++        if mapped {
++            super::pagelog::note_from_handler(what, r.ExceptionInformation[1], 0, 0);
++        }
++        return EXCEPTION_CONTINUE_EXECUTION;
++    }
++    if allows(r.ExceptionInformation[0], r.ExceptionInformation[1]) {
+         EXCEPTION_CONTINUE_EXECUTION
+     } else {
+         EXCEPTION_CONTINUE_SEARCH

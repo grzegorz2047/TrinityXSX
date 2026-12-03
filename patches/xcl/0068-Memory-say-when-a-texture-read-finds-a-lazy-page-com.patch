@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:32:33 +0100
+Subject: [PATCH] Memory: say when a texture read finds a lazy page committed
+ behind its mark
+
+Texture uploads read the title's memory through copy_or_zeros (ReadProcessMemory). A page that
+kernelx::lazy still marks is reserved and not committed, so it reads as zeros, and on the PS5
+the read faults inside Wine (5690 "handle_syscall_fault 0xc0000005" lines in one run).
+
+Answering such reads with zeros from the mark alone, without the read, was tried: the next PS5
+run hung the GPU for the first time in any log, 160 s in with 758 MB still free. A mark that
+outlives its page's commit would turn the page's bytes into zeros there, so the read stays as it
+was. When it succeeds on a page still marked, the mark outlived the commit: the first 16 and
+every power of two are logged with the page, the set that marks it and whether its bytes are
+zero. A stale mark would also mislead XCL's other checks that trust the marks
+(sparse::query_tile_holes, copy_back, store_imm).
+
+lazy::uncommitted and lazy::mark_kind answer for the 64 KiB page holding an address.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 56 +++++++++++++++++++++
+ crates/xcl/src/hle/kernelx/lazy.rs          | 41 +++++++++++++++
+ 2 files changed, 97 insertions(+)
+
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index d497a973..ddd97758 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -3933,11 +3933,35 @@ unsafe fn copy_committed_region(src: usize, dst: *mut u8, len: usize) {
+ /// The bytes at `at` into `to` in one read, all zeros when it fails: for memory committed whole
+ /// or not at all (a physical page where it is kept), with no question to Windows about it.
+ pub(super) unsafe fn copy_or_zeros(at: usize, to: &mut [u8]) {
++    use crate::hle::kernelx::lazy;
+     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+     use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    let page = at & !(lazy::PAGE - 1);
++    let marked = !to.is_empty() && lazy::uncommitted(page);
+     let mut read = 0usize;
+     if ReadProcessMemory(GetCurrentProcess(), at as *const c_void, to.as_mut_ptr() as *mut c_void, to.len(), &mut read) == 0 || read < to.len() {
+         to.fill(0);
++    } else if marked {
++        // (a page still marked lazy is not committed, so it cannot be read: when it is, its mark
++        // outlived its commit and anything that trusts the mark reads zeros for its bytes)
++        stale_lazy_mark(page, to.iter().any(|&b| b != 0));
++    }
++}
++
++/// A page read as committed while `kernelx::lazy` still marks it (see `copy_or_zeros`).
++#[cold]
++fn stale_lazy_mark(page: usize, nonzero: bool) {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    static SEEN: AtomicU64 = AtomicU64::new(0);
++    static NONZERO: AtomicU64 = AtomicU64::new(0);
++    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
++    let nz = NONZERO.fetch_add(nonzero as u64, Ordering::Relaxed) + nonzero as u64;
++    if n <= 16 || n.is_power_of_two() {
++        crate::xlog_warn!(
++            "memory: page {page:#x} is committed but still marked lazy ({}; bytes {}); {n} such reads so far, {nz} of them not zero",
++            crate::hle::kernelx::lazy::mark_kind(page),
++            if nonzero { "not zero" } else { "zero" }
++        );
+     }
+ }
+ 
+@@ -7814,6 +7838,38 @@ pub(super) mod tests {
+         }
+     }
+ 
++    /// A lazy page that was never used reads as zeros through `copy_or_zeros` and stays lazy
++    /// (XCL reading it is not the title using it); once used, or committed while its mark
++    /// stayed, its bytes are read.
++    #[test]
++    fn copy_or_zeros_reads_lazy_pages_as_they_are() {
++        use crate::hle::kernelx::lazy;
++        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
++        unsafe {
++            let r = VirtualAlloc(std::ptr::null(), lazy::PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
++            assert_ne!(r, 0);
++            lazy::mark(r);
++            let mut piece = [0xffu8; 256];
++            copy_or_zeros(r + 0x100, &mut piece);
++            assert!(piece.iter().all(|&b| b == 0));
++            assert!(lazy::uncommitted(r), "still lazy");
++            std::ptr::write_volatile((r + 8) as *mut u32, 7);
++            let mut piece = [0u8; 4];
++            copy_or_zeros(r + 8, &mut piece);
++            assert_eq!(u32::from_ne_bytes(piece), 7);
++            // a mark that outlived a commit (committed behind the lazy handler's back): the bytes
++            // are read all the same
++            lazy::mark(r);
++            assert!(lazy::uncommitted(r));
++            let mut piece = [0u8; 4];
++            copy_or_zeros(r + 8, &mut piece);
++            assert_eq!(u32::from_ne_bytes(piece), 7, "a stale mark does not turn bytes into zeros");
++            lazy::ensure(r, 4);
++            assert!(!lazy::uncommitted(r));
++            VirtualFree(r as *mut c_void, 0, MEM_RELEASE);
++        }
++    }
++
+     /// `read_committed` copies committed pages and leaves uncommitted gaps zeroed, including
+     /// unaligned start/end offsets.
+     #[test]
+diff --git a/crates/xcl/src/hle/kernelx/lazy.rs b/crates/xcl/src/hle/kernelx/lazy.rs
+index 1193a792..48cc9094 100644
+--- a/crates/xcl/src/hle/kernelx/lazy.rs
++++ b/crates/xcl/src/hle/kernelx/lazy.rs
+@@ -362,6 +362,30 @@ pub(crate) fn sparse_all(p: usize, len: usize) -> bool {
+     g.sparse.range(first..end).count() + g.sparse_phys.range(first..end).count() == (end - first) / PAGE
+ }
+ 
++/// Whether the 64 KiB page holding `p` is a lazy page of any kind and so not committed yet (its
++/// mark goes before it is committed): it reads as zeros, and a read of it from outside the title's
++/// own code (`ReadProcessMemory`, a kernel call) faults where the lazy handler never sees it.
++pub(crate) fn uncommitted(p: usize) -> bool {
++    let page = p & !(PAGE - 1);
++    let g = read();
++    g.phys.contains(&page) || (SPARSE_USED.load(Ordering::Acquire) && is_sparse_page(&g, page))
++}
++
++/// Which lazy set marks the 64 KiB page holding `p` ("phys", "sparse", "sparse_phys" or "none").
++pub(crate) fn mark_kind(p: usize) -> &'static str {
++    let page = p & !(PAGE - 1);
++    let g = read();
++    if g.phys.contains(&page) {
++        "phys"
++    } else if g.sparse_phys.contains(&page) {
++        "sparse_phys"
++    } else if g.sparse.contains(&page) {
++        "sparse"
++    } else {
++        "none"
++    }
++}
++
+ /// Whether the 64 KiB page holding `p` is a lazy sparse page (`sparse` or `sparse_phys`).
+ pub(crate) fn sparse_is_marked(p: usize) -> bool {
+     SPARSE_USED.load(Ordering::Acquire) && is_sparse_page(&read(), p & !(PAGE - 1))
+@@ -567,6 +591,23 @@ mod tests {
+         }
+     }
+ 
++    /// Physical and sparse lazy pages are uncommitted until used, at any address inside them.
++    #[test]
++    fn a_lazy_page_of_either_kind_is_uncommitted_until_used() {
++        unsafe {
++            let r = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
++            mark(r);
++            mark_sparse(r + PAGE, PAGE);
++            assert!(uncommitted(r) && uncommitted(r + PAGE - 1) && uncommitted(r + PAGE + 0x1234));
++            assert!(!uncommitted(r + 2 * PAGE), "reserved but never marked");
++            std::ptr::write_volatile((r + 8) as *mut u32, 7);
++            ensure(r + PAGE, 4);
++            assert!(!uncommitted(r) && !uncommitted(r + PAGE));
++            assert!(committed(r) && committed(r + PAGE));
++            VirtualFree(r as *mut c_void, 0, MEM_RELEASE);
++        }
++    }
++
+     #[test]
+     fn threads_first_touching_one_lazy_page_together_all_go_on() {
+         const THREADS: usize = 8;

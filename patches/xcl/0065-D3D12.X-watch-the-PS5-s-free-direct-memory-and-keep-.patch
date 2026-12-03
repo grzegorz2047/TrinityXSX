@@ -1,0 +1,481 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:32:32 +0100
+Subject: [PATCH] D3D12.X: watch the PS5's free direct memory and keep a
+ pressure level
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On the PS5 the title, Wine, XCL and the GPU driver share one pool of direct memory, and when it
+runs out the next allocation anywhere ends the process. XCL did not see it coming: the process
+commit reads 0 under Wine, and GlobalMemoryStatusEx never reports less than 1 GiB available.
+
+DXGI's video memory info does see it: RADV on the PS5 reports the pool's free 2 MiB pieces as its
+heaps' budgets less their use, split 2/3 local and 1/3 non-local, so the two remainders add up to
+the free direct memory. Over four PS5 runs this matched the launcher's own count of free 2 MiB
+pieces to within 20 MB whenever the two were read within 0.3 s, down to the end of the run.
+
+A thread of its own (`xcl-dmem-governor`) reads it twice a second – RADV refreshes it once a
+second and a refresh walks the whole pool, so it is never asked on a title thread – and keeps a
+level: soft, hard and critical begin below 900, 600 and 300 MB free, or where free memory is
+heading within a second at its trend over the last 3 s, and end one at a time once free memory
+has stayed 150 MB above for a second and is not heading back below. (A trend from one sample to
+the next swings between twice and a quarter of the real rate, because RADV's figure moves in
+one-second steps; a PS5 run logged -10 MB/s while free memory fell 75 MB/s.)
+It logs every change and a line every 5 s with the trend over the last minute. Nothing acts on
+the level yet.
+
+XCL_DMEM_GOVERNOR: unset → on for the PS5 adapter under Wine, off elsewhere; 0/off → off;
+log → observe only (the level acted on stays green). XCL_DMEM_GOVERNOR_MB=soft,hard,critical sets the thresholds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/governor.rs | 412 ++++++++++++++++++++++++++
+ crates/xcl/src/hle/d3d12x/mod.rs      |   1 +
+ crates/xcl/src/hle/d3d12x/real.rs     |   1 +
+ 3 files changed, 414 insertions(+)
+ create mode 100644 crates/xcl/src/hle/d3d12x/governor.rs
+
+diff --git a/crates/xcl/src/hle/d3d12x/governor.rs b/crates/xcl/src/hle/d3d12x/governor.rs
+new file mode 100644
+index 00000000..ad64dc28
+--- /dev/null
++++ b/crates/xcl/src/hle/d3d12x/governor.rs
+@@ -0,0 +1,412 @@
++//! How much direct memory the PS5 has left, and a pressure level from it (`XCL_DMEM_GOVERNOR`).
++//!
++//! On the PS5 the title, Wine, XCL and the GPU driver share one pool of direct memory. When it
++//! runs out, the next allocation anywhere ends the process. This module only watches: a thread
++//! of its own reads the free memory twice a second and keeps a level (green, soft, hard,
++//! critical) that later changes can act on, and logs where the memory goes.
++//!
++//! The signal is DXGI's video memory info. RADV on the PS5 reports the whole pool as its heaps
++//! and what is free in 2 MiB pieces as their budgets less their use, split between the local
++//! (2/3) and non-local (1/3) heaps: the two remainders add up to the free direct memory with no
++//! floor (Wine's GlobalMemoryStatusEx stops at 1 GiB). RADV refreshes it once a second and a
++//! refresh walks the whole pool, so it is never asked on a title thread.
++
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
++use std::sync::OnceLock;
++
++use windows::Win32::Graphics::Direct3D12::ID3D12Device;
++
++/// How close memory is to running out (ordered: a higher level is closer).
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
++pub enum Level {
++    Green = 0,
++    Soft = 1,
++    Hard = 2,
++    Critical = 3,
++}
++
++impl Level {
++    const ALL: [Level; 4] = [Level::Green, Level::Soft, Level::Hard, Level::Critical];
++
++    fn name(self) -> &'static str {
++        ["green", "soft", "hard", "critical"][self as usize]
++    }
++
++    fn below(self) -> Level {
++        Level::ALL[(self as usize).saturating_sub(1)]
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Mode {
++    Off,
++    /// levels and log lines only
++    Observe,
++    On,
++}
++
++/// `XCL_DMEM_GOVERNOR`: unset → on for the PS5 adapter under Wine, off elsewhere; `0`/`off`/
++/// `false` → off; `log` → observe only; anything else (`1`, `on`) → on.
++fn mode_for(env: Option<&str>, ps5: bool) -> Mode {
++    match env.map(str::trim) {
++        None | Some("") => if ps5 { Mode::On } else { Mode::Off },
++        Some("0" | "off" | "false") => Mode::Off,
++        Some("log") => Mode::Observe,
++        Some(_) => Mode::On,
++    }
++}
++
++/// Free MB below which soft, hard and critical begin.
++const THRESHOLDS: [u32; 3] = [900, 600, 300];
++/// A level is left once free memory is this much above where it began…
++const LEAVE_MARGIN_MB: u32 = 150;
++/// …for this long; one level at a time.
++const LEAVE_AFTER_MS: u64 = 1000;
++/// How far ahead the falling trend is followed: RADV's figure can be a second old.
++const AHEAD_S: f64 = 1.0;
++/// The trend is the change over this window of samples…
++const TREND_WINDOW_MS: u64 = 3000;
++/// …once it spans this much. RADV's figure moves in steps a second apart, so the change from
++/// one sample to the next is all or nothing: a trend over a shorter span swings between twice
++/// the real rate and a quarter of it, and a single drop looks like a steep fall.
++const TREND_MIN_SPAN_MS: u64 = 1500;
++/// How often the thread asks (RADV refreshes once a second).
++const SAMPLE_MS: u64 = 500;
++
++/// `XCL_DMEM_GOVERNOR_MB=soft,hard,critical` (falling), else the defaults.
++fn thresholds_from(env: Option<&str>) -> [u32; 3] {
++    let Some(v) = env else { return THRESHOLDS };
++    let parts: Vec<u32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
++    match parts[..] {
++        [s, h, c] if s > h && h > c => [s, h, c],
++        _ => {
++            crate::xlog_warn!("D3D12.X: XCL_DMEM_GOVERNOR_MB={v:?} is not three falling numbers of MB – using {THRESHOLDS:?}");
++            THRESHOLDS
++        }
++    }
++}
++
++/// One DXGI memory segment, in bytes.
++#[derive(Clone, Copy, Default, Debug)]
++struct Segment {
++    usage: u64,
++    budget: u64,
++}
++
++/// Free MB from the local and non-local segments: their remainders added up, or the local one
++/// alone when both report the same heap (`unified`: the adapter says its video memory is the
++/// shared system memory; DXGI then shows the one heap in both).
++fn free_mb(local: Segment, non_local: Segment, unified: bool) -> u32 {
++    let rest = |s: Segment| s.budget.saturating_sub(s.usage);
++    let same = unified || (local.budget == non_local.budget && local.usage == non_local.usage && local.usage > 0);
++    let bytes = if same { rest(local) } else { rest(local).saturating_add(rest(non_local)) };
++    u32::try_from(bytes >> 20).unwrap_or(u32::MAX)
++}
++
++/// The level, from the samples it is given.
++struct Tracker {
++    thresholds: [u32; 3],
++    level: Level,
++    /// since when free memory is far enough above the level's threshold to step down
++    above_since: Option<u64>,
++    /// the samples of the last `TREND_WINDOW_MS` (time, free MB)
++    recent: std::collections::VecDeque<(u64, u32)>,
++    /// MB a second over `recent` (negative: falling)
++    slope: f64,
++}
++
++impl Tracker {
++    fn new(thresholds: [u32; 3]) -> Self {
++        let recent = std::collections::VecDeque::with_capacity((TREND_WINDOW_MS / 250 + 2) as usize);
++        Tracker { thresholds, level: Level::Green, above_since: None, recent, slope: 0.0 }
++    }
++
++    /// Where `free` is in a second at the falling trend.
++    fn projected(&self, free: u32) -> u32 {
++        (free as f64 + self.slope.min(0.0) * AHEAD_S).max(0.0) as u32
++    }
++
++    fn level_for(&self, free: u32) -> Level {
++        match self.thresholds.iter().rposition(|&t| free < t) {
++            Some(i) => Level::ALL[i + 1],
++            None => Level::Green,
++        }
++    }
++
++    /// A sample of `free` MB at `now_ms`; the change of level if there is one. A level is entered
++    /// as soon as free memory or where it is heading is below it, and left one level at a time,
++    /// after free memory has stayed `LEAVE_MARGIN_MB` above its threshold for `LEAVE_AFTER_MS` and
++    /// is not heading back below it.
++    fn sample(&mut self, now_ms: u64, free: u32) -> Option<(Level, Level)> {
++        while self.recent.front().is_some_and(|&(t, _)| now_ms.saturating_sub(t) > TREND_WINDOW_MS) {
++            self.recent.pop_front();
++        }
++        self.recent.push_back((now_ms, free));
++        let (t, f) = self.recent[0];
++        let span = now_ms.saturating_sub(t);
++        self.slope = if span >= TREND_MIN_SPAN_MS { (free as f64 - f as f64) / (span as f64 / 1000.0) } else { 0.0 };
++        let was = self.level;
++        let to = self.level_for(free.min(self.projected(free)));
++        if to > was {
++            self.level = to;
++            self.above_since = None;
++            return Some((was, to));
++        }
++        if was == Level::Green {
++            return None;
++        }
++        let threshold = self.thresholds[was as usize - 1];
++        if free > threshold + LEAVE_MARGIN_MB && self.projected(free) >= threshold {
++            let since = *self.above_since.get_or_insert(now_ms);
++            if now_ms - since >= LEAVE_AFTER_MS {
++                self.level = was.below();
++                // (the next level down waits its own while)
++                self.above_since = Some(now_ms);
++                return Some((was, self.level));
++            }
++        } else {
++            self.above_since = None;
++        }
++        None
++    }
++}
++
++static LEVEL: AtomicU8 = AtomicU8::new(Level::Green as u8);
++/// u32::MAX: not sampled yet
++static FREE_MB: AtomicU32 = AtomicU32::new(u32::MAX);
++/// whether the level is acted on (`XCL_DMEM_GOVERNOR=log` only watches)
++static ACTING: AtomicBool = AtomicBool::new(false);
++static STARTED: OnceLock<()> = OnceLock::new();
++
++/// The pressure level to act on now (one atomic load): green when only watching.
++#[allow(dead_code)]
++pub fn level() -> Level {
++    if !ACTING.load(Ordering::Relaxed) {
++        return Level::Green;
++    }
++    Level::ALL[LEVEL.load(Ordering::Relaxed) as usize & 3]
++}
++
++/// Free direct memory in MB at the last sample (None: not sampled, or not watched).
++#[allow(dead_code)]
++pub fn free() -> Option<u32> {
++    Some(FREE_MB.load(Ordering::Relaxed)).filter(|&f| f != u32::MAX)
++}
++
++/// Start watching when `XCL_DMEM_GOVERNOR` says so for this adapter (`adapter`: its name).
++pub(super) fn start(device: &ID3D12Device, adapter: &str) {
++    let ps5 = crate::util::under_wine() && super::vram::adapter_is_ps5(adapter);
++    let mode = mode_for(std::env::var("XCL_DMEM_GOVERNOR").ok().as_deref(), ps5);
++    if mode == Mode::Off {
++        return;
++    }
++    let thresholds = thresholds_from(std::env::var("XCL_DMEM_GOVERNOR_MB").ok().as_deref());
++    let luid = unsafe { device.GetAdapterLuid() };
++    STARTED.get_or_init(|| {
++        ACTING.store(mode == Mode::On, Ordering::Relaxed);
++        crate::xlog_info!(
++            "D3D12.X: dmem governor {} ({}): soft {} / hard {} / critical {} MB free (XCL_DMEM_GOVERNOR=0 turns it off); it only watches so far",
++            if mode == Mode::Observe { "observing" } else { "on" },
++            if ps5 { "the PS5 adapter" } else { "XCL_DMEM_GOVERNOR" },
++            thresholds[0], thresholds[1], thresholds[2]
++        );
++        if let Err(e) = std::thread::Builder::new().name("xcl-dmem-governor".into()).spawn(move || run(luid, thresholds)) {
++            crate::xlog_warn!("D3D12.X: dmem governor: no thread ({e})");
++        }
++    });
++}
++
++fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3]) {
++    use windows::Win32::Graphics::Dxgi::*;
++    let adapter = unsafe { CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter3>(luid)) };
++    let adapter = match adapter {
++        Ok(a) => a,
++        Err(e) => {
++            crate::xlog_warn!("D3D12.X: dmem governor: no DXGI adapter to ask ({e}) – not watching");
++            return;
++        }
++    };
++    // (a GPU whose video memory is the system memory shows the one heap as both segments)
++    let unified = unsafe { adapter.GetDesc1() }.is_ok_and(|d| d.DedicatedVideoMemory == d.SharedSystemMemory);
++    let query = |group| unsafe {
++        let mut i = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
++        adapter.QueryVideoMemoryInfo(0, group, &mut i).ok().map(|_| Segment { usage: i.CurrentUsage, budget: i.Budget })
++    };
++    let t0 = std::time::Instant::now();
++    let mut tracker = Tracker::new(thresholds);
++    let mut time_in = [0u64; 4];
++    let (mut last_ms, mut line_ms, mut min_free, mut failed) = (0u64, 0u64, u32::MAX, 0u64);
++    // (free memory at each 5 s line, for the trend over a minute)
++    let mut minute: std::collections::VecDeque<(u64, u32)> = std::collections::VecDeque::with_capacity(13);
++    for i in 0u64.. {
++        if i > 0 {
++            std::thread::sleep(std::time::Duration::from_millis(SAMPLE_MS));
++        }
++        let now = t0.elapsed().as_millis() as u64;
++        time_in[tracker.level as usize] += now - last_ms;
++        last_ms = now;
++        let (Some(local), Some(non_local)) = (query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL), query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)) else {
++            // (no sample: the level stays where it is)
++            failed += 1;
++            continue;
++        };
++        let free = free_mb(local, non_local, unified);
++        FREE_MB.store(free, Ordering::Relaxed);
++        min_free = min_free.min(free);
++        if let Some((was, to)) = tracker.sample(now, free) {
++            LEVEL.store(to as u8, Ordering::Relaxed);
++            let line = format!(
++                "D3D12.X: dmem governor: {} -> {} at {free} MB free (heading for {} in {AHEAD_S} s, {:+.0} MB/s; local {} of a {} MB budget, non-local {} of {} MB)",
++                was.name(), to.name(), tracker.projected(free), tracker.slope,
++                local.usage >> 20, local.budget >> 20, non_local.usage >> 20, non_local.budget >> 20
++            );
++            if to > was { crate::xlog_warn!("{line}") } else { crate::xlog_info!("{line}") }
++        }
++        if i == 0 {
++            // (the first sample starts the minute's trend; the first line comes 5 s later)
++            minute.push_back((now, free));
++        }
++        if now - line_ms >= 5000 {
++            line_ms = now;
++            minute.push_back((now, free));
++            if minute.len() > 13 {
++                minute.pop_front();
++            }
++            let &(t, f) = minute.front().unwrap();
++            let per_minute = if now > t { (free as f64 - f as f64) / ((now - t) as f64 / 1000.0) } else { 0.0 };
++            crate::xlog_info!(
++                "D3D12.X: dmem governor (5 s): {}, {free} MB free (lowest {min_free}, {:+.0} MB/s, {:+.1} MB/s over {} s); time in green/soft/hard/critical {}/{}/{}/{} s{}",
++                tracker.level.name(), tracker.slope, per_minute, (now - t) / 1000,
++                time_in[0] / 1000, time_in[1] / 1000, time_in[2] / 1000, time_in[3] / 1000,
++                if failed > 0 { format!("; {failed} samples failed") } else { String::new() }
++            );
++            min_free = u32::MAX;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_setting_turns_it_on_for_the_ps5_alone_unless_told() {
++        assert_eq!(mode_for(None, true), Mode::On);
++        assert_eq!(mode_for(None, false), Mode::Off);
++        assert_eq!(mode_for(Some(" "), true), Mode::On);
++        for off in ["0", "off", "false"] {
++            assert_eq!(mode_for(Some(off), true), Mode::Off, "{off}");
++        }
++        assert_eq!(mode_for(Some("log"), true), Mode::Observe);
++        assert_eq!(mode_for(Some("log"), false), Mode::Observe);
++        assert_eq!(mode_for(Some("1"), false), Mode::On);
++    }
++
++    #[test]
++    fn thresholds_are_three_falling_numbers() {
++        assert_eq!(thresholds_from(None), THRESHOLDS);
++        assert_eq!(thresholds_from(Some("1500, 1100,700")), [1500, 1100, 700]);
++        assert_eq!(thresholds_from(Some("600,900,300")), THRESHOLDS, "not falling");
++        assert_eq!(thresholds_from(Some("900,900,300")), THRESHOLDS, "not falling");
++        assert_eq!(thresholds_from(Some("900,600")), THRESHOLDS);
++        assert_eq!(thresholds_from(Some("a,b,c")), THRESHOLDS);
++    }
++
++    #[test]
++    fn free_memory_is_both_segments_remainders() {
++        const M: u64 = 1 << 20;
++        let s = |usage: u64, budget: u64| Segment { usage: usage * M, budget: budget * M };
++        assert_eq!(free_mb(s(7042, 7072), s(0, 15), false), 45, "the end of a run: 30 + 15");
++        assert_eq!(free_mb(s(5000, 7000), s(0, 1000), false), 3000);
++        assert_eq!(free_mb(s(7100, 7072), s(0, 15), false), 15, "usage over budget is none left, not a wrap");
++        assert_eq!(free_mb(s(4000, 6000), s(4000, 6000), false), 2000, "one heap shown in both: once");
++        assert_eq!(free_mb(s(0, 6000), s(0, 6000), true), 6000, "the one heap before any use: once");
++    }
++
++    /// Samples a second apart, from `t0`: the level after each.
++    fn levels(t: &mut Tracker, t0: u64, frees: &[u32]) -> Vec<Level> {
++        frees.iter().enumerate().map(|(i, &f)| {
++            t.sample(t0 + i as u64 * 1000, f);
++            t.level
++        }).collect()
++    }
++
++    #[test]
++    fn a_level_begins_below_its_threshold_or_where_free_memory_is_heading() {
++        use Level::*;
++        let mut t = Tracker::new(THRESHOLDS);
++        assert_eq!(levels(&mut t, 0, &[1000, 1000, 960, 920]), [Green, Green, Green, Soft], "falling 40 MB/s: 920 heads below 900");
++        let mut t = Tracker::new(THRESHOLDS);
++        assert_eq!(levels(&mut t, 0, &[1000, 1000, 1000, 899]), [Green, Green, Green, Soft]);
++        let mut t = Tracker::new(THRESHOLDS);
++        assert_eq!(levels(&mut t, 0, &[1200, 1200, 250]), [Green, Green, Critical], "several levels at once on the way up");
++        let mut t = Tracker::new(THRESHOLDS);
++        assert_eq!(levels(&mut t, 0, &[800, 800, 750, 640]), [Soft, Soft, Soft, Hard], "640 falling ~53 MB/s heads below 600");
++    }
++
++    /// Samples every 250 ms of a figure that, like RADV's, is refreshed once a second: free
++    /// memory falling `per_s` MB a second from `from`, for `secs` seconds. The slope after each.
++    fn stepped(t: &mut Tracker, from: f64, per_s: f64, secs: u64) -> Vec<f64> {
++        (0..secs * 4).map(|i| {
++            let shown = from + per_s * (i / 4) as f64;
++            t.sample(i * 250, shown.max(0.0) as u32);
++            t.slope
++        }).collect()
++    }
++
++    #[test]
++    fn the_trend_of_a_figure_refreshed_once_a_second_is_its_real_rate() {
++        for per_s in [-50.0, -100.0, -200.0] {
++            let mut t = Tracker::new([100, 50, 10]);
++            let slopes = stepped(&mut t, 9000.0, per_s, 20);
++            for (i, s) in slopes.iter().enumerate().skip(8) {
++                let k = s / per_s;
++                assert!((0.6..=1.4).contains(&k), "{per_s} MB/s: at sample {i} the trend is {s:.0} ({k:.2}x)");
++            }
++        }
++    }
++
++    #[test]
++    fn a_single_drop_well_above_the_thresholds_is_not_a_fall_into_them() {
++        use Level::*;
++        for (before, after) in [(1500, 1150), (1200, 1000), (1400, 1100)] {
++            let mut t = Tracker::new(THRESHOLDS);
++            for i in 0..40u64 {
++                t.sample(i * 250, if i < 12 { before } else { after });
++                assert_eq!(t.level, Green, "{before} -> {after}, sample {i}: heading for {}", t.projected(t.recent.back().unwrap().1));
++            }
++        }
++    }
++
++    #[test]
++    fn a_level_is_not_left_while_free_memory_is_still_falling_towards_it() {
++        use Level::*;
++        // falling 200 MB/s through soft: free memory spends more than a second over 750 (600 +
++        // 150) after hard has begun, but it is heading below 600
++        let mut t = Tracker::new(THRESHOLDS);
++        let mut seen = Vec::new();
++        for i in 0..40u64 {
++            let shown = (1400.0 - 200.0 * (i / 4) as f64).max(0.0) as u32;
++            t.sample(i * 250, shown);
++            if seen.last() != Some(&t.level) {
++                seen.push(t.level);
++            }
++        }
++        assert_eq!(seen, [Green, Soft, Hard, Critical], "only up while falling");
++    }
++
++    #[test]
++    fn a_level_ends_one_at_a_time_a_while_after_free_memory_is_well_above_it() {
++        use Level::*;
++        let mut t = Tracker::new(THRESHOLDS);
++        assert_eq!(levels(&mut t, 0, &[1000, 880]), [Green, Soft]);
++        assert_eq!(levels(&mut t, 2000, &[1000, 1040, 1000, 1040]), [Soft, Soft, Soft, Soft], "not 150 MB above 900");
++        assert_eq!(levels(&mut t, 6000, &[1100, 1100]), [Soft, Green], "1 s above 1050");
++
++        let mut t = Tracker::new(THRESHOLDS);
++        assert_eq!(levels(&mut t, 0, &[2000, 200]), [Green, Critical]);
++        assert_eq!(levels(&mut t, 2000, &[3000, 3000, 3000, 3000, 3000]), [Critical, Hard, Soft, Green, Green], "a level a second");
++        let mut t = Tracker::new(THRESHOLDS);
++        assert_eq!(levels(&mut t, 0, &[2000, 200, 500, 440, 500]), [Green, Critical, Critical, Critical, Critical], "440 is not 150 above 300: the wait starts again");
++    }
++}
+diff --git a/crates/xcl/src/hle/d3d12x/mod.rs b/crates/xcl/src/hle/d3d12x/mod.rs
+index 943bfec1..81888bc3 100644
+--- a/crates/xcl/src/hle/d3d12x/mod.rs
++++ b/crates/xcl/src/hle/d3d12x/mod.rs
+@@ -21,6 +21,7 @@ pub mod console_list;
+ pub mod clamp;
+ mod depth_uav;
+ mod gpu_awake;
++pub mod governor;
+ pub mod device_x;
+ pub mod dxgi_device;
+ mod cpu_writes;
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index cb8d8d99..11a434ec 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -1056,6 +1056,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
+             crate::gpu::adapter::create_device(&factory, &list)?;
+         if !warp {
+             super::gpu_awake::start(&device, vendor, &name);
++            super::governor::start(&device, &name);
+             if level != D3D_FEATURE_LEVEL_12_0 {
+                 crate::xlog_warn!("D3D12: no adapter gives feature level 12_0 – {name}");
+             }

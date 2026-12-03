@@ -1,0 +1,826 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:39:53 +0100
+Subject: [PATCH] D3D12.X: add activity telemetry for sparse GPU writes and
+ lazy texture touches
+
+Gate pure diagnostic telemetry behind XCL_ACTIVITY=1 (memory_report::enabled())
+with zero behavior changes:
+
+1. Sparse window tile breakdown (sparse.rs, list_x.rs, real.rs, bind.rs):
+   - Track sparse window ranges targeted by GPU writes or write-capable views
+     (UAV/RTV/DSV/root UAV/copy-dest/ClearUAV/memory ops/immediates) via an
+     unlocked queue drained into TileEntry::gpu_written on activity ticks.
+   - Split own mapped tiles that never received CPU bytes into untouched,
+     pinned (placed buffers), gpu-written, and aliased counts alongside lazy
+     and mirrored tile totals, logged periodically in host.rs and sparse.rs.
+
+2. Lazy sampled texture touch & lifetime breakdown (vram.rs, list_x.rs, real.rs):
+   - Track per-target touch_mask bits (SRV, barrier, copy, write) on placed
+     textures and lifetime destroyed counters (total, 0-page, untouched,
+     srv-only, estimated 2 MiB VA blocks).
+   - Emit a compact live + destroyed breakdown line every 2 s in host.rs
+     alongside texture residency and page_owners.
+
+Includes unit tests for both breakdown classifiers.
+---
+ crates/xcl/src/hle/d3d12x/bind.rs   |  10 +-
+ crates/xcl/src/hle/d3d12x/list_x.rs |  59 +++++++-
+ crates/xcl/src/hle/d3d12x/real.rs   |  28 +++-
+ crates/xcl/src/hle/d3d12x/sparse.rs | 214 ++++++++++++++++++++++++++-
+ crates/xcl/src/hle/d3d12x/vram.rs   | 216 +++++++++++++++++++++++++++-
+ crates/xcl/src/host.rs              |   6 +
+ 6 files changed, 521 insertions(+), 12 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index 2d172d28..f3c6304d 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -1603,6 +1603,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i:
+     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+     note_address(va);
++    super::sparse::note_gpu_write_range(va as usize, 1);
+     put_in(this, true, i, 0, &va.to_le_bytes());
+     with(this, |s| {
+         s.pc_gfx_ops.retain(|op| !matches!(op, PcGfxOp::Uav(idx, _) if *idx == i));
+@@ -4722,8 +4723,7 @@ pub(super) unsafe extern "system" fn set_compute_root_constants(this: *mut c_voi
+     }
+ }
+ 
+-/// #41 / #43 / #45 SetComputeRoot{ConstantBuffer,ShaderResource,UnorderedAccess}View (PC #37 /
+-/// #39 / #41): the 64-bit GPU address
++/// #41 / #43 SetComputeRoot{ConstantBuffer,ShaderResource}View (PC #37 / #39): the 64-bit GPU address
+ pub(super) unsafe extern "system" fn set_compute_root_descriptor(this: *mut c_void, i: u32, va: u64) {
+     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+@@ -4731,6 +4731,12 @@ pub(super) unsafe extern "system" fn set_compute_root_descriptor(this: *mut c_vo
+     put(this, i, 0, &va.to_le_bytes());
+ }
+ 
++/// #45 SetComputeRootUnorderedAccessView (PC #41): the 64-bit GPU address
++pub(super) unsafe extern "system" fn set_compute_root_uav(this: *mut c_void, i: u32, va: u64) {
++    super::sparse::note_gpu_write_range(va as usize, 1);
++    set_compute_root_descriptor(this, i, va);
++}
++
+ /// #25 SetPipelineState: retain one title identity for the native bind and later emission
+ /// (`XCL_TWO_PASS_BATCH=2`: with deferred draws on the list, a two-pass pipeline is bound in the
+ /// run, between the mesh passes where it came, `on_pipeline`; another records the run first).
+diff --git a/crates/xcl/src/hle/d3d12x/list_x.rs b/crates/xcl/src/hle/d3d12x/list_x.rs
+index fa6d2e10..173800a8 100644
+--- a/crates/xcl/src/hle/d3d12x/list_x.rs
++++ b/crates/xcl/src/hle/d3d12x/list_x.rs
+@@ -1015,6 +1015,9 @@ impl ListState {
+         }
+         self.written_ranges.insert(producer, va, size);
+         self.segment_write_producers.insert(producer, va, size);
++        if producer == WriteProducer::InSegmentGpu {
++            super::sparse::note_gpu_write_range(va as usize, size as usize);
++        }
+         if producer == WriteProducer::InSegmentGpu && read_back(va) {
+             if !self.has_sparse() {
+                 SPARSE_WRITE_LISTS.fetch_add(1, Ordering::AcqRel);
+@@ -1034,6 +1037,7 @@ impl ListState {
+         let size = (bytes & 0x7f) as u64;
+         self.written_ranges.insert(WriteProducer::InSegmentGpu, va, size);
+         self.segment_write_producers.insert(WriteProducer::InSegmentGpu, va, size);
++        super::sparse::note_gpu_write_range(va as usize, size as usize);
+         if !self.has_sparse() {
+             SPARSE_WRITE_LISTS.fetch_add(1, Ordering::AcqRel);
+         }
+@@ -6417,8 +6421,12 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
+             // Committed resources still need the wildcard form on the PC.
+             for words in b[2..6].chunks_exact_mut(2) {
+                 let resource = (words[0] as u64 | (words[1] as u64) << 32) as usize;
+-                if resource != 0 && !super::vram::is_placed_texture(resource) {
+-                    words.fill(0);
++                if resource != 0 {
++                    if super::vram::is_placed_texture(resource) {
++                        super::vram::note_touch(resource, super::vram::TOUCH_BARRIER);
++                    } else {
++                        words.fill(0);
++                    }
+                 }
+             }
+         }
+@@ -6427,6 +6435,10 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
+             // window buffers – other resources over the same memory – which a UAV barrier for
+             // the title's resource alone does not order (AMD drivers wait and flush for any UAV
+             // barrier, NVIDIA's need not): a UAV barrier for all resources, once per batch
++            if super::memory_report::enabled() {
++                let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
++                super::vram::note_touch(r, super::vram::TOUCH_BARRIER | super::vram::TOUCH_WRITE);
++            }
+             b[2..4].fill(0);
+             if any_uav {
+                 continue;
+@@ -6435,6 +6447,10 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
+         }
+         if ty == 0 {
+             // transition: resource (+8), subresource (+16), before (+20), after (+24)
++            if super::memory_report::enabled() {
++                let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
++                super::vram::note_touch(r, super::vram::TOUCH_BARRIER);
++            }
+             let (before, after) = (b[5], b[6]);
+             if (before | after) & !PC_STATES != 0 && N.fetch_add(1, Ordering::Relaxed) < 16 {
+                 crate::xlog_warn!("D3D12.X: ResourceBarrier: console state bits {:#x} → {:#x} dropped", before & !PC_STATES, after & !PC_STATES);
+@@ -6650,9 +6666,13 @@ pub(super) unsafe extern "system" fn copy_buffer_region_x(this: *mut c_void, dst
+ }
+ 
+ unsafe fn copy_buffer_region_inner(this: *mut c_void, dst: usize, dst_off: u64, src: usize, src_off: u64, n: u64) {
+-    if super::present::trace_frame() {
++    if super::present::trace_frame() || super::memory_report::enabled() {
+         if let Some(a) = real::title_address(dst) {
+-            note_gpu_write("CopyBufferRegion", a + dst_off as usize, n);
++            let va = a.saturating_add(dst_off as usize);
++            if super::present::trace_frame() {
++                note_gpu_write("CopyBufferRegion", va, n);
++            }
++            super::sparse::note_gpu_write_range(va, usize::try_from(n).unwrap_or(usize::MAX));
+         }
+     }
+     note_copy_into(this as usize, dst, dst_off, n);
+@@ -7006,8 +7026,24 @@ pub(super) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, ds
+         };
+         note_texture_write(this as usize, r, sub);
+         super::placements::note_use(r);
++        if super::memory_report::enabled() {
++            super::vram::note_touch(r, super::vram::TOUCH_COPY | super::vram::TOUCH_WRITE);
++            if d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
++                let f = &d.Anonymous.PlacedFootprint;
++                let n = f.Footprint.RowPitch as u64 * f.Footprint.Height.max(1) as u64 * f.Footprint.Depth.max(1) as u64;
++                if let Some(a) = real::title_address(r) {
++                    super::sparse::note_gpu_write_range(a.saturating_add(f.Offset as usize), usize::try_from(n).unwrap_or(usize::MAX));
++                }
++            } else if let Some((p, bytes)) = super::vram::target_va_bytes(r) {
++                super::sparse::note_gpu_write_range(p, bytes);
++            }
++        }
+         if let Some(s) = src.as_ref() {
+-            super::placements::note_use(transmute_copy(&s.pResource));
++            let sr: usize = transmute_copy(&s.pResource);
++            super::placements::note_use(sr);
++            if super::memory_report::enabled() {
++                super::vram::note_touch(sr, super::vram::TOUCH_COPY);
++            }
+         }
+         super::lut3d::wrote(r, true, || {
+             let from = src.as_ref().map_or("nothing".to_string(), |sl| {
+@@ -7193,6 +7229,12 @@ unsafe fn clear_uav(this: *mut c_void, slot: usize, gpu: u64, cpu: u64, res: usi
+         }
+     };
+     let Some(res) = uav_clear_resource(res, gpu_slot) else { return refused() };
++    if super::memory_report::enabled() {
++        super::vram::note_touch(res, super::vram::TOUCH_WRITE);
++        if let Some((p, bytes)) = real::console_buffer(res).or_else(|| super::vram::target_va_bytes(res)) {
++            super::sparse::note_gpu_write_range(p, bytes);
++        }
++    }
+     pc::<unsafe extern "system" fn(*mut c_void, u64, u64, usize, *const c_void, u32, *const windows::Win32::Foundation::RECT)>(this, slot)(this, gpu, cpu, res, values, n, rects)
+ }
+ 
+@@ -7278,6 +7320,13 @@ pub(super) unsafe extern "system" fn copy_resource_x(this: *mut c_void, dst: usi
+     note_texture_write(this as usize, dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+     super::placements::note_use(dst);
+     super::placements::note_use(src);
++    if super::memory_report::enabled() {
++        super::vram::note_touch(dst, super::vram::TOUCH_COPY | super::vram::TOUCH_WRITE);
++        super::vram::note_touch(src, super::vram::TOUCH_COPY);
++        if let Some((p, bytes)) = real::console_buffer(dst).or_else(|| super::vram::target_va_bytes(dst)) {
++            super::sparse::note_gpu_write_range(p, bytes);
++        }
++    }
+     super::lut3d::wrote(dst, true, || format!("CopyResource from {src:#x}"));
+     if super::present::trace_frame() {
+         trace_watched_copy("CopyResource", dst, src);
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 99009fe8..58e86060 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -1715,7 +1715,7 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
+                 (39, b::set_compute_root_constants as usize),
+                 (41, b::set_compute_root_descriptor as usize),
+                 (43, b::set_compute_root_descriptor as usize),
+-                (45, b::set_compute_root_descriptor as usize),
++                (45, b::set_compute_root_uav as usize),
+                 (10, l::reset_x as usize),
+                 (28, l::begin_query_x as usize),
+                 (29, l::end_query_x as usize),
+@@ -3251,6 +3251,14 @@ unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *mut c_void,
+     }
+     let flags = copy.as_ref().map_or(0, |c| c.Flags.0 as u32);
+     f(this, res, copy.as_ref().map_or(desc, |c| c as *const _), cpu);
++    if super::memory_report::enabled() && !res.is_null() {
++        super::vram::note_touch(res as usize, super::vram::TOUCH_WRITE);
++        if let Some((p, bytes)) = super::vram::target_va_bytes(res as usize) {
++            super::sparse::note_gpu_write_range(p, bytes);
++        } else if let Some(p) = title_address(res as usize) {
++            super::sparse::note_gpu_write_range(p, 0x1_0000);
++        }
++    }
+     super::depth_uav::note_dsv(cpu as usize, res as usize, flags);
+ }
+ 
+@@ -3574,6 +3582,7 @@ unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdesc: *const u
+         let b = &v.Anonymous.Buffer;
+         let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+         let (words, at, len) = buffer_words_at(va, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
++        super::sparse::note_gpu_write_range(at as usize, usize::try_from(len).unwrap_or(usize::MAX));
+         super::view_want::want(super::view_want::Path::ViewAt, at, len);
+         return super::console_heap::write(&slot, &words);
+     }
+@@ -3810,6 +3819,15 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void,
+     }
+     let desc = copy.as_ref().map_or(desc, |c| c as *const _);
+     super::present::note_use(res as usize, super::present::USE_UAV);
++    if super::memory_report::enabled() && !res.is_null() {
++        super::vram::note_touch(res as usize, super::vram::TOUCH_WRITE);
++        if let Some((p, bytes)) = console_buffer(res as usize).or_else(|| super::vram::target_va_bytes(res as usize)) {
++            super::sparse::note_gpu_write_range(p, bytes);
++        } else if let Some(p) = title_address(res as usize) {
++            let len = rd_opt.map_or(0x1_0000usize, |d| usize::try_from(d.Width).unwrap_or(0x1_0000).max(0x1_0000));
++            super::sparse::note_gpu_write_range(p, len);
++        }
++    }
+     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 19));
+     if super::present::trace_frame() {
+         if rd_opt.is_some_and(|d| d.Width >= 1920 && d.Flags.0 & 1 != 0) {
+@@ -11684,6 +11702,14 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
+     let desc = copy.as_ref().map_or(desc, |c| c as *const _ as *const c_void);
+     f(this, res, desc, handle);
+     super::present::note_rtv(handle, res);
++    if super::memory_report::enabled() && !res.is_null() {
++        super::vram::note_touch(res as usize, super::vram::TOUCH_WRITE);
++        if let Some((p, bytes)) = super::vram::target_va_bytes(res as usize) {
++            super::sparse::note_gpu_write_range(p, bytes);
++        } else if let Some(p) = title_address(res as usize) {
++            super::sparse::note_gpu_write_range(p, 0x1_0000);
++        }
++    }
+     if super::capture::enabled() {
+         super::capture::note_view(handle, res as usize, false, (!desc.is_null()).then(|| (desc as *const [u32; 6]).read_unaligned()));
+     }
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index 280becb4..0115696a 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -119,6 +119,9 @@ struct TileEntry {
+     /// another lands nowhere: the memory it was for is gone (decommitted and committed again, or
+     /// another CPU view shown). 0: a tile of the window's own, whose memory is its address's
+     gen: u32,
++    /// `XCL_ACTIVITY=1` telemetry: whether any tracked GPU write operation or write-capable view
++    /// (UAV/RTV/DSV/copy-dest/memory-op/immediate/root UAV) targeted this tile.
++    gpu_written: bool,
+ }
+ 
+ /// The mapped tiles of the windows' own (not GPU views), and how many of them hold video memory
+@@ -135,6 +138,84 @@ fn never_sent(mapped: &FxHashMap<usize, TileEntry>) -> (usize, usize) {
+     (own, unsent)
+ }
+ 
++/// Breakdown of mapped own sparse tiles (`XCL_ACTIVITY=1` telemetry): separates tiles that never
++/// received CPU bytes into pinned (placed buffers), tracked GPU writes, aliased tiles, and truly
++/// untouched tiles so lazy-commit viability on Tier-1 can be measured before enabling it.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct UnsentBreakdown {
++    own: usize,
++    cpu_written: usize,
++    unsent: usize,
++    unsent_untouched: usize,
++    unsent_pinned: usize,
++    unsent_gpu_written: usize,
++    unsent_aliased: usize,
++    listed_lazy: usize,
++}
++
++fn unsent_breakdown(
++    mapped: &FxHashMap<usize, TileEntry>,
++    pinned: &FxHashMap<(u32, u32), u32>,
++    aliased: &FxHashMap<(u32, u32), FxHashSet<usize>>,
++) -> UnsentBreakdown {
++    let mut b = UnsentBreakdown::default();
++    for e in mapped.values().filter(|e| e.src == 0) {
++        if e.pool == LAZY {
++            b.listed_lazy += 1;
++            continue;
++        }
++        b.own += 1;
++        if e.sent.iter().any(|p| p.is_some()) {
++            b.cpu_written += 1;
++            continue;
++        }
++        b.unsent += 1;
++        let is_pinned = pinned.contains_key(&e.pool);
++        let is_gpu = e.gpu_written;
++        let is_aliased = aliased.contains_key(&e.pool);
++        if is_pinned {
++            b.unsent_pinned += 1;
++        }
++        if is_gpu {
++            b.unsent_gpu_written += 1;
++        }
++        if is_aliased {
++            b.unsent_aliased += 1;
++        }
++        if !is_pinned && !is_gpu && !is_aliased {
++            b.unsent_untouched += 1;
++        }
++    }
++    b
++}
++
++impl UnsentBreakdown {
++    fn format_line(&self, mirrored: usize) -> String {
++        let mb = |t: usize| (t * TILE) >> 20;
++        format!(
++            "sparse tile activity: own {} ({} MB): cpu-written {} ({} MB), unsent {} ({} MB) [untouched {} ({} MB), pinned {} ({} MB), gpu-written {} ({} MB), aliased {} ({} MB)]; lazy {} ({} MB), mirrored {} ({} MB)",
++            self.own,
++            mb(self.own),
++            self.cpu_written,
++            mb(self.cpu_written),
++            self.unsent,
++            mb(self.unsent),
++            self.unsent_untouched,
++            mb(self.unsent_untouched),
++            self.unsent_pinned,
++            mb(self.unsent_pinned),
++            self.unsent_gpu_written,
++            mb(self.unsent_gpu_written),
++            self.unsent_aliased,
++            mb(self.unsent_aliased),
++            self.listed_lazy,
++            mb(self.listed_lazy),
++            mirrored,
++            mb(mirrored),
++        )
++    }
++}
++
+ /// For each sparse or GPU-view window base, count mapped tiles inside `[base, base + WINDOW)`
+ /// and compute the highest mapped end offset (`tile - base + TILE`).
+ fn window_mapped_extents_bases(
+@@ -303,7 +384,7 @@ fn next_gen() -> u32 {
+ 
+ impl TileEntry {
+     fn with_holes(pool: (u32, u32), holes: u16) -> Self {
+-        Self { pool, holes, not_rw: 0, sent: std::array::from_fn(|_| None), src: 0, gen: 0 }
++        Self { pool, holes, not_rw: 0, sent: std::array::from_fn(|_| None), src: 0, gen: 0, gpu_written: false }
+     }
+ 
+     /// The CPU address of the tile at `t` (this entry's tile)
+@@ -8513,6 +8594,73 @@ pub(super) fn will_write(va: usize, len: usize) {
+     WRITE_ASKING.store(true, Ordering::Release);
+ }
+ 
++/// Pending `[va, va + len)` ranges targeted by tracked GPU writes or write-capable views
++/// (`XCL_ACTIVITY=1` telemetry only; drained into `TileEntry::gpu_written` on log ticks without
++/// contending on `STATE` during command-list recording or view creation).
++static GPU_WRITE_TELEM: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
++static HAS_GPU_WRITE_TELEM: AtomicBool = AtomicBool::new(false);
++const GPU_WRITE_TELEM_CAP: usize = 65_536;
++
++/// Record `[va, va + len)` as a GPU write target inside a sparse window for `XCL_ACTIVITY=1`
++/// telemetry. No-op with zero locking when activity logging is disabled or `va` is outside sparse
++/// windows.
++pub(super) fn note_gpu_write_range(va: usize, len: usize) {
++    if len == 0 || !super::memory_report::enabled() {
++        return;
++    }
++    if !crate::gpu::uma::get().is_some_and(|u| u.is_sparse(va)) {
++        return;
++    }
++    let mut g = GPU_WRITE_TELEM.lock().unwrap_or_else(|e| e.into_inner());
++    if g.len() < GPU_WRITE_TELEM_CAP {
++        g.push((va, len));
++        HAS_GPU_WRITE_TELEM.store(true, Ordering::Release);
++    }
++}
++
++fn mark_gpu_written_ranges(mapped: &mut FxHashMap<usize, TileEntry>, ranges: &[(usize, usize)]) {
++    for &(va, len) in ranges {
++        if len == 0 {
++            continue;
++        }
++        let end = va.saturating_add(len);
++        let mut t = va & !(TILE - 1);
++        while t < end {
++            if let Some(e) = mapped.get_mut(&t).filter(|e| e.src == 0) {
++                e.gpu_written = true;
++            }
++            match t.checked_add(TILE) {
++                Some(next) => t = next,
++                None => break,
++            }
++        }
++    }
++}
++
++fn drain_gpu_write_telem(mapped: &mut FxHashMap<usize, TileEntry>) {
++    if !HAS_GPU_WRITE_TELEM.swap(false, Ordering::AcqRel) {
++        return;
++    }
++    let ranges = std::mem::take(&mut *GPU_WRITE_TELEM.lock().unwrap_or_else(|e| e.into_inner()));
++    mark_gpu_written_ranges(mapped, &ranges);
++}
++
++/// Periodic `XCL_ACTIVITY=1` breakdown of sparse window own tiles (CPU-written vs unsent split
++/// into untouched, pinned, GPU-written, and aliased) plus lazy and mirrored tile counts.
++pub fn tile_activity_breakdown() -> Option<String> {
++    if !super::memory_report::enabled() {
++        return None;
++    }
++    let mut g = STATE.lock().unwrap();
++    let s = g.as_mut()?;
++    drain_gpu_write_telem(&mut s.mapped);
++    let b = unsent_breakdown(&s.mapped, &s.pinned, &s.aliased_tiles);
++    if b.own == 0 && b.listed_lazy == 0 && s.mirrored == 0 {
++        return None;
++    }
++    Some(b.format_line(s.mirrored))
++}
++
+ /// microseconds in `before_execute`, the wait for the state's lock with it
+ static SUBMIT_US: AtomicU64 = AtomicU64::new(0);
+ 
+@@ -8927,6 +9075,11 @@ impl State {
+                     s.aliased_tiles.len(),
+                     s.aliased_tiles.len() * TILE >> 20,
+                 );
++                if super::memory_report::enabled() {
++                    drain_gpu_write_telem(&mut s.mapped);
++                    let ub = unsent_breakdown(&s.mapped, &s.pinned, &s.aliased_tiles);
++                    crate::xlog_info!("{}", ub.format_line(s.mirrored));
++                }
+                 if let Some(u) = crate::gpu::uma::get() {
+                     let spans = window_mapped_extents(&s.windows, s.mapped.keys().copied());
+                     let summary: Vec<String> = spans
+@@ -14862,4 +15015,63 @@ mod tests {
+             ]
+         );
+     }
++
++    #[test]
++    fn unsent_breakdown_classifies_untouched_pinned_gpu_written_and_aliased_tiles() {
++        let mut mapped: FxHashMap<usize, TileEntry> = FxHashMap::default();
++        let mut pinned: FxHashMap<(u32, u32), u32> = FxHashMap::default();
++        let mut aliased: FxHashMap<(u32, u32), FxHashSet<usize>> = FxHashMap::default();
++
++        // 0: CPU-written own tile (should count under cpu_written, not unsent)
++        let mut e_cpu = TileEntry::with_holes((0, 0), 0);
++        e_cpu.sent[0] = Some(Box::new([1u64; CHUNKS]));
++        mapped.insert(0x10_0000, e_cpu);
++
++        // 1: Truly untouched own tile
++        mapped.insert(0x11_0000, TileEntry::with_holes((0, 1), 0));
++
++        // 2: Pinned unsent own tile
++        mapped.insert(0x12_0000, TileEntry::with_holes((0, 2), 0));
++        pinned.insert((0, 2), 1);
++
++        // 3: GPU-written unsent own tile (marked via mark_gpu_written_ranges)
++        mapped.insert(0x13_0000, TileEntry::with_holes((0, 3), 0));
++
++        // 4: Both pinned and GPU-written unsent own tile
++        mapped.insert(0x14_0000, TileEntry::with_holes((0, 4), 0));
++        pinned.insert((0, 4), 2);
++
++        // 5: Aliased unsent own tile
++        mapped.insert(0x15_0000, TileEntry::with_holes((0, 5), 0));
++        aliased.entry((0, 5)).or_default().insert(0x15_0000);
++
++        // 6: LAZY tile (not mapped yet)
++        mapped.insert(0x16_0000, TileEntry::with_holes(LAZY, 0));
++
++        // 7: Mirrored GPU-view tile (src != 0, excluded from own)
++        let mut e_mir = TileEntry::with_holes((0, 7), 0);
++        e_mir.src = 0x50_0000;
++        mapped.insert(0x17_0000, e_mir);
++
++        // Mark range spanning tiles 3 and 4 (and mirrored tile 7, which must be ignored)
++        mark_gpu_written_ranges(&mut mapped, &[(0x13_0000 + 0x100, TILE + 0x200), (0x17_0000, TILE)]);
++        assert!(mapped[&0x13_0000].gpu_written);
++        assert!(mapped[&0x14_0000].gpu_written);
++        assert!(!mapped[&0x17_0000].gpu_written);
++
++        let b = unsent_breakdown(&mapped, &pinned, &aliased);
++        assert_eq!(b.own, 6);
++        assert_eq!(b.cpu_written, 1);
++        assert_eq!(b.unsent, 5);
++        assert_eq!(b.unsent_untouched, 1);
++        assert_eq!(b.unsent_pinned, 2);
++        assert_eq!(b.unsent_gpu_written, 2);
++        assert_eq!(b.unsent_aliased, 1);
++        assert_eq!(b.listed_lazy, 1);
++        let line = b.format_line(1);
++        assert!(line.contains("untouched 1 (0 MB)"), "{line}");
++        assert!(line.contains("pinned 2 (0 MB)"), "{line}");
++        assert!(line.contains("gpu-written 2 (0 MB)"), "{line}");
++        assert!(line.contains("mirrored 1 (0 MB)"), "{line}");
++    }
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 46e53c51..55aaf975 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -1370,6 +1370,19 @@ fn sweep_idle_before(
+     }
+ }
+ 
++/// `XCL_ACTIVITY=1` bitmask flags recording how the title touched a placed texture before it was
++/// uploaded or destroyed (informs whether deferred `CreateReservedResource` is viable).
++pub(super) const TOUCH_SRV: u8 = 1 << 0;
++pub(super) const TOUCH_BARRIER: u8 = 1 << 1;
++pub(super) const TOUCH_COPY: u8 = 1 << 2;
++pub(super) const TOUCH_WRITE: u8 = 1 << 3;
++
++/// Lifetime counters for destroyed lazy sampled textures (`XCL_ACTIVITY=1` telemetry):
++/// `[0]` total destroyed, `[1]` destroyed with 0 resident pages, `[2]` destroyed with 0 pages and
++/// zero title touches (`touch_mask == 0`), `[3]` destroyed with 0 pages and SRV-only touch,
++/// `[4]` estimated 2 MiB VA blocks (`ceil(tiles / 32)`) of destroyed 0-page lazy textures.
++static DESTROYED_LAZY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
++
+ struct Target {
+     va: usize,
+     console_bytes: Option<u64>,
+@@ -1382,6 +1395,8 @@ struct Target {
+     /// virtual, resident, and SRV-sampled texel accounting for sampled placed textures (`None` for GPU-owned targets)
+     texels: Option<TexelMeta>,
+     recycle: Option<ReservedKey>,
++    /// bitmask of `TOUCH_*` operations observed on this resource while `XCL_ACTIVITY=1` is enabled
++    touch_mask: u8,
+ }
+ 
+ /// The tiles of a texture whose levels get video memory when an upload first has texels for
+@@ -3077,12 +3092,12 @@ unsafe fn place_on_pages(
+             LEVEL_STATS[1].fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
+             let t = texels.take();
+             record_texel_insert(&t);
+-            pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels: t, recycle: recycle_key });
++            pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels: t, recycle: recycle_key, touch_mask: 0 });
+             true
+         } else if let Some((used, used_extra)) = pages.bind(dev, res, va, console_bytes, total) {
+             let t = texels.take();
+             record_texel_insert(&t);
+-            pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels: t, recycle: recycle_key });
++            pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels: t, recycle: recycle_key, touch_mask: 0 });
+             true
+         } else {
+             false
+@@ -3240,9 +3255,22 @@ fn forget_pages(resource: usize, held: bool) -> Option<RecycleInfo> {
+         let Some(pages) = slot.as_mut() else { continue };
+         let Some(mut t) = pages.targets.remove(&resource) else { continue };
+         if let Some(l) = &t.levels {
++            let mapped = l.mapped_tiles();
+             LEVEL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+             LEVEL_STATS[1].fetch_sub(t.total as u64, std::sync::atomic::Ordering::Relaxed);
+-            LEVEL_STATS[2].fetch_sub(l.mapped_tiles(), std::sync::atomic::Ordering::Relaxed);
++            LEVEL_STATS[2].fetch_sub(mapped, std::sync::atomic::Ordering::Relaxed);
++            if super::memory_report::enabled() {
++                DESTROYED_LAZY_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                if mapped == 0 {
++                    DESTROYED_LAZY_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    DESTROYED_LAZY_STATS[4].fetch_add(t.total.div_ceil(32) as u64, std::sync::atomic::Ordering::Relaxed);
++                    if t.touch_mask == 0 {
++                        DESTROYED_LAZY_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    } else if t.touch_mask == TOUCH_SRV {
++                        DESTROYED_LAZY_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    }
++                }
++            }
+         }
+         if let Some(tm) = &t.texels {
+             TEXEL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+@@ -3865,6 +3893,121 @@ pub fn page_owners() -> String {
+     )
+ }
+ 
++/// Breakdown of live and destroyed lazy sampled textures (`XCL_ACTIVITY=1` telemetry).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct LazyBreakdown {
++    live_total: usize,
++    live_zero_pages: usize,
++    live_zero_blocks_2m: u64,
++    live_paged: usize,
++    live_paged_blocks_2m: u64,
++    zero_untouched: usize,
++    zero_srv_only: usize,
++    zero_barrier: usize,
++    zero_copy: usize,
++    zero_write: usize,
++    size_lt_512k: usize,
++    size_512k_1m: usize,
++    size_1m_2m: usize,
++    size_ge_2m: usize,
++    destroyed_total: u64,
++    destroyed_zero_pages: u64,
++    destroyed_zero_blocks_2m: u64,
++    destroyed_untouched: u64,
++    destroyed_srv_only: u64,
++}
++
++impl LazyBreakdown {
++    fn record_live(&mut self, total_tiles: u32, mapped_tiles: u64, touch_mask: u8) {
++        self.live_total += 1;
++        let blocks_2m = total_tiles.div_ceil(32) as u64;
++        if mapped_tiles == 0 {
++            self.live_zero_pages += 1;
++            self.live_zero_blocks_2m += blocks_2m;
++            if touch_mask == 0 {
++                self.zero_untouched += 1;
++            } else if touch_mask == TOUCH_SRV {
++                self.zero_srv_only += 1;
++            }
++            if touch_mask & TOUCH_BARRIER != 0 {
++                self.zero_barrier += 1;
++            }
++            if touch_mask & TOUCH_COPY != 0 {
++                self.zero_copy += 1;
++            }
++            if touch_mask & TOUCH_WRITE != 0 {
++                self.zero_write += 1;
++            }
++        } else {
++            self.live_paged += 1;
++            self.live_paged_blocks_2m += blocks_2m;
++        }
++        let bytes = total_tiles as u64 * PAGE as u64;
++        if bytes < 512 << 10 {
++            self.size_lt_512k += 1;
++        } else if bytes < 1 << 20 {
++            self.size_512k_1m += 1;
++        } else if bytes < 2 << 20 {
++            self.size_1m_2m += 1;
++        } else {
++            self.size_ge_2m += 1;
++        }
++    }
++
++    fn format_line(&self) -> String {
++        format!(
++            "lazy sampled breakdown: live {} (0-page {} ~{}x2M, paged {} ~{}x2M); 0-page touches: untouched {}, srv-only {}, barrier {}, copy {}, write {}; sizes: <512K={} 512K-1M={} 1-2M={} >=2M={}; destroyed {} (0-page {} ~{}x2M, untouched {}, srv-only {})",
++            self.live_total,
++            self.live_zero_pages,
++            self.live_zero_blocks_2m,
++            self.live_paged,
++            self.live_paged_blocks_2m,
++            self.zero_untouched,
++            self.zero_srv_only,
++            self.zero_barrier,
++            self.zero_copy,
++            self.zero_write,
++            self.size_lt_512k,
++            self.size_512k_1m,
++            self.size_1m_2m,
++            self.size_ge_2m,
++            self.destroyed_total,
++            self.destroyed_zero_pages,
++            self.destroyed_zero_blocks_2m,
++            self.destroyed_untouched,
++            self.destroyed_srv_only,
++        )
++    }
++}
++
++/// Periodic `XCL_ACTIVITY=1` breakdown of live and destroyed lazy sampled textures.
++pub fn lazy_texture_breakdown() -> Option<String> {
++    if !super::memory_report::enabled() {
++        return None;
++    }
++    let mut b = LazyBreakdown::default();
++    {
++        let g = PAGES.lock().unwrap();
++        for p in g.values().flatten() {
++            for t in p.targets.values() {
++                if let Some(l) = &t.levels {
++                    b.record_live(t.total, l.mapped_tiles(), t.touch_mask);
++                }
++            }
++        }
++    }
++    let dl = |k: usize| DESTROYED_LAZY_STATS[k].load(std::sync::atomic::Ordering::Relaxed);
++    b.destroyed_total = dl(0);
++    b.destroyed_zero_pages = dl(1);
++    b.destroyed_untouched = dl(2);
++    b.destroyed_srv_only = dl(3);
++    b.destroyed_zero_blocks_2m = dl(4);
++    if b.live_total == 0 && b.destroyed_total == 0 {
++        return None;
++    }
++    Some(b.format_line())
++}
++
+ pub fn page_bytes() -> (usize, usize) {
+     let g = PAGES.lock().unwrap();
+     g.values().flatten().fold((0, 0), |(used, pools), p| {
+@@ -4042,6 +4185,7 @@ pub(super) fn note_srv(resource: usize, desc: Option<&D3D12_SHADER_RESOURCE_VIEW
+     let mut g = PAGES.lock().unwrap();
+     for pages in g.values_mut().flatten() {
+         let Some(t) = pages.targets.get_mut(&resource) else { continue };
++        t.touch_mask |= TOUCH_SRV;
+         let Some(tm) = t.texels.as_mut() else { return };
+         let (first_srv, added) = tm.record_srv(desc);
+         if first_srv {
+@@ -4054,6 +4198,35 @@ pub(super) fn note_srv(resource: usize, desc: Option<&D3D12_SHADER_RESOURCE_VIEW
+     }
+ }
+ 
++/// Record a `TOUCH_*` interaction on placed texture `resource` (`XCL_ACTIVITY=1` telemetry only).
++pub(super) fn note_touch(resource: usize, bits: u8) {
++    if !super::memory_report::enabled() || resource == 0 || bits == 0 || !is_placed_texture(resource) {
++        return;
++    }
++    let mut g = PAGES.lock().unwrap();
++    for pages in g.values_mut().flatten() {
++        if let Some(t) = pages.targets.get_mut(&resource) {
++            t.touch_mask |= bits;
++            return;
++        }
++    }
++}
++
++/// Title VA and byte span of a placed `vram` texture (used by `XCL_ACTIVITY=1` GPU-write telemetry).
++pub(super) fn target_va_bytes(resource: usize) -> Option<(usize, usize)> {
++    if resource == 0 || !is_placed_texture(resource) {
++        return None;
++    }
++    let g = PAGES.lock().unwrap();
++    for pages in g.values().flatten() {
++        if let Some(t) = pages.targets.get(&resource) {
++            let bytes = t.console_bytes.unwrap_or(t.total as u64 * PAGE as u64).max(PAGE as u64);
++            return Some((t.va, usize::try_from(bytes).unwrap_or(usize::MAX)));
++        }
++    }
++    None
++}
++
+ /// Whether `resource` is a texture whose levels get their pages one by one (`map_levels`).
+ pub(super) fn has_lazy_levels(resource: usize) -> bool {
+     PAGES.lock().unwrap().values().flatten().any(|p| p.targets.get(&resource).is_some_and(|t| t.levels.is_some()))
+@@ -5119,6 +5292,7 @@ mod tests {
+             levels: Some(levels),
+             texels: None,
+             recycle: None,
++            touch_mask: 0,
+         };
+ 
+         assert_eq!(target_page_keys(&target), (vec![0x1000], vec![(0x2000, 1)]));
+@@ -6838,4 +7012,40 @@ mod tests {
+         pool.drain_cooling_before(after);
+         assert_eq!(pool.reclaim_empty_heaps(0, 2), vec![0]);
+     }
++
++    #[test]
++    fn lazy_breakdown_classifies_live_and_destroyed_touch_states() {
++        let mut b = LazyBreakdown {
++            destroyed_total: 10,
++            destroyed_zero_pages: 7,
++            destroyed_zero_blocks_2m: 9,
++            destroyed_untouched: 4,
++            destroyed_srv_only: 2,
++            ..Default::default()
++        };
++        // 4 tiles (256 KiB): 0-page, completely untouched -> 1 x 2 MiB block, <512K
++        b.record_live(4, 0, 0);
++        // 8 tiles (512 KiB): 0-page, SRV-only -> 1 x 2 MiB block, 512K-1M
++        b.record_live(8, 0, TOUCH_SRV);
++        // 16 tiles (1 MiB): 0-page, SRV + barrier + copy + write -> 1 x 2 MiB block, 1-2M
++        b.record_live(16, 0, TOUCH_SRV | TOUCH_BARRIER | TOUCH_COPY | TOUCH_WRITE);
++        // 64 tiles (4 MiB): paged (4 tiles resident) -> 2 x 2 MiB blocks, >=2M
++        b.record_live(64, 4, TOUCH_SRV | TOUCH_BARRIER);
++
++        assert_eq!(b.live_total, 4);
++        assert_eq!(b.live_zero_pages, 3);
++        assert_eq!(b.live_zero_blocks_2m, 3);
++        assert_eq!(b.live_paged, 1);
++        assert_eq!(b.live_paged_blocks_2m, 2);
++        assert_eq!(b.zero_untouched, 1);
++        assert_eq!(b.zero_srv_only, 1);
++        assert_eq!(b.zero_barrier, 1);
++        assert_eq!(b.zero_copy, 1);
++        assert_eq!(b.zero_write, 1);
++        assert_eq!((b.size_lt_512k, b.size_512k_1m, b.size_1m_2m, b.size_ge_2m), (1, 1, 1, 1));
++        let line = b.format_line();
++        assert!(line.contains("live 4 (0-page 3 ~3x2M, paged 1 ~2x2M)"), "{line}");
++        assert!(line.contains("untouched 1, srv-only 1, barrier 1, copy 1, write 1"), "{line}");
++        assert!(line.contains("destroyed 10 (0-page 7 ~9x2M, untouched 4, srv-only 2)"), "{line}");
++    }
+ }
+diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
+index d849b1a3..532218b6 100644
+--- a/crates/xcl/src/host.rs
++++ b/crates/xcl/src/host.rs
+@@ -276,6 +276,12 @@ pub fn host_main(boot_path: &Path) -> i32 {
+                 if pages != 0 {
+                     crate::xlog_info!("{}", crate::hle::d3d12x::vram::page_owners());
+                 }
++                if let Some(lazy_line) = crate::hle::d3d12x::vram::lazy_texture_breakdown() {
++                    crate::xlog_info!("{lazy_line}");
++                }
++                if let Some(sparse_line) = crate::hle::d3d12x::sparse::tile_activity_breakdown() {
++                    crate::xlog_info!("{sparse_line}");
++                }
+                 // past the budget Windows moves the process's video memory off the card and
+                 // every frame pays for bringing it back; a run at the card's limit is also
+                 // where the driver gave up (the guard script ends a run that stays there)

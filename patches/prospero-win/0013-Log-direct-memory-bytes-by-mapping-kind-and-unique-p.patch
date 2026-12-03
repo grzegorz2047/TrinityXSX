@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:42:38 +0100
+Subject: [PATCH] Log direct-memory bytes by mapping kind and unique physical
+ union in log_page_tables
+
+Reuse the existing sceKernelVirtualQuery walk in log_page_tables() to share
+pw_page_table_is_radv() with radv_maps and log PW_WINE64 dmem_by_kind with
+both virtual mapping sums (va(...)) and deduplicated physical direct-memory
+ranges by offset (phys_unique=...(cpu_only=... gpu=... radv=... noaccess=...))
+with zero extra syscalls.
+---
+ native/wine64_main.c | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 5cccad3..6a32798 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -551,7 +551,7 @@ static void log_page_tables(void)
+         if (sceKernelVirtualQuery((const void *)address, 1, &info, sizeof(info)) || info.end <= address) break;
+         address = info.end;
+         if (info.flags & PW_PAGE_TABLE_FLAG_DIRECT) direct_maps++;
+-        if (info.start >= (uintptr_t)0x4000000000ULL && info.start < (uintptr_t)0x8000000000ULL) radv_maps++;
++        if (pw_page_table_is_radv((uint64_t)info.start)) radv_maps++;
+         pw_page_tables_add(&tables, info.start, info.end, info.offset, info.protection, info.flags);
+     }
+     pw_page_tables_finish(&tables);
+@@ -565,6 +565,23 @@ static void log_page_tables(void)
+                (unsigned long long)tables.gpu.blocks, (unsigned long long)tables.gpu.split,
+                steps, direct_maps, radv_maps,
+                (unsigned long long)((now_ns() - t0) / 1000u));
++    PS5LOG_LOG("PW_WINE64 dmem_by_kind va(cpu_only=%lluM cpu_gpu=%lluM gpu_only=%lluM noaccess=%lluM "
++               "radv=%lluM(cpu=%lluM gpu_only=%lluM) flex=%lluM) "
++               "phys_unique=%lluM(cpu_only=%lluM gpu=%lluM radv=%lluM noaccess=%lluM%s)",
++               (unsigned long long)(tables.dmem.cpu_only_bytes >> 20),
++               (unsigned long long)(tables.dmem.cpu_gpu_bytes >> 20),
++               (unsigned long long)(tables.dmem.gpu_only_bytes >> 20),
++               (unsigned long long)(tables.dmem.noaccess_bytes >> 20),
++               (unsigned long long)(tables.dmem.radv_bytes >> 20),
++               (unsigned long long)(tables.dmem.radv_cpu_bytes >> 20),
++               (unsigned long long)(tables.dmem.radv_gpu_only_bytes >> 20),
++               (unsigned long long)(tables.dmem.flex_bytes >> 20),
++               (unsigned long long)(tables.dmem.phys_unique_bytes >> 20),
++               (unsigned long long)(tables.dmem.phys_cpu_only_bytes >> 20),
++               (unsigned long long)(tables.dmem.phys_gpu_bytes >> 20),
++               (unsigned long long)(tables.dmem.phys_radv_bytes >> 20),
++               (unsigned long long)(tables.dmem.phys_noaccess_only_bytes >> 20),
++               tables.dmem.phys_oom ? " oom" : "");
+     note_page_table_stats(hw_rc, cpu_total, cpu_free, gpu_total, gpu_free);
+     if (page_table_low.samples)
+         PS5LOG_LOG("PW_WINE64 page_tables_low_water hw_cpu_low=%d hw_gpu_low=%d samples=%u",

@@ -35,7 +35,7 @@ closes it; those keys and the mouse do not reach the game then. F9 itself never 
 3. Press **Ctrl+Alt+F12** to start capturing, and again to stop.
 4. **Esc** stops at once and leaves full screen. In the game, `` ` `` is Esc.
 
-The page is served by the PS5 itself (`patches/prospero-win/0013`). Only private (LAN) addresses get an answer.
+The page is served by the PS5 itself (`standalone/prospero-win-overlay/src/pw_webinput_page.c`). Only private (LAN) addresses get an answer.
 The WebSocket wants the PIN, an IP address as the host name (no DNS rebinding) and the page's own origin. Five
 wrong PINs lock it for 30 s, doubling after each further wrong one. One page drives input at a time, and a new
 one takes over. Everything held is released when the page stops, closes, or goes silent for 1.5 s.
@@ -74,11 +74,10 @@ cargo build --release --manifest-path tools/netinput-sender/Cargo.toml
 There are no dependencies, so the build works offline. CI runs `cargo fmt --check`, `cargo clippy` and
 `cargo test` and builds the exe for every release.
 
-The page is one file, `src/web/index.html`, for both homes. After changing it, regenerate the console's copy and
-refresh `patches/prospero-win/0013`:
+The page is one file, `src/web/index.html`, for both homes. After changing it, regenerate the console's copy in `standalone/prospero-win-overlay/src/pw_webinput_page.c`:
 
 ```powershell
-python tools/netinput-sender/make_page_c.py <prospero-win checkout>/src/pw_webinput_page.c
+python tools/netinput-sender/make_page_c.py
 ```
 
 ## Protocols

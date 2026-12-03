@@ -4,14 +4,20 @@
 Checks latest upstream commits/releases for:
 - xcl-dev/xcl (patches/xcl/*.patch)
 - HansKristian-Work/vkd3d-proton + subprojects/dxil-spirv (patches/vkd3d-proton/*.patch, patches/dxil-spirv/*.patch)
-- mpereiraesaa/prospero-win (patches/prospero-win/*.patch)
-- mpereiraesaa/PS5-Lapy-JB-Daemon (no patches, pinned commit)
+- mpereiraesaa/prospero-win (patches/prospero-win/*.patch + standalone/prospero-win-overlay/)
+- mpereiraesaa/PS5-Lapy-JB-Daemon (pinned commit)
 - doitsujin/dxvk (GitHub release tarball + SHA-256)
 - microsoft/DirectXShaderCompiler (GitHub release zip + SHA-256)
+- ps5-payload-dev/sdk (GitHub release zip + SHA-256; opt-in for --apply)
+- wine-mono/wine-mono (GitHub release tar.xz + SHA-256)
+- xiph/opus (GitHub release tar.gz + SHA-256)
+- dscharrer/innoextract (pinned commit)
+- mpereiraesaa/ps5-native-app-boilerplate (pinned commit; opt-in for --apply)
+- SvenGDK/UFS2Tool (pinned commit)
 
 Modes:
   python tools/sync_upstream.py --check               # dry-run check & report
-  python tools/sync_upstream.py --apply               # update pins.env (and drop upstreamed patches) for clean updates
+  python tools/sync_upstream.py --apply               # update pins.env & refresh patches for clean updates
   python tools/sync_upstream.py --apply --report out.md --json out.json
 """
 
@@ -24,14 +30,40 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 import urllib.request
 
 
 ROOT = Path(__file__).resolve().parent.parent
 PINS_PATH = ROOT / "pins.env"
+PROSPERO_WIN_OVERLAY_DIR = ROOT / "standalone" / "prospero-win-overlay"
+
+ALL_TARGETS = (
+    "xcl",
+    "vkd3d",
+    "dxvk",
+    "dxc",
+    "prospero-win",
+    "lapy",
+    "ps5-sdk",
+    "wine-mono",
+    "opus",
+    "innoextract",
+    "boilerplate",
+    "ufs2tool",
+)
+
+# Targets whose ABI/toolchain upgrades require explicit human sign-off before auto-PRs bump them.
+SENSITIVE_TARGETS = frozenset({"ps5-sdk", "boilerplate"})
+
+GIT_IDENTITY_ENV = {
+    "GIT_COMMITTER_NAME": "TrinityXSX",
+    "GIT_COMMITTER_EMAIL": "trinityxsx@localhost",
+    "GIT_AUTHOR_NAME": "TrinityXSX",
+    "GIT_AUTHOR_EMAIL": "trinityxsx@localhost",
+}
 
 
 @dataclass
@@ -39,13 +71,70 @@ class RepoResult:
     name: str
     old_rev: str
     new_rev: str
-    status: str  # up-to-date | updated | conflict | error
+    status: str  # up-to-date | updated | available | conflict | error
     detail: str = ""
     dropped_patches: list[str] = field(default_factory=list)
     extra_updates: dict[str, str] = field(default_factory=dict)
+    refreshed_patch_dir: Path | None = None
+    refreshed_patches: list[tuple[str, bytes]] = field(default_factory=list)
 
 
-def read_pins(path: Path) -> dict[str, str]:
+def git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(GIT_IDENTITY_ENV)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    return env
+
+
+def init_clean_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(repo_dir)], check=True, env=git_env())
+    # Never let host core.autocrlf corrupt patch bytes on Windows.
+    subprocess.run(["git", "-C", str(repo_dir), "config", "core.autocrlf", "false"], check=True, env=git_env())
+    subprocess.run(["git", "-C", str(repo_dir), "config", "core.safecrlf", "false"], check=True, env=git_env())
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "TrinityXSX"], check=True, env=git_env())
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "trinityxsx@localhost"], check=True, env=git_env())
+
+
+def fetch_commits_with_history(repo_dir: Path, repo_url: str, revs: list[str]) -> None:
+    """Fetch commits preserving commit history so git rebase has a true merge base.
+
+    Uses `--filter=blob:none` when supported by the remote (fast even across 1000+
+    commits), falling back to a regular fetch for local paths or servers without
+    partial clone support.
+    """
+    unique_revs = list(dict.fromkeys(r for r in revs if r))
+    if not unique_revs:
+        return
+    env = git_env()
+    # Check if already present locally
+    missing = [
+        r for r in unique_revs
+        if subprocess.run(
+            ["git", "-C", str(repo_dir), "cat-file", "-e", f"{r}^{{commit}}"],
+            capture_output=True, env=env,
+        ).returncode != 0
+    ]
+    if not missing:
+        return
+
+    # Prefer blobless fetch for HTTP/HTTPS/SSH remotes so 3-way rebase always has the
+    # full commit graph between old_rev and new_rev without downloading unrelated blobs.
+    if repo_url.startswith(("http://", "https://", "ssh://", "git://")):
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "fetch", "-q", "--filter=blob:none", repo_url, *missing],
+            capture_output=True, text=True, env=env,
+        )
+        if res.returncode == 0:
+            return
+
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "fetch", "-q", repo_url, *missing],
+        check=True, env=env,
+    )
+
+
+def read_pins(path: Path = PINS_PATH) -> dict[str, str]:
     pins: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
@@ -60,7 +149,8 @@ def read_pins(path: Path) -> dict[str, str]:
 def update_pins_file(path: Path, updates: dict[str, str]) -> bool:
     if not updates:
         return False
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    with path.open("r", encoding="utf-8", newline="") as inp:
+        lines = inp.read().splitlines(keepends=True)
     changed = False
     new_lines: list[str] = []
     for line in lines:
@@ -68,7 +158,6 @@ def update_pins_file(path: Path, updates: dict[str, str]) -> bool:
         if stripped and not stripped.startswith("#") and "=" in stripped:
             key = stripped.split("=", 1)[0].strip()
             if key in updates:
-                # Preserve inline comments if present
                 after_eq = line.split("=", 1)[1]
                 comment = ""
                 if "#" in after_eq:
@@ -82,7 +171,8 @@ def update_pins_file(path: Path, updates: dict[str, str]) -> bool:
                 continue
         new_lines.append(line)
     if changed:
-        path.write_text("".join(new_lines), encoding="utf-8")
+        with path.open("w", encoding="utf-8", newline="") as out:
+            out.write("".join(new_lines))
     return changed
 
 
@@ -112,60 +202,247 @@ def git_ls_remote_head(repo_url: str, ref: str = "HEAD") -> str:
     return out.splitlines()[0].split()[0]
 
 
-def test_patch_series_git_am(repo_dir: Path, patches: list[Path]) -> tuple[bool, list[str], str]:
-    """Apply patches one by one with `git am --3way`.
+def read_patch_commit(patch_path: Path) -> tuple[str, dict[str, str]]:
+    """Read a patch file's commit message, and its author and date as `GIT_AUTHOR_*` variables.
 
-    Returns (ok, dropped_patch_names, detail_message).
+    What the mail header lacks is left out of the variables; a patch without a
+    subject gets one from its filename.
     """
-    dropped: list[str] = []
-    env = {
-        **os.environ,
-        "GIT_COMMITTER_NAME": "TrinityXSX",
-        "GIT_COMMITTER_EMAIL": "trinityxsx@localhost",
-        "GIT_AUTHOR_NAME": "TrinityXSX",
-        "GIT_AUTHOR_EMAIL": "trinityxsx@localhost",
-    }
+    with TemporaryDirectory(prefix="mailinfo-") as tmp:
+        body_path = Path(tmp) / "body"
+        # -b keeps `[tags]` other than [PATCH] in the subject.
+        info = subprocess.run(
+            ["git", "mailinfo", "-b", "-u", "--no-scissors", str(body_path), str(Path(tmp) / "diff")],
+            input=patch_path.read_bytes().replace(b"\r\n", b"\n"),
+            capture_output=True, check=True, env=git_env(),
+        ).stdout.decode("utf-8", errors="replace")
+        body = body_path.read_bytes().decode("utf-8", errors="replace").strip("\n")
+
+    header: dict[str, str] = {}
+    for line in info.splitlines():
+        key, sep, value = line.partition(": ")
+        if sep and value.strip():
+            header[key] = value.strip()
+
+    subject = header.get("Subject") or re.sub(r"^\d+-", "", patch_path.stem).replace("-", " ") or patch_path.name
+    author: dict[str, str] = {}
+    if "Author" in header and "Email" in header:
+        author["GIT_AUTHOR_NAME"] = header["Author"]
+        author["GIT_AUTHOR_EMAIL"] = header["Email"]
+    if "Date" in header:
+        author["GIT_AUTHOR_DATE"] = header["Date"]
+    return (f"{subject}\n\n{body}\n" if body else f"{subject}\n"), author
+
+
+def apply_patches_as_commits(repo_dir: Path, patches: list[Path], *, use_git_am: bool) -> list[tuple[str, str]]:
+    """Apply patch series onto the currently checked-out base revision as commits.
+
+    Returns a list of `(patch_filename, commit_subject)` for each applied patch.
+    """
+    env = git_env()
+    applied: list[tuple[str, str]] = []
     for patch in patches:
-        # Check if already applied in reverse (upstream merged equivalent change)
-        rev_check = subprocess.run(
-            ["git", "-C", str(repo_dir), "apply", "--reverse", "--check", str(patch)],
-            capture_output=True, text=True, env=env,
-        )
-        if rev_check.returncode == 0:
-            dropped.append(patch.name)
+        if use_git_am:
+            res = subprocess.run(
+                ["git", "-C", str(repo_dir), "am", "--whitespace=nowarn", str(patch)],
+                capture_output=True, text=True, env=env,
+            )
+            if res.returncode != 0:
+                subprocess.run(["git", "-C", str(repo_dir), "am", "--abort"], capture_output=True, env=env)
+                raise RuntimeError(f"Base patch `{patch.name}` failed to apply on pinned rev: {(res.stdout + res.stderr).strip()}")
+        else:
+            res = subprocess.run(
+                ["git", "-C", str(repo_dir), "apply", "--whitespace=nowarn", str(patch)],
+                capture_output=True, text=True, env=env,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"Base patch `{patch.name}` failed to apply on pinned rev: {(res.stdout + res.stderr).strip()}")
+            subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, env=env)
+            message, author = read_patch_commit(patch)
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "commit", "-q", "--cleanup=whitespace", "-F", "-"],
+                input=message.encode("utf-8"), check=True, env={**env, **author},
+            )
+        subj = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "log", "-1", "--format=%s"],
+            text=True, env=env,
+        ).strip()
+        applied.append((patch.name, subj))
+    return applied
+
+
+def check_overlay_collisions(repo_dir: Path, overlay_dir: Path | None) -> list[str]:
+    """Return overlay relative paths that already exist in the target upstream commit."""
+    if not overlay_dir or not overlay_dir.is_dir():
+        return []
+    collisions: list[str] = []
+    for src in sorted(overlay_dir.rglob("*")):
+        if not src.is_file():
             continue
+        rel = src.relative_to(overlay_dir)
+        if (repo_dir / rel).exists():
+            collisions.append(rel.as_posix())
+    return collisions
 
-        am = subprocess.run(
-            ["git", "-C", str(repo_dir), "am", "--3way", str(patch)],
+
+def export_and_verify_patches(
+    repo_dir: Path,
+    base_rev: str,
+    *,
+    use_git_am: bool,
+) -> list[tuple[str, bytes]]:
+    """Export `base_rev..HEAD` as normalized patches and strictly verify them from scratch."""
+    env = git_env()
+    with TemporaryDirectory(prefix="export-verify-") as tmp:
+        out_dir = Path(tmp) / "patches"
+        out_dir.mkdir()
+        subprocess.run(
+            [
+                "git", "-C", str(repo_dir), "format-patch",
+                "--no-signature", "--zero-commit", "-N",
+                "-o", str(out_dir), f"{base_rev}..HEAD",
+            ],
+            check=True, capture_output=True, text=True, env=env,
+        )
+        exported = sorted(out_dir.glob("*.patch"))
+        verify_dir = Path(tmp) / "verify"
+        subprocess.run(
+            [
+                "git", "-c", "core.autocrlf=false", "-C", str(repo_dir),
+                "worktree", "add", "--detach", "-q", str(verify_dir), base_rev,
+            ],
+            check=True, env=env,
+        )
+        try:
+            subprocess.run(["git", "-C", str(verify_dir), "config", "core.autocrlf", "false"], check=True, env=env)
+            for p in exported:
+                cmd = (
+                    ["git", "-C", str(verify_dir), "am", "--whitespace=nowarn", str(p)]
+                    if use_git_am
+                    else ["git", "-C", str(verify_dir), "apply", "--whitespace=nowarn", str(p)]
+                )
+                res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+                if res.returncode != 0:
+                    raise RuntimeError(
+                        f"Exported patch `{p.name}` failed strict verification on {base_rev[:10]}: "
+                        f"{(res.stdout + res.stderr).strip()}"
+                    )
+        finally:
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(verify_dir)],
+                capture_output=True, env=env,
+            )
+        return [(p.name, p.read_bytes()) for p in exported]
+
+
+def write_refreshed_patches(patch_dir: Path, patches: list[tuple[str, bytes]]) -> bool:
+    """Atomically replace `patch_dir/*.patch` with verified exported patches. Returns True if changed."""
+    patch_dir.mkdir(parents=True, exist_ok=True)
+    existing = {p.name: p.read_bytes() for p in sorted(patch_dir.glob("*.patch"))}
+    desired = dict(patches)
+    if existing == desired:
+        return False
+    for old_name in existing:
+        if old_name not in desired:
+            (patch_dir / old_name).unlink()
+    for name, data in patches:
+        (patch_dir / name).write_bytes(data)
+    return True
+
+
+def rebase_patch_series(
+    repo_dir: Path,
+    old_rev: str,
+    new_rev: str,
+    patches: list[Path],
+    *,
+    use_git_am: bool,
+    target_hint: str,
+    overlay_dir: Path | None = None,
+) -> tuple[bool, list[str], str, list[tuple[str, bytes]]]:
+    """Rebase `patches` from `old_rev` onto `new_rev` using a true 3-way git rebase.
+
+    Returns `(ok, dropped_patch_names, detail_message, refreshed_patches)`.
+    """
+    env = git_env()
+    subprocess.run(["git", "-C", str(repo_dir), "checkout", "-q", new_rev], check=True, env=env)
+    collisions = check_overlay_collisions(repo_dir, overlay_dir)
+    if collisions:
+        sample = ", ".join(collisions[:4])
+        return False, [], f"Overlay collision on upstream files: {sample}", []
+
+    if not patches:
+        return True, [], "no patches to rebase", []
+
+    subprocess.run(["git", "-C", str(repo_dir), "checkout", "-q", old_rev], check=True, env=env)
+    applied = apply_patches_as_commits(repo_dir, patches, use_git_am=use_git_am)
+
+    rebase = subprocess.run(
+        ["git", "-C", str(repo_dir), "rebase", "--onto", new_rev, old_rev],
+        capture_output=True, text=True, env=env,
+    )
+    if rebase.returncode != 0:
+        unmerged = subprocess.run(
+            ["git", "-C", str(repo_dir), "diff", "--name-only", "--diff-filter=U"],
             capture_output=True, text=True, env=env,
+        ).stdout.strip().splitlines()
+        msg_file = repo_dir / ".git" / "rebase-merge" / "message"
+        stopped_subj = ""
+        if msg_file.is_file():
+            first_line = msg_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            stopped_subj = first_line[0].strip() if first_line else ""
+        subprocess.run(["git", "-C", str(repo_dir), "rebase", "--abort"], capture_output=True, env=env)
+        files_str = f" ({', '.join(unmerged[:4])})" if unmerged else ""
+        patch_label = stopped_subj or "patch series"
+        return (
+            False,
+            [],
+            f"Conflict in `{patch_label}`{files_str} — run `python tools/rebase_patches.py start {target_hint}`",
+            [],
         )
-        if am.returncode != 0:
-            combined = (am.stdout + "\n" + am.stderr).strip()
-            subprocess.run(["git", "-C", str(repo_dir), "am", "--abort"], capture_output=True, env=env)
-            if "Patch is empty" in combined or "already exists" in combined:
-                dropped.append(patch.name)
-                continue
-            return False, dropped, f"Conflict in `{patch.name}`"
-    return True, dropped, "all patches applied cleanly"
 
+    remaining_subjects = set(
+        subprocess.check_output(
+            ["git", "-C", str(repo_dir), "log", "--format=%s", f"{new_rev}..HEAD"],
+            text=True, env=env,
+        ).splitlines()
+    )
+    dropped = [name for name, subj in applied if subj not in remaining_subjects]
+    refreshed = export_and_verify_patches(repo_dir, new_rev, use_git_am=use_git_am)
 
-def test_patch_series_git_apply(repo_dir: Path, patches: list[Path]) -> tuple[bool, list[str], str]:
-    dropped: list[str] = []
-    for patch in patches:
-        rev_check = subprocess.run(
-            ["git", "-C", str(repo_dir), "apply", "--reverse", "--check", str(patch)],
-            capture_output=True, text=True,
-        )
-        if rev_check.returncode == 0:
-            dropped.append(patch.name)
-            continue
-        res = subprocess.run(
-            ["git", "-C", str(repo_dir), "apply", "--3way", "--whitespace=nowarn", str(patch)],
-            capture_output=True, text=True,
-        )
-        if res.returncode != 0:
-            return False, dropped, f"Conflict in `{patch.name}`"
-    return True, dropped, "all patches applied cleanly"
+    # Check whether the old patch files still apply cleanly without refresh (for reporting).
+    needs_refresh = bool(dropped)
+    if not needs_refresh:
+        with TemporaryDirectory(prefix="strict-check-") as tmp:
+            strict_dir = Path(tmp) / "strict"
+            subprocess.run(
+                [
+                    "git", "-c", "core.autocrlf=false", "-C", str(repo_dir),
+                    "worktree", "add", "--detach", "-q", str(strict_dir), new_rev,
+                ],
+                check=True, env=env,
+            )
+            try:
+                subprocess.run(["git", "-C", str(strict_dir), "config", "core.autocrlf", "false"], check=True, env=env)
+                for p in patches:
+                    res = subprocess.run(
+                        ["git", "-C", str(strict_dir), "apply", "--whitespace=nowarn", str(p)],
+                        capture_output=True, text=True, env=env,
+                    )
+                    if res.returncode != 0:
+                        needs_refresh = True
+                        break
+            finally:
+                subprocess.run(
+                    ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(strict_dir)],
+                    capture_output=True, env=env,
+                )
+
+    if needs_refresh:
+        detail = f"rebased cleanly ({len(refreshed)} patches; context refreshed)"
+    else:
+        detail = f"all {len(patches)} patches applied cleanly without context drift"
+    return True, dropped, detail, (refreshed if needs_refresh else [])
 
 
 def check_patched_git_repo(
@@ -175,6 +452,8 @@ def check_patched_git_repo(
     patch_dir: Path,
     *,
     use_git_am: bool = True,
+    target_hint: str | None = None,
+    overlay_dir: Path | None = None,
     submodule_rel: str | None = None,
     submodule_patch_dir: Path | None = None,
     submodule_pin_key: str | None = None,
@@ -194,34 +473,71 @@ def check_patched_git_repo(
     with TemporaryDirectory(prefix=f"sync-{name}-") as tmp:
         repo_dir = Path(tmp) / name
         try:
-            subprocess.run(["git", "init", "-q", str(repo_dir)], check=True)
-            subprocess.run(["git", "-C", str(repo_dir), "fetch", "-q", "--depth", "50", repo_url, new_rev], check=True)
-            subprocess.run(["git", "-C", str(repo_dir), "checkout", "-q", "FETCH_HEAD"], check=True)
+            init_clean_git_repo(repo_dir)
+            fetch_commits_with_history(repo_dir, repo_url, [old_rev, new_rev])
             extra: dict[str, str] = {}
             if submodule_rel:
+                subprocess.run(["git", "-C", str(repo_dir), "checkout", "-q", new_rev], check=True, env=git_env())
                 subprocess.run(
                     ["git", "-C", str(repo_dir), "submodule", "update", "-q", "--init", "--depth", "1", submodule_rel],
-                    check=True,
+                    check=True, env=git_env(),
                 )
                 sub_dir = repo_dir / submodule_rel
                 sub_rev = subprocess.check_output(["git", "-C", str(sub_dir), "rev-parse", "HEAD"], text=True).strip()
                 if submodule_pin_key and sub_rev != old_submodule_rev:
                     extra[submodule_pin_key] = sub_rev
-                if sub_patches:
-                    sub_ok, sub_dropped, sub_msg = test_patch_series_git_am(sub_dir, sub_patches)
+                if sub_patches and old_submodule_rev and sub_rev != old_submodule_rev:
+                    sub_url = subprocess.check_output(
+                        ["git", "-C", str(sub_dir), "remote", "get-url", "origin"], text=True
+                    ).strip()
+                    fetch_commits_with_history(sub_dir, sub_url, [old_submodule_rev, sub_rev])
+                    sub_ok, _, sub_msg, _ = rebase_patch_series(
+                        sub_dir, old_submodule_rev, sub_rev, sub_patches,
+                        use_git_am=True, target_hint="dxil-spirv",
+                    )
                     if not sub_ok:
                         return RepoResult(name, old_rev, new_rev, "conflict", f"{submodule_rel}: {sub_msg}")
 
-            ok, dropped, detail = (
-                test_patch_series_git_am(repo_dir, patches)
-                if use_git_am
-                else test_patch_series_git_apply(repo_dir, patches)
+            ok, dropped, detail, refreshed = rebase_patch_series(
+                repo_dir,
+                old_rev,
+                new_rev,
+                patches,
+                use_git_am=use_git_am,
+                target_hint=target_hint or name,
+                overlay_dir=overlay_dir,
             )
             if not ok:
                 return RepoResult(name, old_rev, new_rev, "conflict", detail)
-            return RepoResult(name, old_rev, new_rev, "updated", detail, dropped_patches=dropped, extra_updates=extra)
+            return RepoResult(
+                name,
+                old_rev,
+                new_rev,
+                "updated",
+                detail,
+                dropped_patches=dropped,
+                extra_updates=extra,
+                refreshed_patch_dir=patch_dir if refreshed else None,
+                refreshed_patches=refreshed,
+            )
         except Exception as exc:
             return RepoResult(name, old_rev, new_rev, "error", str(exc))
+
+
+def check_simple_git_repo(name: str, pins: dict[str, str], repo_key: str, rev_key: str, *, sensitive: bool = False) -> RepoResult:
+    old = pins.get(rev_key, "")
+    repo = pins.get(repo_key, "")
+    if not old or not repo:
+        return RepoResult(name, old, old, "up-to-date", "not pinned")
+    try:
+        new = git_ls_remote_head(repo, "HEAD")
+        if new == old:
+            return RepoResult(name, old, new, "up-to-date", "already at upstream HEAD")
+        status = "available" if sensitive else "updated"
+        detail = "new upstream commit (manual/opt-in bump)" if sensitive else "new upstream commit"
+        return RepoResult(name, old, new, status, detail, extra_updates={rev_key: new})
+    except Exception as exc:
+        return RepoResult(name, old, old, "error", str(exc))
 
 
 def check_dxvk(pins: dict[str, str]) -> RepoResult:
@@ -262,18 +578,72 @@ def check_dxc(pins: dict[str, str]) -> RepoResult:
         return RepoResult("dxc", old_tag, old_tag, "error", str(exc))
 
 
-def check_lapy(pins: dict[str, str]) -> RepoResult:
-    old = pins.get("LAPY_REV", "")
-    repo = pins.get("LAPY_REPO", "")
-    if not old or not repo:
-        return RepoResult("lapy", old, old, "up-to-date", "not pinned")
+def check_ps5_sdk(pins: dict[str, str], *, sensitive: bool = True) -> RepoResult:
+    old_tag = pins.get("PS5_SDK_TAG", "")
+    if not old_tag:
+        return RepoResult("ps5-sdk", old_tag, old_tag, "up-to-date", "not pinned")
     try:
-        new = git_ls_remote_head(repo, "HEAD")
-        if new == old:
-            return RepoResult("lapy", old, new, "up-to-date", "already at upstream HEAD")
-        return RepoResult("lapy", old, new, "updated", "new upstream commit", extra_updates={"LAPY_REV": new})
+        rel = github_api_json("https://api.github.com/repos/ps5-payload-dev/sdk/releases/latest")
+        tag = rel["tag_name"]
+        if tag == old_tag:
+            return RepoResult("ps5-sdk", old_tag, tag, "up-to-date", "latest release")
+        asset = next((a for a in rel.get("assets", []) if a["name"] == "ps5-payload-sdk.zip"), None)
+        if not asset:
+            return RepoResult("ps5-sdk", old_tag, tag, "error", f"no ps5-payload-sdk.zip asset in {tag}")
+        digest = sha256_url(asset["browser_download_url"])
+        status = "available" if sensitive else "updated"
+        detail = f"release {tag} (rebuilds Wine PRXs; use --only ps5-sdk or --include-sensitive)" if sensitive else f"release {tag}"
+        return RepoResult(
+            "ps5-sdk", old_tag, tag, status, detail,
+            extra_updates={"PS5_SDK_TAG": tag, "PS5_SDK_SHA256": digest},
+        )
     except Exception as exc:
-        return RepoResult("lapy", old, old, "error", str(exc))
+        return RepoResult("ps5-sdk", old_tag, old_tag, "error", str(exc))
+
+
+def check_wine_mono(pins: dict[str, str]) -> RepoResult:
+    old = pins.get("WINE_MONO_VERSION", "")
+    if not old:
+        return RepoResult("wine-mono", old, old, "up-to-date", "not pinned")
+    try:
+        rel = github_api_json("https://api.github.com/repos/wine-mono/wine-mono/releases/latest")
+        tag = rel["tag_name"]
+        new = tag.removeprefix("wine-mono-")
+        if new == old:
+            return RepoResult("wine-mono", old, new, "up-to-date", "latest release")
+        expected_name = f"wine-mono-{new}-x86.tar.xz"
+        asset = next((a for a in rel.get("assets", []) if a["name"] == expected_name), None)
+        if not asset:
+            return RepoResult("wine-mono", old, new, "error", f"no {expected_name} asset in {tag}")
+        digest = sha256_url(asset["browser_download_url"])
+        return RepoResult(
+            "wine-mono", old, new, "updated", f"release {tag}",
+            extra_updates={"WINE_MONO_VERSION": new, "WINE_MONO_SHA256": digest},
+        )
+    except Exception as exc:
+        return RepoResult("wine-mono", old, old, "error", str(exc))
+
+
+def check_opus(pins: dict[str, str]) -> RepoResult:
+    old = pins.get("OPUS_VERSION", "")
+    if not old:
+        return RepoResult("opus", old, old, "up-to-date", "not pinned")
+    try:
+        rel = github_api_json("https://api.github.com/repos/xiph/opus/releases/latest")
+        tag = rel["tag_name"]
+        new = tag.lstrip("v")
+        if new == old:
+            return RepoResult("opus", old, new, "up-to-date", "latest release")
+        expected_name = f"opus-{new}.tar.gz"
+        asset = next((a for a in rel.get("assets", []) if a["name"] == expected_name), None)
+        url = asset["browser_download_url"] if asset else f"https://github.com/xiph/opus/releases/download/{tag}/{expected_name}"
+        digest = sha256_url(url)
+        return RepoResult(
+            "opus", old, new, "updated", f"release {tag}",
+            extra_updates={"OPUS_VERSION": new, "OPUS_SHA256": digest},
+        )
+    except Exception as exc:
+        return RepoResult("opus", old, old, "error", str(exc))
 
 
 def check_prospero_win_release(pins: dict[str, str]) -> RepoResult:
@@ -287,20 +657,25 @@ def check_prospero_win_release(pins: dict[str, str]) -> RepoResult:
         tag = rel["tag_name"]
         if tag == old_tag:
             return RepoResult("prospero-win", old_tag, tag, "up-to-date", f"latest release ({old_rev[:10]})")
-        tag_rev = git_ls_remote_head(repo, f"refs/tags/{tag}^{{}}") if False else None
-        # Resolve annotated or lightweight tag commit
         out = subprocess.check_output(["git", "ls-remote", repo, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"], text=True, timeout=30)
         lines = [l.split() for l in out.strip().splitlines() if l.strip()]
         peeled = [sha for sha, ref in lines if ref.endswith("^{}")]
         new_rev = peeled[0] if peeled else lines[0][0]
-        # Test patches/prospero-win/*.patch against the new release tag
+        patch_dir = ROOT / "patches/prospero-win"
+        patches = sorted(patch_dir.glob("*.patch"))
         with TemporaryDirectory(prefix="sync-pw-") as tmp:
             repo_dir = Path(tmp) / "prospero-win"
-            subprocess.run(["git", "init", "-q", str(repo_dir)], check=True)
-            subprocess.run(["git", "-C", str(repo_dir), "fetch", "-q", "--depth", "1", repo, new_rev], check=True)
-            subprocess.run(["git", "-C", str(repo_dir), "checkout", "-q", "FETCH_HEAD"], check=True)
-            patches = sorted((ROOT / "patches/prospero-win").glob("*.patch"))
-            ok, dropped, detail = test_patch_series_git_apply(repo_dir, patches)
+            init_clean_git_repo(repo_dir)
+            fetch_commits_with_history(repo_dir, repo, [old_rev, new_rev])
+            ok, dropped, detail, refreshed = rebase_patch_series(
+                repo_dir,
+                old_rev,
+                new_rev,
+                patches,
+                use_git_am=False,
+                target_hint="prospero-win",
+                overlay_dir=PROSPERO_WIN_OVERLAY_DIR,
+            )
             if not ok:
                 return RepoResult("prospero-win", f"{old_tag} ({old_rev[:8]})", f"{tag} ({new_rev[:8]})", "conflict", detail)
             extra = {"PROSPERO_WIN_TAG": tag, "PROSPERO_WIN_REV": new_rev}
@@ -308,9 +683,15 @@ def check_prospero_win_release(pins: dict[str, str]) -> RepoResult:
             if zip_asset:
                 extra["PROSPERO_WIN_ZIP_SHA256"] = sha256_url(zip_asset["browser_download_url"])
             return RepoResult(
-                "prospero-win", f"{old_tag} ({old_rev[:8]})", f"{tag} ({new_rev[:8]})",
-                "updated", f"{detail}; rebuild runner/wineserver before cutting standalone .ffpkg",
-                dropped_patches=dropped, extra_updates=extra,
+                "prospero-win",
+                f"{old_tag} ({old_rev[:8]})",
+                f"{tag} ({new_rev[:8]})",
+                "updated",
+                f"{detail}; rebuild runner/wineserver before cutting standalone .ffpkg",
+                dropped_patches=dropped,
+                extra_updates=extra,
+                refreshed_patch_dir=patch_dir if refreshed else None,
+                refreshed_patches=refreshed,
             )
     except Exception as exc:
         return RepoResult("prospero-win", old_tag, old_tag, "error", str(exc))
@@ -332,17 +713,27 @@ def render_markdown(results: list[RepoResult], applied: bool) -> str:
         lines.append(f"| `{r.name}` | `{old_short}` | `{new_short}` | **{r.status}** | {detail} |")
     lines.append("")
     if applied:
-        lines.append("`pins.env` was updated for all clean (`updated`) entries; conflicting entries were kept at their current pins.")
+        lines.append("`pins.env` and rebased patch contexts were updated for all clean (`updated`) entries; conflicting or opt-in entries were kept at their current pins.")
     else:
-        lines.append("Dry run (`--check`). Run `python tools/sync_upstream.py --apply` to update `pins.env`.")
+        lines.append("Dry run (`--check`). Run `python tools/sync_upstream.py --apply` to update `pins.env` and refresh rebased patches.")
     return "\n".join(lines) + "\n"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apply", action="store_true", help="Update pins.env and remove upstreamed patches for clean updates")
+    parser.add_argument("--apply", action="store_true", help="Update pins.env and refresh/drop patches for clean updates")
     parser.add_argument("--check", action="store_true", help="Dry run (default)")
-    parser.add_argument("--only", choices=("xcl", "vkd3d", "dxvk", "dxc", "prospero-win", "lapy"), help="Check a single dependency")
+    parser.add_argument("--only", choices=ALL_TARGETS, help="Check a single dependency")
+    parser.add_argument(
+        "--include-sensitive",
+        action="store_true",
+        help="Also auto-apply sensitive toolchain bumps (ps5-sdk, boilerplate) when --apply is set",
+    )
+    parser.add_argument(
+        "--no-refresh-patches",
+        action="store_true",
+        help="Do not rewrite patch files with refreshed context during --apply (only drop upstreamed patches)",
+    )
     parser.add_argument("--report", type=Path, help="Write Markdown report to file")
     parser.add_argument("--json", type=Path, dest="json_out", help="Write JSON report to file")
     args = parser.parse_args()
@@ -351,21 +742,34 @@ def main() -> int:
     results: list[RepoResult] = []
     pin_updates: dict[str, str] = {}
     patches_to_drop: list[Path] = []
+    patch_refreshes: list[tuple[Path, list[tuple[str, bytes]]]] = []
 
     def want(name: str) -> bool:
         return args.only is None or args.only == name
 
+    def is_sensitive(name: str) -> bool:
+        if args.include_sensitive or args.only == name:
+            return False
+        return name in SENSITIVE_TARGETS
+
     if want("xcl"):
-        r = check_patched_git_repo("xcl", pins["XCL_REPO"], pins["XCL_REV"], ROOT / "patches/xcl", use_git_am=True)
+        r = check_patched_git_repo(
+            "xcl", pins["XCL_REPO"], pins["XCL_REV"], ROOT / "patches/xcl",
+            use_git_am=True, target_hint="xcl",
+        )
         results.append(r)
         if r.status == "updated":
             pin_updates["XCL_REV"] = r.new_rev
-            patches_to_drop.extend((ROOT / "patches/xcl" / p) for p in r.dropped_patches)
+            if r.refreshed_patch_dir and r.refreshed_patches and not args.no_refresh_patches:
+                patch_refreshes.append((r.refreshed_patch_dir, r.refreshed_patches))
+            else:
+                patches_to_drop.extend((ROOT / "patches/xcl" / p) for p in r.dropped_patches)
 
     if want("vkd3d"):
         r = check_patched_git_repo(
             "vkd3d-proton", pins["VKD3D_REPO"], pins["VKD3D_REV"], ROOT / "patches/vkd3d-proton",
             use_git_am=True,
+            target_hint="vkd3d-proton",
             submodule_rel="subprojects/dxil-spirv",
             submodule_patch_dir=ROOT / "patches/dxil-spirv",
             submodule_pin_key="DXIL_SPIRV_REV",
@@ -375,7 +779,10 @@ def main() -> int:
         if r.status == "updated":
             pin_updates["VKD3D_REV"] = r.new_rev
             pin_updates.update(r.extra_updates)
-            patches_to_drop.extend((ROOT / "patches/vkd3d-proton" / p) for p in r.dropped_patches)
+            if r.refreshed_patch_dir and r.refreshed_patches and not args.no_refresh_patches:
+                patch_refreshes.append((r.refreshed_patch_dir, r.refreshed_patches))
+            else:
+                patches_to_drop.extend((ROOT / "patches/vkd3d-proton" / p) for p in r.dropped_patches)
 
     if want("dxvk"):
         r = check_dxvk(pins)
@@ -394,16 +801,60 @@ def main() -> int:
         results.append(r)
         if r.status == "updated":
             pin_updates.update(r.extra_updates)
+            if r.refreshed_patch_dir and r.refreshed_patches and not args.no_refresh_patches:
+                patch_refreshes.append((r.refreshed_patch_dir, r.refreshed_patches))
+            else:
+                patches_to_drop.extend((ROOT / "patches/prospero-win" / p) for p in r.dropped_patches)
 
     if want("lapy"):
-        r = check_lapy(pins)
+        r = check_simple_git_repo("lapy", pins, "LAPY_REPO", "LAPY_REV")
+        results.append(r)
+        if r.status == "updated":
+            pin_updates.update(r.extra_updates)
+
+    if want("ps5-sdk"):
+        r = check_ps5_sdk(pins, sensitive=is_sensitive("ps5-sdk"))
+        results.append(r)
+        if r.status == "updated":
+            pin_updates.update(r.extra_updates)
+
+    if want("wine-mono"):
+        r = check_wine_mono(pins)
+        results.append(r)
+        if r.status == "updated":
+            pin_updates.update(r.extra_updates)
+
+    if want("opus"):
+        r = check_opus(pins)
+        results.append(r)
+        if r.status == "updated":
+            pin_updates.update(r.extra_updates)
+
+    if want("innoextract"):
+        r = check_simple_git_repo("innoextract", pins, "INNOEXTRACT_REPO", "INNOEXTRACT_REV")
+        results.append(r)
+        if r.status == "updated":
+            pin_updates.update(r.extra_updates)
+
+    if want("boilerplate"):
+        r = check_simple_git_repo("boilerplate", pins, "BOILERPLATE_REPO", "BOILERPLATE_REV", sensitive=is_sensitive("boilerplate"))
+        results.append(r)
+        if r.status == "updated":
+            pin_updates.update(r.extra_updates)
+
+    if want("ufs2tool"):
+        r = check_simple_git_repo("ufs2tool", pins, "UFS2TOOL_REPO", "UFS2TOOL_REV")
         results.append(r)
         if r.status == "updated":
             pin_updates.update(r.extra_updates)
 
     applied = False
-    if args.apply and (pin_updates or patches_to_drop):
-        applied = update_pins_file(PINS_PATH, pin_updates)
+    if args.apply and (pin_updates or patches_to_drop or patch_refreshes):
+        if update_pins_file(PINS_PATH, pin_updates):
+            applied = True
+        for patch_dir, refreshed in patch_refreshes:
+            if write_refreshed_patches(patch_dir, refreshed):
+                applied = True
         for patch_path in patches_to_drop:
             if patch_path.exists():
                 patch_path.unlink()
@@ -414,12 +865,25 @@ def main() -> int:
     if args.report:
         args.report.write_text(md, encoding="utf-8")
     if args.json_out:
+        serializable = []
+        for r in results:
+            serializable.append({
+                "name": r.name,
+                "old_rev": r.old_rev,
+                "new_rev": r.new_rev,
+                "status": r.status,
+                "detail": r.detail,
+                "dropped_patches": r.dropped_patches,
+                "extra_updates": r.extra_updates,
+                "refreshed_patch_count": len(r.refreshed_patches),
+            })
         payload = {
             "applied": applied,
             "updated": [r.name for r in results if r.status == "updated"],
+            "available": [r.name for r in results if r.status == "available"],
             "conflicts": [r.name for r in results if r.status == "conflict"],
             "errors": [r.name for r in results if r.status == "error"],
-            "results": [r.__dict__ for r in results],
+            "results": serializable,
         }
         args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 

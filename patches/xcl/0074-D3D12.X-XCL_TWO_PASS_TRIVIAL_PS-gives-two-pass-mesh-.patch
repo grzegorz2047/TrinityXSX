@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:54:37 +0100
+Subject: [PATCH] D3D12.X: XCL_TWO_PASS_TRIVIAL_PS gives two-pass mesh
+ pipelines a pixel shader that does nothing
+
+A diagnostic switch for the PS5 GPU hang on two-pass DispatchMesh frames. With the pass-through's
+output zeroed (XCL_TWO_PASS_EMPTY_MESH) the frame goes through, so the hang is in what follows
+the mesh dispatch: rasterising its triangles or the title's translated pixel shader. This keeps
+rasterisation and depth and replaces only the PS. Off by default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/real.rs | 37 +++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 11a434ec..e9e7e052 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -9849,6 +9849,23 @@ pub(crate) unsafe fn replay_mesh_record(
+ }
+ 
+ /// The passthrough mesh shader emits triangles for both translated MS and GS pipelines.
++/// A pixel shader that reads only the position and writes nothing (`XCL_TWO_PASS_TRIVIAL_PS`).
++const TRIVIAL_PS: &str = "void main(float4 p : SV_Position) {}\n";
++
++/// `XCL_TWO_PASS_TRIVIAL_PS=1` (diagnostic): a console MS's two-pass mesh pipeline gets a pixel
++/// shader that does nothing instead of the title's, to tell a GPU hang in the title's PS from one
++/// in rasterising the pass-through's triangles. Depth and the rest of the state stay.
++fn two_pass_trivial_ps() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("XCL_TWO_PASS_TRIVIAL_PS").is_ok_and(|v| v.trim() == "1");
++        if on {
++            crate::xlog_warn!("D3D12.X: two-pass mesh pipelines get a pixel shader that does nothing (XCL_TWO_PASS_TRIVIAL_PS=1)");
++        }
++        on
++    })
++}
++
+ fn two_pass_mesh_stream(rs: *mut c_void, ms: &[u8], ps: Option<&[u8]>) -> StreamOut {
+     let mut out = StreamOut::default();
+     out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &rs);
+@@ -9860,6 +9877,16 @@ fn two_pass_mesh_stream(rs: *mut c_void, ms: &[u8], ps: Option<&[u8]>) -> Stream
+     out
+ }
+ 
++#[cfg(test)]
++#[test]
++fn the_trivial_two_pass_pixel_shader_compiles() {
++    use crate::gpu::recomp::{dxc, runner};
++    if dxc::location().is_err() {
++        return runner::skip_test("no DXC");
++    }
++    dxc::compile(TRIVIAL_PS, "main", "ps_6_6", &[]).expect("trivial PS");
++}
++
+ #[cfg(test)]
+ #[test]
+ fn passthrough_mesh_stream_accepts_a_triangle_driver_blob() {
+@@ -10459,6 +10486,16 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
+         }
+     };
+     let Some(rs) = abi_rs_for(this, &ps_samplers) else { return Some(E_INVALIDARG) };
++    let ps = match ps {
++        Some(_) if two_pass_trivial_ps() => match crate::gpu::recomp::dxc::compile_cached(TRIVIAL_PS, "main", "ps_6_6") {
++            Ok((dxil, _)) => Some(dxil),
++            Err(e) => {
++                note_translation_error(format!("trivial PS: {e}"));
++                return Some(E_INVALIDARG);
++            }
++        },
++        ps => ps,
++    };
+     // the title's state (blend, rasteriser, depth, formats …) with XCL's RS and shaders
+     let mut out = two_pass_mesh_stream(rs, &tp.ms, ps.as_deref());
+     for (ty, payload) in &subs {

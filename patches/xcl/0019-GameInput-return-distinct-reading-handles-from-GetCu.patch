@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 05:01:44 +0100
+Subject: [PATCH] GameInput: return distinct reading handles from
+ GetCurrentReading
+
+Some GDK titles poll IGameInput::GetCurrentReading periodically and treat an identical IGameInputReading* pointer across consecutive calls as a failed or stale poll, tearing down the virtual gamepad and reporting a controller disconnect.
+
+Keep ReadingHistory state-change-only for callbacks and history bounds, hand out a fresh COM Reading instance carrying the latest (state, sequence, timestamp) snapshot on each GetCurrentReading call, and match GetNextReading/GetPreviousReading references by sequence number in addition to pointer identity.
+---
+ crates/xcl/src/hle/gameinput.rs | 129 ++++++++++++++++++++++++++++++--
+ 1 file changed, 124 insertions(+), 5 deletions(-)
+
+diff --git a/crates/xcl/src/hle/gameinput.rs b/crates/xcl/src/hle/gameinput.rs
+index 0e0cc6fe..37c8bac8 100644
+--- a/crates/xcl/src/hle/gameinput.rs
++++ b/crates/xcl/src/hle/gameinput.rs
+@@ -550,6 +550,20 @@ impl OwnedReading {
+         unsafe { &*self.0 }
+     }
+ 
++    /// Allocate a distinct COM reading carrying the same snapshot.
++    ///
++    /// Some GDK titles poll `GetCurrentReading` periodically and compare the
++    /// returned `IGameInputReading*` pointer against their previously held
++    /// reading, tearing down the device and reporting a controller disconnect
++    /// when the same raw pointer is returned twice in a row. Handing out a
++    /// fresh COM object per `GetCurrentReading` call avoids pointer collisions
++    /// while preserving `(state, sequence, timestamp)` continuity with the
++    /// retained stream history.
++    fn duplicate(&self) -> Self {
++        let r = self.reading();
++        Self::new(r.state, r.sequence, r.timestamp)
++    }
++
+     fn into_raw(self) -> *mut Reading {
+         let ptr = self.0;
+         std::mem::forget(self);
+@@ -614,14 +628,19 @@ impl ReadingHistory {
+         changed
+     }
+ 
++    fn latest_reading(&self) -> Option<OwnedReading> {
++        self.readings.back().map(OwnedReading::duplicate)
++    }
++
+     fn next_after(&self, sequence: u64) -> Option<OwnedReading> {
+         self.readings.iter().find(|r| r.reading().sequence > sequence).cloned()
+     }
+ 
+-    fn adjacent<const NEXT: bool>(&mut self, reference: *mut Reading, now: u64) -> Result<OwnedReading, HRESULT> {
++    fn adjacent<const NEXT: bool>(&mut self, reference: *mut Reading, ref_sequence: Option<u64>, now: u64) -> Result<OwnedReading, HRESULT> {
+         self.prune(now);
+-        let Some(index) = self.readings.iter().position(|r| r.0 == reference) else {
+-            if NEXT && self.predecessor.as_ref().is_some_and(|r| r.0 == reference) {
++        let matches = |r: &OwnedReading| r.0 == reference || ref_sequence.is_some_and(|seq| r.reading().sequence == seq);
++        let Some(index) = self.readings.iter().position(matches) else {
++            if NEXT && self.predecessor.as_ref().is_some_and(matches) {
+                 return self
+                     .readings
+                     .front()
+@@ -746,7 +765,7 @@ unsafe extern "system" fn get_current_reading(_this: *mut Object, kind: u32, dev
+         if !started && history.record(poll(), now_us()) {
+             READING_READY.notify_one();
+         }
+-        history.readings.back().cloned()
++        history.latest_reading()
+     })
+ }
+ 
+@@ -799,8 +818,11 @@ unsafe fn adjacent_reading<const NEXT: bool>(
+     if kind & KINDS == 0 || !ours(dev) {
+         return GAMEINPUT_E_READING_NOT_FOUND;
+     }
++    // SAFETY: per COM contract, a non-null `reference` is a live `IGameInputReading*`
++    // held by the caller for the duration of this call.
++    let ref_sequence = if (*reference).vtable == reading_vtable() { Some((*reference).sequence) } else { None };
+     let mut history = history.lock().unwrap_or_else(|e| e.into_inner());
+-    match history.adjacent::<NEXT>(reference, now) {
++    match history.adjacent::<NEXT>(reference, ref_sequence, now) {
+         Ok(reading) => {
+             *out = reading.into_raw();
+             S_OK
+@@ -1379,6 +1401,103 @@ mod tests {
+         assert_eq!(stream.readings.back().unwrap().0, latest.0);
+     }
+ 
++    #[test]
++    fn current_reading_returns_distinct_handles_while_idle_and_walks_history() {
++        let history = Mutex::new(ReadingHistory::new());
++        {
++            let mut stream = history.lock().unwrap();
++            assert!(stream.record(GamepadState::default(), 1));
++        }
++
++        let mut r1 = std::ptr::null_mut();
++        let mut r2 = std::ptr::null_mut();
++        let mut out = std::ptr::null_mut();
++        unsafe {
++            assert_eq!(
++                current_reading(KIND_GAMEPAD, device().cast(), &mut r1, || history.lock().unwrap().latest_reading()),
++                S_OK
++            );
++            assert_eq!(
++                current_reading(KIND_GAMEPAD, device().cast(), &mut r2, || history.lock().unwrap().latest_reading()),
++                S_OK
++            );
++            assert_ne!(r1, r2, "consecutive idle GetCurrentReading calls must return distinct COM handles");
++            assert_eq!(reading_sequence(r1, KIND_GAMEPAD), reading_sequence(r2, KIND_GAMEPAD));
++            assert_eq!(reading_timestamp(r1), reading_timestamp(r2));
++            assert_eq!(reading_release(r1), 0, "distinct handle owns its own COM refcount");
++
++            // While still idle, GetNextReading from the distinct handle reports no newer reading.
++            assert_eq!(
++                adjacent_reading::<true>(&history, r2, KIND_GAMEPAD, device().cast(), &mut out, 2),
++                GAMEINPUT_E_READING_NOT_FOUND
++            );
++            assert!(out.is_null());
++
++            // After an idle gap longer than HISTORY_US, a tap moves the initial reading to predecessor.
++            let pressed_at = HISTORY_US + 2;
++            let now = pressed_at + 3;
++            let (pressed, released) = {
++                let mut stream = history.lock().unwrap();
++                let pressed = record_test_reading(&mut stream, A, pressed_at);
++                let released = record_test_reading(&mut stream, 0, pressed_at + 2);
++                (pressed, released)
++            };
++
++            assert_eq!(
++                adjacent_reading::<true>(&history, r2, KIND_GAMEPAD, device().cast(), &mut out, now),
++                S_OK
++            );
++            assert_eq!(out, pressed.0);
++            reading_release(out);
++
++            assert_eq!(
++                adjacent_reading::<true>(&history, pressed.0, KIND_GAMEPAD, device().cast(), &mut out, now),
++                S_OK
++            );
++            assert_eq!(out, released.0);
++            reading_release(out);
++
++            // A fresh current handle for the latest reading can also walk backwards.
++            let mut r3 = std::ptr::null_mut();
++            assert_eq!(
++                current_reading(KIND_GAMEPAD, device().cast(), &mut r3, || history.lock().unwrap().latest_reading()),
++                S_OK
++            );
++            assert_ne!(r3, released.0);
++            assert_eq!(
++                adjacent_reading::<false>(&history, r3, KIND_GAMEPAD, device().cast(), &mut out, now),
++                S_OK
++            );
++            assert_eq!(out, pressed.0);
++            reading_release(out);
++
++            assert_eq!(reading_release(r3), 0);
++            assert_eq!(reading_release(r2), 0);
++        }
++    }
++
++    #[test]
++    fn get_current_reading_consecutive_idle_calls_return_distinct_pointers() {
++        let mut r1 = std::ptr::null_mut();
++        let mut r2 = std::ptr::null_mut();
++        unsafe {
++            assert_eq!(get_current_reading(input(), KIND_GAMEPAD, device().cast(), &mut r1), S_OK);
++            assert_eq!(get_current_reading(input(), KIND_GAMEPAD, device().cast(), &mut r2), S_OK);
++            assert!(!r1.is_null());
++            assert!(!r2.is_null());
++            assert_ne!(r1, r2, "polling GetCurrentReading twice without input must not return the same pointer");
++            let mut s1 = GamepadState::default();
++            let mut s2 = GamepadState::default();
++            assert!(reading_gamepad(r1, &mut s1));
++            assert!(reading_gamepad(r2, &mut s2));
++            let mut d = std::ptr::null_mut();
++            reading_device(r1, &mut d);
++            assert_eq!(d, device());
++            assert_eq!(reading_release(r1), 0);
++            assert_eq!(reading_release(r2), 0);
++        }
++    }
++
+     #[test]
+     fn press_script_parses_buttons_and_times() {
+         let v = parse_presses("14:A, 18.5:down,20:Rb,junk,3:NOPE", "1,2.5");

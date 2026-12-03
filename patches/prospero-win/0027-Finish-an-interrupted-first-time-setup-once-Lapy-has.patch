@@ -1,4 +1,4 @@
-From 410b3961f2cea7b067e3c773ac3fc0b2d2eb7ea3 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 23:47:55 +0100
 Subject: [PATCH] Finish an interrupted first-time setup once Lapy has elevated
@@ -18,22 +18,27 @@ runtime-stamp.txt to the runtime sync, gives the folders mode 0777 so the
 sandbox user may write there on later starts, and marks the prefix
 complete (prefix/.trinityxsx-seed-complete) so the walk runs once. A copy
 that still fails says why in TRINITYXSX-PROBLEM.txt.
+
+The registry files are left to trinityxsx_keep_registry_elevated (0016),
+which runs right after: it restores a missing one from the user's last
+good copy before it takes the seed's.
 ---
- native/wine64_main.c | 104 +++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 104 insertions(+)
+ native/wine64_main.c | 107 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 107 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index fadac7a..b6b64e1 100644
+index 0fa1d46..8d569c1 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
-@@ -1128,6 +1128,109 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
+@@ -1347,6 +1347,112 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
      return rc;
  }
  
 +/* Copy what is missing from src_dir to dst_dir, keeping every file that is already there (the
 + * user's saves and settings). Folders get mode 0777 so that eboot.bin, which runs as the sandbox
 + * user before Lapy, may write in them on later starts. runtime-stamp.txt is left to the runtime
-+ * sync, which decides from it whether the XCL binaries are current. */
++ * sync, which decides from it whether the XCL binaries are current, and the registry files to
++ * trinityxsx_keep_registry_elevated, which prefers the user's last good copy to the seed's. */
 +static int trinityxsx_fill_missing_tree(const char *src_dir, const char *dst_dir, unsigned *copied)
 +{
 +    if (mkdir(dst_dir, 0777) != 0 && errno != EEXIST) return -1;
@@ -45,6 +50,8 @@ index fadac7a..b6b64e1 100644
 +    while ((ent = readdir(dir)) != NULL) {
 +        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
 +        if (strcmp(ent->d_name, "runtime-stamp.txt") == 0) continue;
++        if (strcmp(ent->d_name, "system.reg") == 0 || strcmp(ent->d_name, "user.reg") == 0 ||
++            strcmp(ent->d_name, "userdef.reg") == 0) continue;
 +        char from[PATH_MAX], to[PATH_MAX];
 +        if (snprintf(from, sizeof(from), "%s/%s", src_dir, ent->d_name) >= (int)sizeof(from) ||
 +            snprintf(to, sizeof(to), "%s/%s", dst_dir, ent->d_name) >= (int)sizeof(to)) {
@@ -136,14 +143,11 @@ index fadac7a..b6b64e1 100644
  /* Refresh prefix/drive_c/XCL runtime binaries after Lapy elevates this process
   * to UID 0, so files owned by UID 0 (e.g. FTP or prior ProsperoStore installs)
   * update cleanly without EPERM while preserving saves, profiles, and games.
-@@ -1331,6 +1434,7 @@ static int open_library(void)
+@@ -1577,6 +1683,7 @@ static int open_library(void)
                             mount.helper_completed && !mount.helper_errno ? 10 : mount.helper_errno);
      }
      if (status != 0) return -1;
 +    if (mount.elevated_after) trinityxsx_complete_seed_elevated(library_root);
      trinityxsx_sync_runtime_elevated(library_root);
+     trinityxsx_keep_registry_elevated(library_root);
      status = pw_wine_library_load(&library, library_root);
-     populate_catalog();
--- 
-2.48.1.windows.1
-

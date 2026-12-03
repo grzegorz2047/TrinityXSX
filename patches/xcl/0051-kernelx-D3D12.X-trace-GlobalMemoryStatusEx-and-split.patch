@@ -1,0 +1,975 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:05:14 +0100
+Subject: [PATCH] kernelx,D3D12.X: trace GlobalMemoryStatusEx and split
+ committed fallback telemetry
+
+Pure diagnostic telemetry (zero behavior change):
+
+1. GlobalMemoryStatusEx pass-through wrapper (kernelx.rs, resolver.rs):
+   - Wrap system GlobalMemoryStatusEx imports and dynamic GetProcAddress lookups while forwarding untouched to the host implementation (idempotent against re-wrapping).
+   - Track lock-free call count and last returned dwMemoryLoad, ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, and ullTotalVirtual; log the first caller stack and fields, and include GlobalMemoryStatusEx in host.rs memory-query summaries only when its count changes.
+
+2. Detailed committed sampled fallback breakdown (title_textures.rs, vram.rs):
+   - Split fallback into explicit subreasons: not-reservable, create-reserved-failed, bind-failed, packed-3d-mips, misaligned, and no-tier2.
+   - Log the first 20 sampled fallbacks per subreason with dimensions, format, MipLevels, DepthOrArraySize, VA, console size, and HRESULT.
+   - Track live fallback entries for array+mips vs other, whether >=1 GPU upload succeeded (plus total uploaded bytes), and whether >=1 upload saw non-zero source texels (measuring how much VRAM lazy Levels::whole could save).
+
+Includes unit tests for the GlobalMemoryStatusEx wrapper, GetProcAddress wrapping, fallback subreasons, and fallback upload detail formatting.
+---
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 309 +++++++++++++++++---
+ crates/xcl/src/hle/d3d12x/vram.rs           |  85 +++++-
+ crates/xcl/src/hle/kernelx.rs               | 153 +++++++++-
+ crates/xcl/src/resolver.rs                  |  33 ++-
+ 4 files changed, 522 insertions(+), 58 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index 690f07fe..211e3ea4 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -58,6 +58,9 @@ struct Due {
+     pages: Option<Arc<texture_upload::PageMap>>,
+     /// registration generation (Entry::generation) when it was picked
+     generation: u64,
++    /// committed fallback upload diagnostics (`None` = not tracked, `Some(true)` = check
++    /// `range_all_zero`, `Some(false)` = already observed non-zero bytes on an earlier upload)
++    fallback_upload_diag: Option<bool>,
+ }
+ 
+ /// One incarnation of a title command queue. The raw address alone can be reused after release.
+@@ -94,7 +97,58 @@ pub(super) enum CommittedReason {
+     LazyNotAllowed = 4,
+     NoZeroHeap = 5,
+     LazyCap = 6,
+-    Fallback = 7,
++    NotReservable = 7,
++    CreateReservedFailed = 8,
++    BindFailed = 9,
++    Packed3dMips = 10,
++    Misaligned = 11,
++    NoTier2OrArenas = 12,
++}
++
++impl CommittedReason {
++    pub(super) fn as_str(self) -> &'static str {
++        match self {
++            CommittedReason::None => "other",
++            CommittedReason::BelowThreshold => "below-threshold",
++            CommittedReason::Non2dArray => "non-2d-array",
++            CommittedReason::TargetFlags => "target-flags",
++            CommittedReason::LazyNotAllowed => "lazy-not-allowed",
++            CommittedReason::NoZeroHeap => "no-zero-heap",
++            CommittedReason::LazyCap => "lazy-cap",
++            CommittedReason::NotReservable => "not-reservable",
++            CommittedReason::CreateReservedFailed => "create-reserved-failed",
++            CommittedReason::BindFailed => "bind-failed",
++            CommittedReason::Packed3dMips => "packed-3d-mips",
++            CommittedReason::Misaligned => "misaligned",
++            CommittedReason::NoTier2OrArenas => "no-tier2",
++        }
++    }
++
++    /// Per-subreason index (`0..6`) for fallback diagnostic logging; `None` for non-fallback reasons.
++    pub(super) fn fallback_log_slot(self) -> Option<usize> {
++        match self {
++            CommittedReason::NotReservable => Some(0),
++            CommittedReason::CreateReservedFailed => Some(1),
++            CommittedReason::BindFailed => Some(2),
++            CommittedReason::Packed3dMips => Some(3),
++            CommittedReason::Misaligned => Some(4),
++            CommittedReason::NoTier2OrArenas => Some(5),
++            _ => None,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(super) struct FallbackUploadStats {
++    pub generation: u64,
++    /// True for 2D array textures with multiple mip levels (or an explicit mip tail).
++    pub array_mip_tail: bool,
++    /// True once at least one GPU upload succeeded for this resource.
++    pub uploaded: bool,
++    /// True once at least one upload found non-zero source texel bytes.
++    pub uploaded_nonzero: bool,
++    /// Total source bytes submitted across successful uploads of this resource.
++    pub uploaded_bytes: u64,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+@@ -108,12 +162,27 @@ pub(super) struct CommittedHistogram {
+     /// Bucketed by console size because PC committed textures are always >=64 KiB aligned, while
+     /// lazy-page threshold checks compare console bytes; summed bytes reflect actual PC VRAM cost.
+     pub sizes: [(usize, u64); 5],
+-    /// Reason buckets: [below-threshold, non-2d-array, target-flags, lazy-not-allowed, no-zero-heap, lazy-cap, fallback] as (count, pc_bytes).
+-    pub reasons: [(usize, u64); 7],
++    /// Reason buckets: [below-threshold, non-2d-array, target-flags, lazy-not-allowed, no-zero-heap,
++    /// lazy-cap, not-reservable, create-reserved-failed, bind-failed, packed-3d-mips, misaligned,
++    /// no-tier2, other] as (count, pc_bytes).
++    pub reasons: [(usize, u64); 13],
++    /// Fallback breakdown: 2D arrays with mip tail/multiple mips vs other fallback textures (count, pc_bytes).
++    pub fallback_array_mip: (usize, u64),
++    pub fallback_other: (usize, u64),
++    /// Fallback entries with >=1 upload: (count, pc_bytes, total_uploaded_bytes).
++    pub fallback_uploaded: (usize, u64, u64),
++    /// Fallback entries with >=1 upload containing non-zero source bytes: (count, pc_bytes).
++    pub fallback_nonzero: (usize, u64),
+ }
+ 
+ impl CommittedHistogram {
+-    fn record(&mut self, pc_bytes: u64, console_bytes: u64, reason: CommittedReason) {
++    fn record(
++        &mut self,
++        pc_bytes: u64,
++        console_bytes: u64,
++        reason: CommittedReason,
++        fallback: Option<FallbackUploadStats>,
++    ) {
+         let bucket_bytes = if console_bytes == 0 || console_bytes == u64::MAX {
+             pc_bytes
+         } else {
+@@ -142,18 +211,43 @@ impl CommittedHistogram {
+             CommittedReason::LazyNotAllowed => 3,
+             CommittedReason::NoZeroHeap => 4,
+             CommittedReason::LazyCap => 5,
+-            CommittedReason::Fallback | CommittedReason::None => 6,
++            CommittedReason::NotReservable => 6,
++            CommittedReason::CreateReservedFailed => 7,
++            CommittedReason::BindFailed => 8,
++            CommittedReason::Packed3dMips => 9,
++            CommittedReason::Misaligned => 10,
++            CommittedReason::NoTier2OrArenas => 11,
++            CommittedReason::None => 12,
+         };
+         self.reasons[reason_idx].0 = self.reasons[reason_idx].0.saturating_add(1);
+         self.reasons[reason_idx].1 = self.reasons[reason_idx].1.saturating_add(pc_bytes);
++        if reason.fallback_log_slot().is_some() {
++            let st = fallback.unwrap_or_default();
++            if st.array_mip_tail {
++                self.fallback_array_mip.0 = self.fallback_array_mip.0.saturating_add(1);
++                self.fallback_array_mip.1 = self.fallback_array_mip.1.saturating_add(pc_bytes);
++            } else {
++                self.fallback_other.0 = self.fallback_other.0.saturating_add(1);
++                self.fallback_other.1 = self.fallback_other.1.saturating_add(pc_bytes);
++            }
++            if st.uploaded {
++                self.fallback_uploaded.0 = self.fallback_uploaded.0.saturating_add(1);
++                self.fallback_uploaded.1 = self.fallback_uploaded.1.saturating_add(pc_bytes);
++                self.fallback_uploaded.2 = self.fallback_uploaded.2.saturating_add(st.uploaded_bytes);
++            }
++            if st.uploaded_nonzero {
++                self.fallback_nonzero.0 = self.fallback_nonzero.0.saturating_add(1);
++                self.fallback_nonzero.1 = self.fallback_nonzero.1.saturating_add(pc_bytes);
++            }
++        }
+     }
+ 
+     fn format_line(&self) -> String {
+         let mb = |b: u64| b >> 20;
+         let s = self.sizes;
+         let r = self.reasons;
+-        format!(
+-            "committed sampled histogram: live {} (pc {} MB, console {} MB); console-sizes (pc MB): <64K {} ({} MB), 64-128K {} ({} MB), 128-256K {} ({} MB), 256-512K {} ({} MB), >=512K {} ({} MB); reasons (pc MB): below-threshold {} ({} MB), non-2d-array {} ({} MB), target-flags {} ({} MB), lazy-not-allowed {} ({} MB), no-zero-heap {} ({} MB), lazy-cap {} ({} MB), fallback {} ({} MB)",
++        let mut line = format!(
++            "committed sampled histogram: live {} (pc {} MB, console {} MB); console-sizes (pc MB): <64K {} ({} MB), 64-128K {} ({} MB), 128-256K {} ({} MB), 256-512K {} ({} MB), >=512K {} ({} MB); reasons (pc MB): below-threshold {} ({} MB), non-2d-array {} ({} MB), target-flags {} ({} MB), lazy-not-allowed {} ({} MB), no-zero-heap {} ({} MB), lazy-cap {} ({} MB), not-reservable {} ({} MB), create-reserved-failed {} ({} MB), bind-failed {} ({} MB), packed-3d-mips {} ({} MB), misaligned {} ({} MB), no-tier2 {} ({} MB), other {} ({} MB)",
+             self.live_count,
+             mb(self.live_bytes),
+             mb(self.live_console_bytes),
+@@ -169,7 +263,33 @@ impl CommittedHistogram {
+             r[4].0, mb(r[4].1),
+             r[5].0, mb(r[5].1),
+             r[6].0, mb(r[6].1),
+-        )
++            r[7].0, mb(r[7].1),
++            r[8].0, mb(r[8].1),
++            r[9].0, mb(r[9].1),
++            r[10].0, mb(r[10].1),
++            r[11].0, mb(r[11].1),
++            r[12].0, mb(r[12].1),
++        );
++        let fb_total = self.fallback_array_mip.0 + self.fallback_other.0;
++        if fb_total > 0 {
++            use std::fmt::Write;
++            let _ = write!(
++                line,
++                "; fallback-detail: array+mips {} ({} MB), other {} ({} MB); uploaded {}/{} (pc {} MB, sent {} MB), nonzero {}/{} (pc {} MB)",
++                self.fallback_array_mip.0,
++                mb(self.fallback_array_mip.1),
++                self.fallback_other.0,
++                mb(self.fallback_other.1),
++                self.fallback_uploaded.0,
++                fb_total,
++                mb(self.fallback_uploaded.1),
++                mb(self.fallback_uploaded.2),
++                self.fallback_nonzero.0,
++                fb_total,
++                mb(self.fallback_nonzero.1),
++            );
++        }
++        line
+     }
+ }
+ 
+@@ -250,6 +370,8 @@ struct Table {
+     /// 16 MiB blocks of the textures' sources -> how many active ones cover it: the part of the
+     /// watched ranges that textures make (cheap to rebuild from, unlike all textures)
+     coarse: BTreeMap<usize, u32>,
++    /// Upload telemetry for live committed fallback entries (empty for normal/placed textures).
++    fallback_uploads: BTreeMap<usize, FallbackUploadStats>,
+ }
+ 
+ /// the size of `Table::coarse`'s blocks
+@@ -279,6 +401,7 @@ impl Table {
+             src_pieces: BTreeMap::new(),
+             pending_res: std::collections::BTreeSet::new(),
+             coarse: BTreeMap::new(),
++            fallback_uploads: BTreeMap::new(),
+         }
+     }
+ 
+@@ -387,6 +510,7 @@ impl Table {
+         for (ova, ores, _) in self.active_overlaps(va, end) {
+             self.by_va.remove(&(ova, ores));
+             if let Some(old) = self.by_res.remove(&ores) {
++                self.fallback_uploads.remove(&ores);
+                 self.unlink_src(ores, old.src, old.tex.size() as usize);
+                 if old.pending {
+                     pending_delta -= 1;
+@@ -400,6 +524,7 @@ impl Table {
+         for (sva, sres, _) in self.shadowed_overlaps(va, end) {
+             self.shadowed_by_va.remove(&(sva, sres));
+             if let Some(old) = self.shadowed.remove(&sres) {
++                self.fallback_uploads.remove(&sres);
+                 if old.placed && !old.unmapped {
+                     to_unmap.push(sres);
+                 }
+@@ -475,6 +600,23 @@ impl Table {
+         self.by_va.insert((va, res), end);
+         let (src, size) = (entry.src, entry.tex.size() as usize);
+         self.link_src(res, src, size);
++        if !entry.placed && entry.committed_reason.fallback_log_slot().is_some() {
++            let array_mip_tail = entry.tex.texels().is_some_and(|s| {
++                s.array > 1 && s.depth == 0 && (s.chain.levels.len() > 1 || s.chain.levels.iter().any(|l| l.tail.is_some()))
++            });
++            self.fallback_uploads.insert(
++                res,
++                FallbackUploadStats {
++                    generation: entry.generation,
++                    array_mip_tail,
++                    uploaded: false,
++                    uploaded_nonzero: false,
++                    uploaded_bytes: 0,
++                },
++            );
++        } else {
++            self.fallback_uploads.remove(&res);
++        }
+         self.by_res.insert(res, entry);
+         (pending_delta, to_unmap)
+     }
+@@ -483,6 +625,7 @@ impl Table {
+     /// first). Returns `(was_present, pending_delta, unmapped_res_to_remap, uniform_state)`.
+     fn remove(&mut self, res: usize) -> (bool, isize, Vec<usize>, Option<D3D12_RESOURCE_STATES>) {
+         if let Some(old) = self.shadowed.remove(&res) {
++            self.fallback_uploads.remove(&res);
+             self.shadowed_by_va.remove(&(old.va, res));
+             if self.shadowed.is_empty() {
+                 self.max_shadowed_size = 0;
+@@ -491,6 +634,7 @@ impl Table {
+             return (true, 0, Vec::new(), st);
+         }
+         let Some(old) = self.by_res.remove(&res) else { return (false, 0, Vec::new(), None) };
++        self.fallback_uploads.remove(&res);
+         self.unlink_src(res, old.src, old.tex.size() as usize);
+         let st = (old.states.len() == 1).then(|| old.states[0]);
+         self.by_va.remove(&(old.va, res));
+@@ -549,14 +693,27 @@ impl Table {
+ 
+     fn committed_histogram_for(&self, device: usize) -> CommittedHistogram {
+         let mut h = CommittedHistogram::default();
+-        for e in self.by_res.values().chain(self.shadowed.values()) {
++        for (&res, e) in self.by_res.iter().chain(self.shadowed.iter()) {
+             if e.device == device && !e.placed && e.committed_bytes > 0 {
+-                h.record(e.committed_bytes, e.tex.size(), e.committed_reason);
++                let fb = self.fallback_uploads.get(&res).copied();
++                h.record(e.committed_bytes, e.tex.size(), e.committed_reason, fb);
+             }
+         }
+         h
+     }
+ 
++    fn record_fallback_upload(&mut self, res: usize, generation: u64, bytes: u64, nonzero: bool) {
++        if let Some(st) = self.fallback_uploads.get_mut(&res) {
++            if st.generation == generation {
++                st.uploaded = true;
++                st.uploaded_bytes = st.uploaded_bytes.saturating_add(bytes);
++                if nonzero {
++                    st.uploaded_nonzero = true;
++                }
++            }
++        }
++    }
++
+     fn overlapping(&self, va: usize, len: usize) -> Vec<(usize, usize)> {
+         self.active_overlaps(va, va.saturating_add(len)).into_iter().take(4).map(|(ova, ores, _)| (ores, ova)).collect()
+     }
+@@ -2399,18 +2556,30 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut
+             // (its pages resolved once, for all reads of this upload)
+             let pages = if e.paged { page_map(e.va, e.tex.size() as usize, true) } else { None };
+             if let Some(r) = ID3D12Resource::from_raw_borrowed(&p) {
++                let is_fallback = !e.placed && e.committed_reason.fallback_log_slot().is_some();
++                let due_device = e.device;
++                let due_src = e.src;
++                let due_tex = Arc::clone(&e.tex);
++                let due_states = e.states.clone();
++                let due_known = Arc::clone(&e.known);
++                let due_target = e.target;
++                let due_generation = e.generation;
++                let fallback_upload_diag = is_fallback.then(|| {
++                    !t.fallback_uploads.get(&res).is_some_and(|st| st.generation == due_generation && st.uploaded_nonzero)
++                });
+                 todo.push(Due {
+                     res: r.clone(),
+-                    device: e.device,
+-                    src: e.src,
+-                    tex: Arc::clone(&e.tex),
+-                    states: e.states.clone(),
+-                    known: Arc::clone(&e.known),
++                    device: due_device,
++                    src: due_src,
++                    tex: due_tex,
++                    states: due_states,
++                    known: due_known,
+                     whole,
+                     again,
+-                    target: e.target,
++                    target: due_target,
+                     pages,
+-                    generation: e.generation,
++                    generation: due_generation,
++                    fallback_upload_diag,
+                 });
+                 if measure_selection {
+                     retained += 1;
+@@ -3111,7 +3280,9 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+     }).peekable();
+     while todo.peek().is_some() {
+         let (mut items, mut known): (Vec<texture_upload::Item>, Vec<texture_upload::Known>) = (Vec::new(), Vec::new());
+-    let mut generations: Vec<u64> = Vec::new();
++        let mut generations: Vec<u64> = Vec::new();
++        // (item index, raw res, generation, uploaded bytes, source had any non-zero byte)
++        let mut fallback_meta: Vec<(usize, usize, u64, u64, bool)> = Vec::new();
+         let (mut bytes, mut device) = (0usize, 0usize);
+         while let Some((d, mut changed, n)) = todo.next_if(|(d, _, n)| batch_fits(items.len(), bytes, device, d.device, *n)) {
+             device = d.device;
+@@ -3141,6 +3312,16 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+             if super::present::trace_frame() {
+                 note_content(d.src, &d.res, &subresources_in(d.src, &d.tex, d.pages.as_deref()));
+             }
++            if let Some(check_nonzero) = d.fallback_upload_diag {
++                if super::memory_report::enabled() {
++                    let nonzero = if check_nonzero {
++                        !texture_upload::range_all_zero(d.pages.as_deref(), d.src, d.tex.size() as usize)
++                    } else {
++                        true
++                    };
++                    fallback_meta.push((items.len(), d.res.as_raw() as usize, d.generation, n as u64, nonzero));
++                }
++            }
+             generations.push(d.generation);
+             items.push(texture_upload::Item { res: d.res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels });
+             known.push(d.known);
+@@ -3180,6 +3361,16 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
+                             AGAIN.lock().unwrap().insert(it.res.as_raw() as usize);
+                         }
+                     }
++                    // Batches returning `to == None` submitted no GPU copies (`pieces.is_empty()`),
++                    // so only submissions with a real fence receipt update fallback upload counters.
++                    if !fallback_meta.is_empty() {
++                        let mut t = TEXTURES.lock().unwrap();
++                        for (idx, res_raw, generation, sent_bytes, nonzero) in fallback_meta {
++                            if !failed.iter().any(|f| f.0 == idx) {
++                                t.record_fallback_upload(res_raw, generation, sent_bytes, nonzero);
++                            }
++                        }
++                    }
+                 }
+                 UPLOADS.fetch_add((items.len() - failed.len()) as u64, Ordering::Relaxed);
+                 super::submit_cost::textures_uploaded(items.len() - failed.len(), bytes as usize, t_submit.elapsed());
+@@ -7008,6 +7199,7 @@ pub(super) mod tests {
+                 target: false,
+                 pages: None,
+                 generation,
++                fallback_upload_diag: None,
+             };
+ 
+             // The whole upload at frame 0 sets the baseline.
+@@ -7122,6 +7314,7 @@ pub(super) mod tests {
+                 target: false,
+                 pages: None,
+                 generation,
++                fallback_upload_diag: None,
+             };
+             let pending = || TEXTURES.lock().unwrap().by_res.get(&res_id).unwrap().pending;
+             let entry = || STREAM_RECHECK.lock().unwrap().get(&res_id).copied();
+@@ -7747,43 +7940,83 @@ pub(super) mod tests {
+     fn committed_histogram_classifies_size_buckets_and_reasons() {
+         let mut h = CommittedHistogram::default();
+         // Console 16 KiB padded to 64 KiB on PC must land in <64K bucket while summing PC bytes.
+-        h.record(64 << 10, 16 << 10, CommittedReason::BelowThreshold);
+-        h.record(128 << 10, 96 << 10, CommittedReason::BelowThreshold);
+-        h.record(256 << 10, 192 << 10, CommittedReason::Non2dArray);
+-        h.record(512 << 10, 384 << 10, CommittedReason::TargetFlags);
+-        h.record(1 << 20, 1 << 20, CommittedReason::LazyNotAllowed);
+-        h.record(2 << 20, 2 << 20, CommittedReason::NoZeroHeap);
+-        h.record(2 << 20, 2 << 20, CommittedReason::LazyCap);
+-        h.record(4 << 20, 4 << 20, CommittedReason::Fallback);
+-        h.record(1 << 20, 1 << 20, CommittedReason::None);
+-
+-        assert_eq!(h.live_count, 9);
++        h.record(64 << 10, 16 << 10, CommittedReason::BelowThreshold, None);
++        h.record(128 << 10, 96 << 10, CommittedReason::BelowThreshold, None);
++        h.record(256 << 10, 192 << 10, CommittedReason::Non2dArray, None);
++        h.record(512 << 10, 384 << 10, CommittedReason::TargetFlags, None);
++        h.record(1 << 20, 1 << 20, CommittedReason::LazyNotAllowed, None);
++        h.record(2 << 20, 2 << 20, CommittedReason::NoZeroHeap, None);
++        h.record(2 << 20, 2 << 20, CommittedReason::LazyCap, None);
++        h.record(
++            1 << 20,
++            1 << 20,
++            CommittedReason::NotReservable,
++            Some(FallbackUploadStats { generation: 1, array_mip_tail: false, uploaded: false, uploaded_nonzero: false, uploaded_bytes: 0 }),
++        );
++        h.record(
++            3 << 20,
++            3 << 20,
++            CommittedReason::CreateReservedFailed,
++            Some(FallbackUploadStats { generation: 2, array_mip_tail: true, uploaded: true, uploaded_nonzero: true, uploaded_bytes: 6 << 20 }),
++        );
++        h.record(
++            2 << 20,
++            2 << 20,
++            CommittedReason::BindFailed,
++            Some(FallbackUploadStats { generation: 3, array_mip_tail: true, uploaded: true, uploaded_nonzero: false, uploaded_bytes: 2 << 20 }),
++        );
++        h.record(1 << 20, 1 << 20, CommittedReason::Packed3dMips, None);
++        h.record(1 << 20, 1 << 20, CommittedReason::Misaligned, None);
++        h.record(1 << 20, 1 << 20, CommittedReason::NoTier2OrArenas, None);
++        h.record(5 << 20, 5 << 20, CommittedReason::None, None);
++
++        assert_eq!(h.live_count, 14);
+         assert_eq!(h.sizes[0], (1, 64 << 10));
+         assert_eq!(h.sizes[1], (1, 128 << 10));
+         assert_eq!(h.sizes[2], (1, 256 << 10));
+         assert_eq!(h.sizes[3], (1, 512 << 10));
+-        assert_eq!(h.sizes[4], (5, 10 << 20));
++        assert_eq!(h.sizes[4], (10, 19 << 20));
+         assert_eq!(h.reasons[0], (2, 192 << 10)); // below-threshold
+         assert_eq!(h.reasons[1], (1, 256 << 10)); // non-2d-array
+         assert_eq!(h.reasons[2], (1, 512 << 10)); // target-flags
+         assert_eq!(h.reasons[3], (1, 1 << 20)); // lazy-not-allowed
+         assert_eq!(h.reasons[4], (1, 2 << 20)); // no-zero-heap
+         assert_eq!(h.reasons[5], (1, 2 << 20)); // lazy-cap
+-        assert_eq!(h.reasons[6], (2, 5 << 20)); // fallback (+ None)
++        assert_eq!(h.reasons[6], (1, 1 << 20)); // not-reservable
++        assert_eq!(h.reasons[7], (1, 3 << 20)); // create-reserved-failed
++        assert_eq!(h.reasons[8], (1, 2 << 20)); // bind-failed
++        assert_eq!(h.reasons[9], (1, 1 << 20)); // packed-3d-mips
++        assert_eq!(h.reasons[10], (1, 1 << 20)); // misaligned
++        assert_eq!(h.reasons[11], (1, 1 << 20)); // no-tier2
++        assert_eq!(h.reasons[12], (1, 5 << 20)); // other (None)
++        assert_eq!(h.fallback_array_mip, (2, 5 << 20));
++        assert_eq!(h.fallback_other, (4, 4 << 20));
++        assert_eq!(h.fallback_uploaded, (2, 5 << 20, 8 << 20));
++        assert_eq!(h.fallback_nonzero, (1, 3 << 20));
++
++        assert_eq!(CommittedReason::NotReservable.fallback_log_slot(), Some(0));
++        assert_eq!(CommittedReason::CreateReservedFailed.fallback_log_slot(), Some(1));
++        assert_eq!(CommittedReason::BindFailed.fallback_log_slot(), Some(2));
++        assert_eq!(CommittedReason::Packed3dMips.fallback_log_slot(), Some(3));
++        assert_eq!(CommittedReason::Misaligned.fallback_log_slot(), Some(4));
++        assert_eq!(CommittedReason::NoTier2OrArenas.fallback_log_slot(), Some(5));
++        assert_eq!(CommittedReason::BelowThreshold.fallback_log_slot(), None);
+ 
+         let line = h.format_line();
+-        assert!(line.contains("live 9 (pc 10 MB, console 10 MB)"), "{line}");
+-        assert!(line.contains("<64K 1 (0 MB)"), "{line}");
+-        assert!(line.contains("64-128K 1 (0 MB)"), "{line}");
+-        assert!(line.contains("128-256K 1 (0 MB)"), "{line}");
+-        assert!(line.contains("256-512K 1 (0 MB)"), "{line}");
+-        assert!(line.contains(">=512K 5 (10 MB)"), "{line}");
++        assert!(line.contains("live 14 (pc 19 MB, console 19 MB)"), "{line}");
+         assert!(line.contains("below-threshold 2 (0 MB)"), "{line}");
+         assert!(line.contains("non-2d-array 1 (0 MB)"), "{line}");
+         assert!(line.contains("target-flags 1 (0 MB)"), "{line}");
+         assert!(line.contains("lazy-not-allowed 1 (1 MB)"), "{line}");
+         assert!(line.contains("no-zero-heap 1 (2 MB)"), "{line}");
+         assert!(line.contains("lazy-cap 1 (2 MB)"), "{line}");
+-        assert!(line.contains("fallback 2 (5 MB)"), "{line}");
++        assert!(line.contains("not-reservable 1 (1 MB)"), "{line}");
++        assert!(line.contains("create-reserved-failed 1 (3 MB)"), "{line}");
++        assert!(line.contains("bind-failed 1 (2 MB)"), "{line}");
++        assert!(line.contains("packed-3d-mips 1 (1 MB)"), "{line}");
++        assert!(line.contains("misaligned 1 (1 MB)"), "{line}");
++        assert!(line.contains("no-tier2 1 (1 MB)"), "{line}");
++        assert!(line.contains("other 1 (5 MB)"), "{line}");
++        assert!(line.contains("fallback-detail: array+mips 2 (5 MB), other 4 (4 MB); uploaded 2/6 (pc 5 MB, sent 8 MB), nonzero 1/6 (pc 3 MB)"), "{line}");
+     }
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index f1b3f226..73f38ec8 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -2958,6 +2958,45 @@ pub(super) fn canonical_va(va: usize) -> usize {
+     if mapped { va } else { src }
+ }
+ 
++/// Log the first 20 sampled-texture fallbacks per fallback subreason under `XCL_ACTIVITY=1`.
++fn log_sampled_fallback(
++    reason: super::title_textures::CommittedReason,
++    va: usize,
++    desc: &D3D12_RESOURCE_DESC,
++    console_bytes: Option<u64>,
++    hr: Option<HRESULT>,
++) {
++    if !super::memory_report::enabled() {
++        return;
++    }
++    let Some(slot) = reason.fallback_log_slot() else { return };
++    static COUNTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
++    let n = COUNTS[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    if n >= 20 {
++        return;
++    }
++    let hr_str = match hr {
++        Some(h) => format!("{:#x}", h as u32),
++        None => "n/a".to_string(),
++    };
++    crate::xlog_info!(
++        "D3D12.X: sampled pages fallback #{} ({}): dim={} {}x{}x{} mips={} fmt={} samples={} flags={:#x} layout={} va={:#x} console={} KiB hr={hr_str}",
++        n + 1,
++        reason.as_str(),
++        desc.Dimension.0,
++        desc.Width,
++        desc.Height,
++        desc.DepthOrArraySize,
++        desc.MipLevels,
++        desc.Format.0,
++        desc.SampleDesc.Count,
++        desc.Flags.0,
++        desc.Layout.0,
++        va,
++        console_bytes.unwrap_or(0) >> 10,
++    );
++}
++
+ /// A texture at `va` as a reserved resource on the title's shared 64 KiB pages
+ /// (`console_bytes`: its size on the console; tiles past the owned page boundaries are shared by
+ /// `(va, tile_index)` so repeated placements at the same address do not leak). Err: why it could not be.
+@@ -2981,7 +3020,10 @@ unsafe fn place_on_pages_reason(
+         return Err(CommittedReason::Non2dArray);
+     }
+     if (require_aligned || console_bytes.is_none()) && va % PAGE != 0 {
+-        return Err(CommittedReason::Fallback);
++        if !require_aligned {
++            log_sampled_fallback(CommittedReason::Misaligned, va, desc, console_bytes, None);
++        }
++        return Err(CommittedReason::Misaligned);
+     }
+     // reserved textures have the PC's 64 KiB tiles
+     let tiled = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*desc };
+@@ -2997,11 +3039,14 @@ unsafe fn place_on_pages_reason(
+     let mut pooled = None;
+     let effective_lazy;
+     let mut reject_reason: Option<&'static str> = None;
+-    let mut fail_kind = CommittedReason::Fallback;
++    let mut fail_kind = CommittedReason::NotReservable;
+     let is_reservable = {
+         let mut g = PAGES.lock().unwrap();
+         let Some(pages) = g.entry(dev_key).or_insert_with(|| Pages::new(dev)).as_mut() else {
+-            return Err(CommittedReason::Fallback);
++            if !require_aligned {
++                log_sampled_fallback(CommittedReason::NoTier2OrArenas, va, desc, console_bytes, None);
++            }
++            return Err(CommittedReason::NoTier2OrArenas);
+         };
+         let has_zero = pages.tier1_lazy_enabled;
+         let (eligible, allow_lazy, why) = pages_eligible_with_zero(desc, pages.tiled_tier, has_zero);
+@@ -3041,12 +3086,17 @@ unsafe fn place_on_pages_reason(
+                 if let Some(key) = recycle_key {
+                     pooled = pages.reserved_pool.take(&key);
+                 }
++            } else {
++                fail_kind = CommittedReason::NotReservable;
+             }
+             ok
+         }
+     };
+     if !is_reservable {
+         log(reject_reason.unwrap_or("no tiled support for its format or sample count"));
++        if !require_aligned && fail_kind == CommittedReason::NotReservable {
++            log_sampled_fallback(fail_kind, va, desc, console_bytes, None);
++        }
+         return Err(fail_kind);
+     }
+     let (hr, cached_total) = if let Some((pooled_raw, cached_total)) = pooled {
+@@ -3068,7 +3118,10 @@ unsafe fn place_on_pages_reason(
+             let hr = super::real::dev_create_reserved_resource(this, &tiled as *const _ as usize, state as usize, clear as usize, riid, ppv);
+             if hr < 0 || (*ppv).is_null() {
+                 log(&format!("{hr:#x}"));
+-                return Err(CommittedReason::Fallback);
++                if !require_aligned {
++                    log_sampled_fallback(CommittedReason::CreateReservedFailed, va, desc, console_bytes, Some(hr));
++                }
++                return Err(CommittedReason::CreateReservedFailed);
+             }
+             (hr, None)
+         }
+@@ -3094,13 +3147,19 @@ unsafe fn place_on_pages_reason(
+                 }
+             }
+             log(&format!("{hr:#x}"));
+-            return Err(CommittedReason::Fallback);
++            if !require_aligned {
++                log_sampled_fallback(CommittedReason::CreateReservedFailed, va, desc, console_bytes, Some(hr));
++            }
++            return Err(CommittedReason::CreateReservedFailed);
+         }
+         (hr, None)
+     };
+     let raw = *ppv;
+     let Some(res) = ID3D12Resource::from_raw_borrowed(&raw) else {
+-        return Err(CommittedReason::Fallback);
++        if !require_aligned {
++            log_sampled_fallback(CommittedReason::BindFailed, va, desc, console_bytes, None);
++        }
++        return Err(CommittedReason::BindFailed);
+     };
+     let mut total = 0u32;
+     let levels = if effective_lazy {
+@@ -3159,7 +3218,10 @@ unsafe fn place_on_pages_reason(
+     if !bound {
+         drop(windows::core::IUnknown::from_raw(raw));
+         *ppv = std::ptr::null_mut();
+-        return Err(CommittedReason::Fallback);
++        if !require_aligned {
++            log_sampled_fallback(CommittedReason::BindFailed, va, desc, console_bytes, None);
++        }
++        return Err(CommittedReason::BindFailed);
+     }
+     PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(raw as usize);
+     let (first, own) = owned_pages(va, console_bytes, total as usize).unwrap_or((va, 0));
+@@ -4117,13 +4179,16 @@ pub(super) unsafe fn place_pages_with_reason(
+ ) -> Result<HRESULT, super::title_textures::CommittedReason> {
+     use super::title_textures::CommittedReason;
+     let Some(dev) = ID3D12Device::from_raw_borrowed(&this) else {
+-        return Err(CommittedReason::Fallback);
++        log_sampled_fallback(CommittedReason::NoTier2OrArenas, va, desc, console_bytes, None);
++        return Err(CommittedReason::NoTier2OrArenas);
+     };
+     if !tier2(dev) || std::env::var_os("XCL_VRAM_ARENAS").is_some() {
+-        return Err(CommittedReason::Fallback);
++        log_sampled_fallback(CommittedReason::NoTier2OrArenas, va, desc, console_bytes, None);
++        return Err(CommittedReason::NoTier2OrArenas);
+     }
+     if console_has_packed_3d_mips(desc) {
+-        return Err(CommittedReason::Non2dArray);
++        log_sampled_fallback(CommittedReason::Packed3dMips, va, desc, console_bytes, None);
++        return Err(CommittedReason::Packed3dMips);
+     }
+     // Single-slice 2D textures get per-mip-level lazy groups (`level_tiling`); 2D arrays/cubemaps
+     // get a whole-resource lazy zero-tile group (`Levels::whole`) so unstreamed arrays take 0 VRAM.
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index 8280091e..1dc49396 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -1655,6 +1655,45 @@ static MEM_QUERY_TMS: MemQueryAtomics = MemQueryAtomics::new();
+ static MEM_QUERY_JTMS: MemQueryAtomics = MemQueryAtomics::new();
+ static MEM_QUERY_WSS: MemQueryAtomics = MemQueryAtomics::new();
+ 
++struct GlobalMemStatusAtomics {
++    calls: AtomicU64,
++    mem_load: AtomicU64,
++    total_phys: AtomicU64,
++    avail_phys: AtomicU64,
++    total_pagefile: AtomicU64,
++    avail_pagefile: AtomicU64,
++    total_virtual: AtomicU64,
++}
++
++impl GlobalMemStatusAtomics {
++    const fn new() -> Self {
++        Self {
++            calls: AtomicU64::new(0),
++            mem_load: AtomicU64::new(0),
++            total_phys: AtomicU64::new(0),
++            avail_phys: AtomicU64::new(0),
++            total_pagefile: AtomicU64::new(0),
++            avail_pagefile: AtomicU64::new(0),
++            total_virtual: AtomicU64::new(0),
++        }
++    }
++
++    fn snapshot(&self) -> GlobalMemStatusEntry {
++        GlobalMemStatusEntry {
++            calls: self.calls.load(Ordering::Relaxed),
++            mem_load: self.mem_load.load(Ordering::Relaxed) as u32,
++            total_phys: self.total_phys.load(Ordering::Relaxed),
++            avail_phys: self.avail_phys.load(Ordering::Relaxed),
++            total_pagefile: self.total_pagefile.load(Ordering::Relaxed),
++            avail_pagefile: self.avail_pagefile.load(Ordering::Relaxed),
++            total_virtual: self.total_virtual.load(Ordering::Relaxed),
++        }
++    }
++}
++
++static MEM_QUERY_GMS_EX: GlobalMemStatusAtomics = GlobalMemStatusAtomics::new();
++static REAL_GLOBAL_MEMORY_STATUS_EX: AtomicUsize = AtomicUsize::new(0);
++
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct MemQueryEntry {
+     pub calls: u64,
+@@ -1664,11 +1703,23 @@ pub struct MemQueryEntry {
+     pub extra: u64,
+ }
+ 
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct GlobalMemStatusEntry {
++    pub calls: u64,
++    pub mem_load: u32,
++    pub total_phys: u64,
++    pub avail_phys: u64,
++    pub total_pagefile: u64,
++    pub avail_pagefile: u64,
++    pub total_virtual: u64,
++}
++
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct MemoryQuerySnapshot {
+     pub title_memory_status: MemQueryEntry,
+     pub job_title_memory_status: MemQueryEntry,
+     pub working_set_stats: MemQueryEntry,
++    pub global_memory_status_ex: GlobalMemStatusEntry,
+ }
+ 
+ impl MemQueryAtomics {
+@@ -1689,6 +1740,7 @@ pub fn memory_query_snapshot() -> MemoryQuerySnapshot {
+         title_memory_status: MEM_QUERY_TMS.snapshot(),
+         job_title_memory_status: MEM_QUERY_JTMS.snapshot(),
+         working_set_stats: MEM_QUERY_WSS.snapshot(),
++        global_memory_status_ex: MEM_QUERY_GMS_EX.snapshot(),
+     }
+ }
+ 
+@@ -1698,7 +1750,8 @@ impl MemoryQuerySnapshot {
+         let d_tms = self.title_memory_status.calls.saturating_sub(prev.title_memory_status.calls);
+         let d_jtms = self.job_title_memory_status.calls.saturating_sub(prev.job_title_memory_status.calls);
+         let d_wss = self.working_set_stats.calls.saturating_sub(prev.working_set_stats.calls);
+-        if d_tms == 0 && d_jtms == 0 && d_wss == 0 {
++        let d_gms = self.global_memory_status_ex.calls.saturating_sub(prev.global_memory_status_ex.calls);
++        if d_tms == 0 && d_jtms == 0 && d_wss == 0 && d_gms == 0 {
+             return None;
+         }
+         let mb = |b: u64| b >> 20;
+@@ -1736,16 +1789,29 @@ impl MemoryQuerySnapshot {
+                 mb(e.used),
+             ));
+         }
++        if self.global_memory_status_ex.calls > 0 {
++            let e = self.global_memory_status_ex;
++            parts.push(format!(
++                "GlobalMemoryStatusEx {} (+{}, load {}%, total_phys {} MB, avail_phys {} MB, total_pf {} MB, avail_pf {} MB, total_virt {} MB)",
++                e.calls,
++                d_gms,
++                e.mem_load,
++                mb(e.total_phys),
++                mb(e.avail_phys),
++                mb(e.total_pagefile),
++                mb(e.avail_pagefile),
++                mb(e.total_virtual),
++            ));
++        }
+         Some(format!("memory queries: {}", parts.join("; ")))
+     }
+ }
+ 
+ #[inline(never)]
+-fn capture_memory_query_caller() -> String {
++fn capture_memory_query_caller_skip(skip: u32) -> String {
+     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+-    let mut frames = [std::ptr::null_mut::<c_void>(); 3];
+-    // Skip capture_memory_query_caller (0) + record_memory_query (1) + API entry (2) -> caller first.
+-    let n = unsafe { RtlCaptureStackBackTrace(3, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
++    let mut frames = [std::ptr::null_mut::<c_void>(); 4];
++    let n = unsafe { RtlCaptureStackBackTrace(skip, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+     if n == 0 {
+         return "unknown".to_string();
+     }
+@@ -1763,7 +1829,7 @@ fn record_memory_query(slot: &MemQueryAtomics, name: &str, total: u64, avail: u6
+     slot.used.store(used, Ordering::Relaxed);
+     slot.extra.store(extra, Ordering::Relaxed);
+     if slot.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+-        let caller = capture_memory_query_caller();
++        let caller = capture_memory_query_caller_skip(3);
+         if is_wss {
+             crate::xlog_info!(
+                 "memory query: {name}(flags={extra:#x}) first call from {caller}: limit={} MB, used={} MB",
+@@ -1781,6 +1847,64 @@ fn record_memory_query(slot: &MemQueryAtomics, name: &str, total: u64, avail: u6
+     }
+ }
+ 
++/// Pass-through diagnostic wrapper for system `GlobalMemoryStatusEx`: preserves exact host return
++/// values while counting calls and logging the first caller and reported memory figures.
++pub fn wrap_global_memory_status_ex(real_addr: usize) -> usize {
++    let hook = global_memory_status_ex_hook as usize;
++    if real_addr == 0 || real_addr == hook {
++        return real_addr;
++    }
++    let _ = REAL_GLOBAL_MEMORY_STATUS_EX.compare_exchange(
++        0,
++        real_addr,
++        Ordering::AcqRel,
++        Ordering::Acquire,
++    );
++    hook
++}
++
++#[inline(never)]
++unsafe extern "system" fn global_memory_status_ex_hook(
++    buf: *mut windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX,
++) -> BOOL {
++    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
++    let real = REAL_GLOBAL_MEMORY_STATUS_EX.load(Ordering::Acquire);
++    let ok = if real != 0 {
++        let f: unsafe extern "system" fn(*mut MEMORYSTATUSEX) -> BOOL = std::mem::transmute(real);
++        f(buf)
++    } else {
++        GlobalMemoryStatusEx(buf)
++    };
++    if ok != 0 && !buf.is_null() {
++        let s = std::ptr::read_unaligned(buf);
++        MEM_QUERY_GMS_EX.mem_load.store(s.dwMemoryLoad as u64, Ordering::Relaxed);
++        MEM_QUERY_GMS_EX.total_phys.store(s.ullTotalPhys, Ordering::Relaxed);
++        MEM_QUERY_GMS_EX.avail_phys.store(s.ullAvailPhys, Ordering::Relaxed);
++        MEM_QUERY_GMS_EX.total_pagefile.store(s.ullTotalPageFile, Ordering::Relaxed);
++        MEM_QUERY_GMS_EX.avail_pagefile.store(s.ullAvailPageFile, Ordering::Relaxed);
++        MEM_QUERY_GMS_EX.total_virtual.store(s.ullTotalVirtual, Ordering::Relaxed);
++        if MEM_QUERY_GMS_EX.calls.fetch_add(1, Ordering::Relaxed) == 0 {
++            let caller = capture_memory_query_caller_skip(2);
++            crate::xlog_info!(
++                "memory query: GlobalMemoryStatusEx first call from {caller}: load={}% total_phys={} MB, avail_phys={} MB, total_pf={} MB, avail_pf={} MB, total_virt={} MB",
++                s.dwMemoryLoad,
++                s.ullTotalPhys >> 20,
++                s.ullAvailPhys >> 20,
++                s.ullTotalPageFile >> 20,
++                s.ullAvailPageFile >> 20,
++                s.ullTotalVirtual >> 20,
++            );
++        }
++    } else if MEM_QUERY_GMS_EX.calls.fetch_add(1, Ordering::Relaxed) == 0 {
++        let caller = capture_memory_query_caller_skip(2);
++        crate::xlog_info!(
++            "memory query: GlobalMemoryStatusEx first call from {caller}: failed (ok={ok}, null={})",
++            buf.is_null(),
++        );
++    }
++    ok
++}
++
+ /// `BOOL XMemGetWorkingSetStatistics(UINT32 allocator, void* stats)` (as FSR's upscaler calls
+ /// it: allocator 0x20000001, 128-byte buffer, reads +8 only on success). No statistics:
+ /// FALSE, which the caller reports as 0 bytes.
+@@ -5404,14 +5528,31 @@ mod tests {
+         assert_eq!(unsafe { JobTitleMemoryStatus(&mut s) }, 1);
+         let mut wss = [0u8; 32];
+         assert_eq!(unsafe { XMemGetWorkingSetStatistics(0x1000_0001, wss.as_mut_ptr()) }, 1);
++        let real_gms = windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx as usize;
++        let wrapped = wrap_global_memory_status_ex(real_gms);
++        assert_ne!(wrapped, 0);
++        // Re-wrapping the hook address must be idempotent and never recurse onto itself.
++        assert_eq!(wrap_global_memory_status_ex(wrapped), wrapped);
++        let gms_fn: unsafe extern "system" fn(*mut windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX) -> BOOL =
++            unsafe { std::mem::transmute(wrapped) };
++        let mut ms: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
++        ms.dwLength = std::mem::size_of_val(&ms) as u32;
++        assert_ne!(unsafe { gms_fn(&mut ms) }, 0);
++        assert!(ms.ullTotalPhys > 0);
+ 
+         let after = memory_query_snapshot();
+         assert!(after.job_title_memory_status.calls > before.job_title_memory_status.calls);
+         assert!(after.working_set_stats.calls > before.working_set_stats.calls);
++        assert!(after.global_memory_status_ex.calls > before.global_memory_status_ex.calls);
++        assert_eq!(after.global_memory_status_ex.total_phys, ms.ullTotalPhys);
++        assert_eq!(after.global_memory_status_ex.total_virtual, ms.ullTotalVirtual);
+         assert_eq!(after.working_set_stats.extra, 0x1000_0001);
+         let line = after.summary_line(&before).expect("summary line on changed counters");
+         assert!(line.contains("JobTitleMemoryStatus"), "{line}");
+         assert!(line.contains("XMemGetWorkingSetStatistics"), "{line}");
++        assert!(line.contains("GlobalMemoryStatusEx"), "{line}");
++        assert!(line.contains("total_phys"), "{line}");
++        assert!(line.contains("total_virt"), "{line}");
+         assert!(line.contains("flags 0x10000001"), "{line}");
+         assert_eq!(after.summary_line(&after), None);
+     }
+diff --git a/crates/xcl/src/resolver.rs b/crates/xcl/src/resolver.rs
+index 890d4b69..4bf0df39 100644
+--- a/crates/xcl/src/resolver.rs
++++ b/crates/xcl/src/resolver.rs
+@@ -341,8 +341,16 @@ pub fn resolve_import(dll: &str, what: &ImportName, importer: &str, delay: bool)
+     }
+     if let ImportName::Name { name: sym, .. } = what {
+         if is_memory_status_import(sym) {
++            let mut wrapped = false;
++            if matches!(source, Source::System(_))
++                && sym.eq_ignore_ascii_case("GlobalMemoryStatusEx")
++                && addr != 0
++            {
++                addr = crate::hle::kernelx::wrap_global_memory_status_ex(addr);
++                wrapped = true;
++            }
+             crate::xlog_info!(
+-                "memory query import: {importer} imports {key}!{sym} (delay={delay}, source={source:?})"
++                "memory query import: {importer} imports {key}!{sym} (delay={delay}, source={source:?}, wrapped={wrapped})"
+             );
+         }
+     }
+@@ -437,9 +445,17 @@ pub fn load_library(name: &str) -> Option<usize> {
+ /// GetProcAddress as seen by the game. Missing functions return None (no stub) so
+ /// that optional-API probing works.
+ pub fn get_proc_address(h: usize, what: &ImportName) -> Option<usize> {
+-    let res = get_proc_address_inner(h, what);
++    let mut res = get_proc_address_inner(h, what);
+     if let ImportName::Name { name: sym, .. } = what {
+         if is_memory_status_import(sym) {
++            if let Some(addr) = res {
++                if sym.eq_ignore_ascii_case("GlobalMemoryStatusEx")
++                    && modules::find_mapped_by_base(h).is_none()
++                    && addr != 0
++                {
++                    res = Some(crate::hle::kernelx::wrap_global_memory_status_ex(addr));
++                }
++            }
+             log_memory_status_get_proc_address(h, sym, res.is_some());
+         }
+     }
+@@ -747,9 +763,18 @@ mod tests {
+         assert!(!is_memory_status_import("VirtualAlloc"));
+         assert!(!is_memory_status_import("TitleMemoryStatus"));
+ 
+-        // Dynamic lookup via GetProcAddress must still resolve cleanly while exercising the diagnostic path.
++        // Dynamic lookup via GetProcAddress must wrap GlobalMemoryStatusEx cleanly while preserving host output.
++        let before = crate::hle::kernelx::memory_query_snapshot().global_memory_status_ex.calls;
+         let k32 = load_library("kernel32.dll").expect("LoadLibrary(kernel32.dll)");
+         let sym = ImportName::Name { hint: 0, name: "GlobalMemoryStatusEx".into() };
+-        assert!(get_proc_address(k32, &sym).is_some(), "GetProcAddress(kernel32, GlobalMemoryStatusEx)");
++        let addr = get_proc_address(k32, &sym).expect("GetProcAddress(kernel32, GlobalMemoryStatusEx)");
++        let f: unsafe extern "system" fn(*mut windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX) -> i32 =
++            unsafe { std::mem::transmute(addr) };
++        let mut ms: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
++        ms.dwLength = std::mem::size_of_val(&ms) as u32;
++        assert_ne!(unsafe { f(&mut ms) }, 0);
++        assert!(ms.ullTotalPhys > 0);
++        let after = crate::hle::kernelx::memory_query_snapshot().global_memory_status_ex.calls;
++        assert!(after > before, "wrapped GetProcAddress(GlobalMemoryStatusEx) must increment query counter");
+     }
+ }

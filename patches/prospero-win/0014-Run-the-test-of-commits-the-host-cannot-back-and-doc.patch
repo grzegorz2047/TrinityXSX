@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:35:14 +0100
+Subject: [PATCH] Run the test of commits the host cannot back and document
+ Wine patch 0994
+
+Wine patch 0994 (from the TrinityXSX overlay) makes a commit that the
+PS5 cannot back with direct memory leave its pages as they were, and
+raises the faults Wine cannot resolve instead of running the faulting
+instruction again forever. Its PC test, tests/test_wine_commit_no_memory.py,
+preloads tests/wine_mprotect_fail.c into the host Wine so that mprotect
+fails with ENOMEM in a window of addresses that the test program
+(tests/wine_commit_no_memory.c) arms; all three files come from the
+overlay too.
+
+The test runs in make's test and wine-check targets after the fiber stack
+test, the three files and the Wine patch are allowlisted as 0009 does for
+the overlay's other files, and docs/WINE_PS5_BUILD.md describes 0994 in
+its table of the series.
+
+tools/build_host_wine.sh stages the toast headers as 0002 does for the
+console build (the title-toast ABI, pw_toast.h and the rasterizer): the
+win32u toast overlay patch includes them, and without them the PC's Wine
+did not configure, so none of its tests could run.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Makefile                  | 2 ++
+ PUBLICATION_ALLOWLIST.txt | 4 ++++
+ docs/WINE_PS5_BUILD.md    | 1 +
+ tools/build_host_wine.sh  | 6 ++++++
+ 4 files changed, 13 insertions(+)
+
+diff --git a/Makefile b/Makefile
+index eaad04c..a1cf350 100644
+--- a/Makefile
++++ b/Makefile
+@@ -195,6 +195,7 @@ test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/classify_x86 $(BUILD)/dbt_differe
+ 	python3 tests/test_wine_directory_handles.py
+ 	python3 tests/test_wine_builtin_classes.py
+ 	python3 tests/test_wine_fiber_stacks.py
++	python3 tests/test_wine_commit_no_memory.py
+ 	python3 tests/test_d3d12_control.py
+ 	python3 tests/test_wine_dib_section.py
+ 	python3 tests/test_wow64native_scaffold.py
+@@ -271,6 +272,7 @@ wine-check: test
+ 	python3 tests/test_wine_directory_handles.py
+ 	python3 tests/test_wine_builtin_classes.py
+ 	python3 tests/test_wine_fiber_stacks.py
++	python3 tests/test_wine_commit_no_memory.py
+ 	python3 tests/test_d3d12_control.py
+ 	python3 tests/test_wine_dib_section.py
+ 
+diff --git a/PUBLICATION_ALLOWLIST.txt b/PUBLICATION_ALLOWLIST.txt
+index 41ef14d..00a0fc9 100644
+--- a/PUBLICATION_ALLOWLIST.txt
++++ b/PUBLICATION_ALLOWLIST.txt
+@@ -451,6 +451,9 @@ tests/test_wine_directory_handles.py
+ tests/wine_directory_handles.c
+ tests/test_wine_fiber_stacks.py
+ tests/wine_fiber_stacks.c
++tests/test_wine_commit_no_memory.py
++tests/wine_commit_no_memory.c
++tests/wine_mprotect_fail.c
+ tests/test_d3d12_control.py
+ tests/d3d12_control.c
+ wine/patches/0884-server-ps5-poll-for-directory-changes.patch
+@@ -663,4 +666,5 @@ wine/patches/0982-ntdll-ps5-high-area-as-large-as-the-kernel-grants.patch
+ wine/patches/0983-ntdll-ps5-name-the-occupant-of-a-refused-reservation.patch
+ wine/patches/0984-win32u-ps5-tell-windows-when-the-controller-comes-or-goes.patch
+ wine/patches/0986-ntdll-keep-a-host-page-whole-when-accesses-beside-an-inaccessible-page-run-hot.patch
++wine/patches/0994-ntdll-undo-a-commit-the-host-cannot-back.patch
+ tests/test_wine_mouse_wheel.py
+diff --git a/docs/WINE_PS5_BUILD.md b/docs/WINE_PS5_BUILD.md
+index 634432a..5b853a7 100644
+--- a/docs/WINE_PS5_BUILD.md
++++ b/docs/WINE_PS5_BUILD.md
+@@ -140,6 +140,7 @@ before evaluating a candidate built from that cache.
+ | 0983 | `ntdll`: a refused fixed reservation names what holds the range. `sceKernelReserveVirtualRange` answers ENOMEM both for a range another mapping holds and for one it cannot grant, and the callers need `EEXIST` for a collision either way, so the errno is unchanged and `sceKernelVirtualQuery` reports the cause: a record with a protection, flags and a name is a mapping, a cleared record past the end of the request is a hole. Tells a title image lying across a program's preferred base (0130) apart from an exhausted address space |
+ | 0984 | `win32u`: when the title's gamepad connects or disconnects (`pw_wine_pad_changes`, which also wakes the input fd), the PS5 user driver posts `WM_DEVICECHANGE` with `DBT_DEVNODES_CHANGED` to the top-level windows, as Windows does through the plug and play service a title cannot run. Some games only look for a lost XInput controller again when told (Unreal Engine 4); see [XInput controller](#xinput-controller) |
+ | 0986 | `ntdll`: accesses that 0974 steps over beside a protected page are counted, reads too. When a host page has had 256 of them, a write beside a read-only page is still reported there, and any other access gives the host page the union of its pages' protections, as before 0974, until a protection in it changes. Beside an inaccessible page nothing ended the stepping: Unity's Mono garbage collector (Darkwood) took about 13,000 steps a second and ran at 5 fps |
++| 0994 | `ntdll`: a commit the host cannot back leaves no page committed. On the PS5 a page that becomes accessible needs direct memory, which `__wine_ps5_mprotect` gives; when none was left it failed, but `set_vprot` had already marked the pages committed, and a write to such a page in a write-watch view was taken as resolved without the page ever being backed, so the thread faulted on the same instruction forever. `set_vprot` now puts the pages' protections back (kept as runs on the stack), gives their host pages their old protections and releases the whole host pages left uncommitted; the commit, protection change or placeholder replacement fails with `STATUS_NO_MEMORY` and a reserved page touched afterwards is an access violation. A fault whose committed page cannot be backed (ending a write watch or a guard page, the subpage steps of 0974 and 0986) is raised as `STATUS_IN_PAGE_ERROR` with `STATUS_NO_MEMORY` as its third parameter, and a stack that cannot grow (0604) raises `STATUS_STACK_OVERFLOW` and keeps its guard page. On a PC, `tests/test_wine_commit_no_memory.py` preloads `tests/wine_mprotect_fail.c`, which makes `mprotect` fail with `ENOMEM` in a window of addresses the test program arms, with 4 KiB and with 16 KiB host pages (`WINE_HOST_PAGE_SIZE`) |
+ 
+ ## Allocator
+ 
+diff --git a/tools/build_host_wine.sh b/tools/build_host_wine.sh
+index d43ef68..3d9d6af 100755
+--- a/tools/build_host_wine.sh
++++ b/tools/build_host_wine.sh
+@@ -65,8 +65,14 @@ cp "$root/wine/ps5/time/pw_qpc_clock.h" "$tree/dlls/ntdll/pw_qpc_clock.h" ||
+     fail "cannot stage shared-clock ABI"
+ cp "$root/wine/ps5/menu/pw_title_menu.h" "$tree/dlls/ntdll/pw_title_menu.h" ||
+     fail "cannot stage title-menu ABI"
++cp "$root/wine/ps5/menu/pw_title_toast.h" "$tree/dlls/ntdll/pw_title_toast.h" ||
++    fail "cannot stage title-toast ABI"
+ cp "$root/wine/ps5/input/pw_key_shared.h" "$tree/dlls/win32u/pw_key_shared.h" ||
+     fail "cannot stage shared-input ABI"
++cp "$root/src/pw_toast.h" "$tree/dlls/win32u/pw_toast.h" ||
++    fail "cannot stage toast header"
++cp "$root/src/pw_toast.c" "$tree/dlls/win32u/pw_toast_impl.h" ||
++    fail "cannot stage toast rasterizer"
+ 
+ configure_args="--prefix=/usr --enable-archs=i386,x86_64 --disable-tests"
+ stamp=$({ printf '%s\n' "$commit" "$configure_args"
