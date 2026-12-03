@@ -242,7 +242,7 @@ class StandaloneTests(unittest.TestCase):
                 struct trinityxsx_problem p;
                 const char *stages[] = { "storage-root-mkdir", "storage-prefix-copy", "library-incomplete",
                     "load-exec-returned", "elevation-failed", "library-unavailable", "wine-start-failed",
-                    "wine-exit-early", "seed-repair-failed", "something-new" };
+                    "wine-exit-early", "seed-repair-failed", "seed-update-failed", "something-new" };
                 for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
                     trinityxsx_problem_lookup(stages[i], 0, &p);
                     assert(p.notice && p.what && p.why && p.steps && p.steps[0] == '1');
@@ -261,6 +261,9 @@ class StandaloneTests(unittest.TestCase):
                 assert(has(p.notice, "777") && has(p.steps, "File permissions"));
                 trinityxsx_problem_lookup("library-incomplete", ENOENT, &p);
                 assert(has(p.steps, "prefix-old") && has(p.steps, "777"));
+                /* an update that found no room must not send the user to set up from scratch */
+                trinityxsx_problem_lookup("seed-update-failed", ENOSPC, &p);
+                assert(has(p.notice, "full") && has(p.steps, "Free up") && !has(p.steps, "prefix-old"));
                 trinityxsx_problem_lookup("elevation-failed", 61, &p);
                 assert(has(p.notice, "9021"));
                 trinityxsx_problem_lookup("elevation-failed", 54, &p);
@@ -841,10 +844,11 @@ class StandaloneTests(unittest.TestCase):
             self.assertEqual((install / "prefix/system.reg").read_bytes(), b"")
 
     def build_seed_harness(self) -> Path:
-        """The elevated runner's first-time setup (0027) and runtime sync (0007), taken from the patches, as
-        a program: `seed setup|sync <root>` prints the startup events. The seed is app/data-seed in the
-        working directory. READDIR_FAIL=n makes the n-th readdir fail with EIO, MARKER_FAIL=open|close the
-        marker of a complete setup."""
+        """The elevated runner's first-time setup (0027), runtime sync (0007) and registry step (0016), taken
+        from the patches, as a program: `seed setup|sync|start <root>` prints the startup events; `start` does
+        all three as a start does. The seed is app/data-seed in the working directory. READDIR_FAIL=n makes the
+        n-th readdir fail with EIO, MARKER_FAIL=open|close the marker of a complete setup, and DISK_FREE=n
+        every write after n bytes with ENOSPC."""
         if os.name != "posix":
             self.skipTest("POSIX C11 host test for the runner's setup runs on Linux/CI")
         cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
@@ -856,8 +860,13 @@ class StandaloneTests(unittest.TestCase):
             ("TrinityXSX-runner-main-loop", ("trinityxsx_read_stamp", "trinityxsx_copy_file_atomic",
                                              "trinityxsx_copy_xcl_tree",
                                              "trinityxsx_sync_runtime_elevated")),
+            ("Restore-the-prefix-s-registry-files", ("trinityxsx_registry_log",
+                                                     "trinityxsx_keep_registry_elevated")),
             ("Finish-an-interrupted-first-time-setup", ("trinityxsx_fill_missing_tree",
-                                                        "trinityxsx_complete_seed_elevated")),
+                                                        "trinityxsx_library_installed",
+                                                        "trinityxsx_hold_room",
+                                                        "trinityxsx_complete_seed_elevated",
+                                                        "trinityxsx_prepare_library")),
         ):
             (patch,) = patches.glob(f"*-{title}*.patch")
             added = "".join(line[1:] + "\n" for line in patch.read_text(encoding="utf-8").split("\n")
@@ -866,6 +875,7 @@ class StandaloneTests(unittest.TestCase):
                 found = re.search(rf"^static \w+ {name}\(.*?^}}\n", added, re.M | re.S)
                 self.assertIsNotNone(found, f"{name} is not in {patch.name}")
                 functions.append(found.group())
+        marker = re.search(r"^#define TRINITYXSX_SEED_COMPLETE .*\n", added, re.M).group()
         harness = self.root / "test_seed.c"
         binary = self.root / "seed"
         harness.write_text(
@@ -881,8 +891,11 @@ class StandaloneTests(unittest.TestCase):
             #include <string.h>
             #include <sys/stat.h>
             #include <unistd.h>
+            #include "pw_prefix_registry.h"
             #define PS5LOG_LOG(...) ((void)fprintf(stderr, __VA_ARGS__), (void)fputc(10, stderr))
-            #define TRINITYXSX_SEED_COMPLETE "/prefix/.trinityxsx-seed-complete"
+            """
+            + marker
+            + """
             static const char *const runtime_roots[] = { "app" };
             static void trinityxsx_startup(const char *stage, int status, int detail)
             {
@@ -921,6 +934,15 @@ class StandaloneTests(unittest.TestCase):
                 if (fd == marker_fd && fail && !strcmp(fail, "close")) { errno = EIO; return -1; }
                 return result;
             }
+            ssize_t __real_write(int fd, const void *data, size_t size);
+            ssize_t __wrap_write(int fd, const void *data, size_t size)
+            {
+                static size_t written;
+                const char *free_bytes = getenv("DISK_FREE");
+                written += size;
+                if (free_bytes && written > strtoul(free_bytes, NULL, 10)) { errno = ENOSPC; return -1; }
+                return __real_write(fd, data, size);
+            }
             """
             + "\n".join(functions)
             + """
@@ -928,15 +950,17 @@ class StandaloneTests(unittest.TestCase):
             {
                 if (argc != 3) return 2;
                 if (!strcmp(argv[1], "setup")) trinityxsx_complete_seed_elevated(argv[2]);
-                else trinityxsx_sync_runtime_elevated(argv[2]);
+                else if (!strcmp(argv[1], "sync")) trinityxsx_sync_runtime_elevated(argv[2]);
+                else trinityxsx_prepare_library(argv[2], 1);
                 return 0;
             }
             """,
             encoding="utf-8",
         )
         subprocess.run(
-            [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--wrap=readdir,--wrap=open,--wrap=close",
-             str(harness), "-o", str(binary)],
+            [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+             "-Wl,--wrap=readdir,--wrap=open,--wrap=close,--wrap=write",
+             f"-I{Path(__file__).with_name('prospero-win-overlay') / 'native'}", str(harness), "-o", str(binary)],
             check=True,
         )
         for name in ("prefix/drive_c/XCL/xcl-library.exe", "prefix/drive_c/XCL/D3D12/core.dll",
@@ -965,7 +989,7 @@ class StandaloneTests(unittest.TestCase):
             install = self.root / f"setup-{call}"
             (install / "prefix").mkdir(parents=True)
             events = self.run_seed(binary, "setup", install, READDIR_FAIL=str(call))
-            marker = install / "prefix/.trinityxsx-seed-complete"
+            marker = install / "prefix/.trinityxsx-seed-complete-2"
             if marker.exists() and not self.missing_from(install, "."):
                 break  # the walk has fewer calls than this
             with self.subTest(failed_readdir=call):
@@ -976,6 +1000,78 @@ class StandaloneTests(unittest.TestCase):
                 self.assertTrue(marker.exists())
                 self.assertEqual(self.run_seed(binary, "setup", install), [])  # the walk runs once
         self.assertGreater(call, 20)
+
+    def test_a_prefix_that_a_seed_without_the_32_bit_files_completed_gets_them(self):
+        binary = self.build_seed_harness()
+        install = self.root / "draft"
+        install.mkdir()
+        self.assertEqual(self.run_seed(binary, "setup", install)[0].split()[:2], ["seed-repair-elevated", "0"])
+        (install / "prefix/.trinityxsx-seed-complete-2").rename(install / "prefix/.trinityxsx-seed-complete")
+        (install / "prefix/drive_c/windows/win.ini").write_text("user", encoding="utf-8")
+        module = "prefix/drive_c/windows/syswow64/mmdevapi.dll"
+        (self.root / "app/data-seed" / module).parent.mkdir()
+        (self.root / "app/data-seed" / module).write_text("seed", encoding="utf-8")
+        (install / module).parent.mkdir()  # there, but empty
+        self.assertEqual(self.run_seed(binary, "setup", install), ["seed-repair-elevated 0 1"])
+        self.assertEqual((install / module).read_text(encoding="utf-8"), "seed")
+        self.assertEqual((install / "prefix/drive_c/windows/win.ini").read_text(encoding="utf-8"), "user")
+        self.assertEqual(self.run_seed(binary, "setup", install), [])
+
+    def test_an_update_without_room_for_every_file_still_updates_what_runs(self):
+        binary = self.build_seed_harness()
+        seed = self.root / "app/data-seed"
+        new, old = registry_text("new"), registry_text("old")
+        for name in REGISTRY_FILES:
+            (seed / "prefix" / name).write_bytes(new)
+        module = "prefix/drive_c/windows/syswow64/mmdevapi.dll"
+        (seed / module).parent.mkdir()
+        (seed / module).write_bytes(bytes(100_000))
+        events = lambda lines: [line.split()[:2] for line in lines]
+        free = str((32 << 20) + 50_000)  # the files would fit, but not with the room that is left for saves
+
+        # A first setup copies everything first, for the rest needs it.
+        install = self.root / "install"
+        install.mkdir()
+        self.assertEqual(self.run_seed(binary, "start", install, DISK_FREE=free)[:2],
+                         [f"seed-repair-elevated 1 {errno.ENOSPC}", f"problem seed-repair-failed {errno.ENOSPC}"])
+        self.assertEqual(list(install.glob(".*")), [])
+        self.assertEqual(events(self.run_seed(binary, "start", install))[0], ["seed-repair-elevated", "0"])
+        self.assertEqual(self.missing_from(install, "."), [])
+
+        # An update of an installed library
+        (install / "prefix/.trinityxsx-seed-complete-2").unlink()
+        (install / module).unlink()
+        (install / "prefix/drive_c/XCL/xcl-library.exe").write_text("old", encoding="utf-8")
+        (install / "prefix/drive_c/XCL/runtime-stamp.txt").write_text("old", encoding="utf-8")
+        for name in REGISTRY_FILES:
+            (install / "prefix" / name).write_bytes(old)
+            (install / "prefix" / f"{name}.good").unlink(missing_ok=True)
+        lines = self.run_seed(binary, "start", install, DISK_FREE=free)
+        self.assertEqual(events(lines), [["runtime-updated-elevated", "0"], ["seed-repair-elevated", "1"],
+                                         ["problem", "seed-update-failed"]])
+        self.assertEqual((install / "prefix/drive_c/XCL/xcl-library.exe").read_text(encoding="utf-8"),
+                         "seed xcl-library.exe")
+        for name in REGISTRY_FILES:
+            self.assertEqual((install / "prefix" / f"{name}.good").read_bytes(), old)
+        self.assertFalse((install / module).exists())
+        self.assertFalse((install / "prefix/.trinityxsx-seed-complete-2").exists())
+
+        self.assertEqual(list(install.glob(".*")), [])
+
+        # Without even that room nothing is copied.
+        (install / "prefix/drive_c/windows/win.ini").unlink()
+        self.assertEqual(events(self.run_seed(binary, "start", install, DISK_FREE="1000000")),
+                         [["runtime-current-elevated", "0"], ["seed-repair-elevated", "1"],
+                          ["problem", "seed-update-failed"]])
+        self.assertFalse((install / "prefix/drive_c/windows/win.ini").exists())
+        self.assertEqual(list(install.glob(".*")), [])
+
+        # Only a full disk is worth a message there; the next start with room finishes it.
+        self.assertEqual(events(self.run_seed(binary, "start", install, READDIR_FAIL="1")),
+                         [["runtime-current-elevated", "0"], ["seed-repair-elevated", "1"]])
+        self.assertEqual(events(self.run_seed(binary, "start", install)),
+                         [["runtime-current-elevated", "0"], ["seed-repair-elevated", "0"]])
+        self.assertEqual(self.missing_from(install, "."), [])
 
     def test_a_setup_without_its_marker_is_not_called_complete(self):
         binary = self.build_seed_harness()

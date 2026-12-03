@@ -38,6 +38,11 @@
     "3. Rename the folder \"prefix\" to \"prefix-old\" and \"profiles\" to \"profiles-old\".\n" \
     "4. Start TrinityXSX again. It sets itself up from scratch.\n"
 
+#define FULL_DISK_UPDATE \
+    "1. Free up at least 500 MB on the PS5's internal storage (for example move games or videos).\n" \
+    "2. Start TrinityXSX again. It copies the rest of its files by itself.\n" \
+    "   Do not delete or rename its folders: your games, saves and settings are still there.\n"
+
 #define PERMISSIONS \
     "1. Connect to the PS5 with an FTP program (for example FileZilla) and open /data/homebrew.\n" \
     "2. Open the PPSA83601 folder. Rename \"prefix\" to \"prefix-old\" and \"profiles\" to \"profiles-old\"\n" \
@@ -103,6 +108,12 @@ void trinityxsx_problem_lookup(const char *stage, int code, struct trinityxsx_pr
                                   : "Something already in the folder is in the way (for example a file where a "
                                     "folder should be), so the missing files could not be added.";
         out->steps = code == ENOSPC ? FULL_DISK : HALF_INSTALLED;
+    } else if (is(stage, "seed-update-failed")) { /* on an install that works, and only for ENOSPC */
+        out->notice = "TrinityXSX: the internal storage is full. Free up 500 MB and start it again to finish its update.";
+        out->what = "TrinityXSX could not copy all files of its new version to /data/homebrew/PPSA83601.";
+        out->why = "The PS5's internal storage is full. Until the files are there, 32-bit PC games may have no "
+                   "sound or not start.";
+        out->steps = FULL_DISK_UPDATE;
     } else if (is(stage, "load-exec-returned")) {
         out->notice = "TrinityXSX: the PS5 refused to start its runtime. The app's files may be damaged.";
         out->what = "The PS5 would not start TrinityXSX's runtime (pw_runner.bin).";

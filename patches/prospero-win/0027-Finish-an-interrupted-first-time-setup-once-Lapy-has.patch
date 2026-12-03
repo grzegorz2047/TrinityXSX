@@ -16,22 +16,28 @@ runner copies whatever the seed's prefix/ and profiles/ have that the
 storage lacks, keeping every existing file (saves, settings), leaves
 runtime-stamp.txt to the runtime sync, gives the folders mode 0777 so the
 sandbox user may write there on later starts, and marks the prefix
-complete (prefix/.trinityxsx-seed-complete) so the walk runs once. A seed
+complete (prefix/.trinityxsx-seed-complete-2) so the walk runs once. A seed
 folder that cannot be read to its end is a failed copy and leaves no mark.
-A copy that still fails says why in TRINITYXSX-PROBLEM.txt.
+A copy that still fails says why in TRINITYXSX-PROBLEM.txt; for a library
+that is installed it does so only when the storage is full.
+
+The same walk gives an installed library the files that a newer seed has
+and it lacks. It then comes after the runtime sync and the registry files,
+so that on a full storage it does not take their room, and it always
+leaves 32 MiB for saves.
 
 The registry files are left to trinityxsx_keep_registry_elevated (0016),
-which runs right after: it restores a missing one from the user's last
-good copy before it takes the seed's.
+which restores a missing one from the user's last good copy before it
+takes the seed's.
 ---
- native/wine64_main.c | 120 +++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 120 insertions(+)
+ native/wine64_main.c | 163 ++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 161 insertions(+), 2 deletions(-)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 2a33655..2e986f4 100644
+index 2a33655..25032df 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
-@@ -1353,6 +1353,125 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
+@@ -1353,6 +1353,154 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
      return rc;
  }
  
@@ -93,7 +99,37 @@ index 2a33655..2e986f4 100644
 +    return rc;
 +}
 +
-+#define TRINITYXSX_SEED_COMPLETE "/prefix/.trinityxsx-seed-complete"
++#define TRINITYXSX_SEED_COMPLETE "/prefix/.trinityxsx-seed-complete-2" /* a new name when the seed gains files */
++
++/* Whether the files are there without which the library does not start. */
++static int trinityxsx_library_installed(const char *root)
++{
++    char lst[PATH_MAX], exe[PATH_MAX];
++    struct stat st;
++    return snprintf(lst, sizeof(lst), "%s/profiles/profiles.lst", root) < (int)sizeof(lst) &&
++           snprintf(exe, sizeof(exe), "%s/prefix/drive_c/XCL/xcl-library.exe", root) < (int)sizeof(exe) &&
++           lstat(lst, &st) == 0 && S_ISREG(st.st_mode) && lstat(exe, &st) == 0 && S_ISREG(st.st_mode);
++}
++
++/* Take 32 MiB while the seed is copied. The file is deleted afterwards, so a copy that fills the disk
++ * still leaves room for saves and the registry (the console has no statfs to ask for the free space). */
++static int trinityxsx_hold_room(const char *path)
++{
++    (void)unlink(path);
++    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666);
++    if (fd < 0) return -1;
++    int failed = 0;
++    for (size_t left = 32u << 20; left && !failed;) {
++        ssize_t w = write(fd, pw_registry_piece, left < sizeof(pw_registry_piece) ? left : sizeof(pw_registry_piece));
++        if (w < 0 && errno == EINTR) continue;
++        if (w <= 0) failed = 1;
++        else left -= (size_t)w;
++    }
++    int err = errno;
++    if (close(fd) != 0 && !failed) return -1;
++    errno = err;
++    return failed ? -1 : 0;
++}
 +
 +/* Finish a first-time setup that eboot.bin could not: as the sandbox user it may be refused
 + * (EPERM / EACCES on folders or files the system owns, for example after a ProsperoStore install)
@@ -102,8 +138,9 @@ index 2a33655..2e986f4 100644
 + * later start skips the walk. */
 +static void trinityxsx_complete_seed_elevated(const char *root)
 +{
-+    char marker[PATH_MAX], seed[PATH_MAX], dst[PATH_MAX];
-+    if (snprintf(marker, sizeof(marker), "%s" TRINITYXSX_SEED_COMPLETE, root) >= (int)sizeof(marker)) return;
++    char marker[PATH_MAX], room[PATH_MAX], seed[PATH_MAX], dst[PATH_MAX];
++    if (snprintf(marker, sizeof(marker), "%s" TRINITYXSX_SEED_COMPLETE, root) >= (int)sizeof(marker) ||
++        snprintf(room, sizeof(room), "%s/.trinityxsx-room", root) >= (int)sizeof(room)) return;
 +    struct stat st;
 +    if (lstat(marker, &st) == 0) return;
 +    const char *seed_root = NULL;
@@ -122,29 +159,27 @@ index 2a33655..2e986f4 100644
 +    (void)chmod(root, 0777);
 +    unsigned copied = 0;
 +    static const char *const parts[] = { "prefix", "profiles" };
-+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
-+        if (snprintf(seed, sizeof(seed), "%s/data-seed/%s", seed_root, parts[i]) >= (int)sizeof(seed) ||
-+            snprintf(dst, sizeof(dst), "%s/%s", root, parts[i]) >= (int)sizeof(dst)) {
-+            trinityxsx_startup("seed-repair-elevated", 3, ENAMETOOLONG);
-+            return;
-+        }
-+        if (trinityxsx_fill_missing_tree(seed, dst, &copied) != 0) {
-+            int err = errno;
-+            trinityxsx_startup("seed-repair-elevated", 1, err);
-+            PS5LOG_LOG("PW_WINE64 seed_repair status=copy-failed part=%s errno=%d copied=%u", parts[i], err, copied);
-+            /* only when the library cannot start without it; a file that does not matter is only logged */
-+            char lst[PATH_MAX], exe[PATH_MAX];
-+            if (snprintf(lst, sizeof(lst), "%s/profiles/profiles.lst", root) < (int)sizeof(lst) &&
-+                snprintf(exe, sizeof(exe), "%s/prefix/drive_c/XCL/xcl-library.exe", root) < (int)sizeof(exe) &&
-+                (lstat(lst, &st) != 0 || !S_ISREG(st.st_mode) || lstat(exe, &st) != 0 || !S_ISREG(st.st_mode)))
-+                trinityxsx_problem("seed-repair-failed", err);
-+            return;
-+        }
++    const char *part = "room";
++    int err = trinityxsx_hold_room(room) != 0 && errno == ENOSPC ? ENOSPC : 0;
++    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]) && !err; i++) {
++        part = parts[i];
++        if (snprintf(seed, sizeof(seed), "%s/data-seed/%s", seed_root, part) >= (int)sizeof(seed) ||
++            snprintf(dst, sizeof(dst), "%s/%s", root, part) >= (int)sizeof(dst)) err = ENAMETOOLONG;
++        else if (trinityxsx_fill_missing_tree(seed, dst, &copied) != 0) err = errno ? errno : EIO;
++    }
++    (void)unlink(room);
++    if (err) {
++        trinityxsx_startup("seed-repair-elevated", 1, err);
++        PS5LOG_LOG("PW_WINE64 seed_repair status=copy-failed part=%s errno=%d copied=%u", part, err, copied);
++        /* for an install that works, only a full disk is worth a message: the user can help that */
++        if (!trinityxsx_library_installed(root)) trinityxsx_problem("seed-repair-failed", err);
++        else if (err == ENOSPC) trinityxsx_problem("seed-update-failed", err);
++        return;
 +    }
 +    int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0666);
 +    if (fd < 0 || close(fd) != 0) {
 +        /* everything is there, so this start goes on; without the marker the next one walks again */
-+        int err = errno;
++        err = errno;
 +        if (fd >= 0) (void)unlink(marker);
 +        trinityxsx_startup("seed-repair-elevated", 2, err);
 +        PS5LOG_LOG("PW_WINE64 seed_repair status=marker-failed errno=%d copied=%u", err, copied);
@@ -157,11 +192,32 @@ index 2a33655..2e986f4 100644
  /* Refresh prefix/drive_c/XCL runtime binaries after Lapy elevates this process
   * to UID 0, so files owned by UID 0 (e.g. FTP or prior ProsperoStore installs)
   * update cleanly without EPERM while preserving saves, profiles, and games.
-@@ -1583,6 +1702,7 @@ static int open_library(void)
+@@ -1448,6 +1596,18 @@ static void trinityxsx_keep_registry_elevated(const char *root)
+         PS5LOG_LOG("PW_WINE64 registry status=good seed=%s", seed_found ? seed_found : "none");
+ }
+ 
++/* Bring the storage up to date before the library is read. Once the library is installed, the rest
++ * of the seed comes last: on a full disk it must not take the room of the XCL binaries, which would
++ * be left half updated, and of the registry's copies. */
++static void trinityxsx_prepare_library(const char *root, int elevated)
++{
++    int installed = trinityxsx_library_installed(root);
++    if (elevated && !installed) trinityxsx_complete_seed_elevated(root);
++    trinityxsx_sync_runtime_elevated(root);
++    trinityxsx_keep_registry_elevated(root);
++    if (elevated && installed) trinityxsx_complete_seed_elevated(root);
++}
++
+ /* If the single-program fixed profile (e.g. trinityxsx-library) is missing or
+  * unreadable even under forward-compatible parsing, preserve the broken file
+  * alongside it and restore the bundled seed profile from data-seed so the
+@@ -1583,8 +1743,7 @@ static int open_library(void)
                             mount.helper_completed && !mount.helper_errno ? 10 : mount.helper_errno);
      }
      if (status != 0) return -1;
-+    if (mount.elevated_after) trinityxsx_complete_seed_elevated(library_root);
-     trinityxsx_sync_runtime_elevated(library_root);
-     trinityxsx_keep_registry_elevated(library_root);
+-    trinityxsx_sync_runtime_elevated(library_root);
+-    trinityxsx_keep_registry_elevated(library_root);
++    trinityxsx_prepare_library(library_root, mount.elevated_after);
      status = pw_wine_library_load(&library, library_root);
+     populate_catalog();
+     if (single_program() && (status != PW_OK || !find_catalog_app(fixed_profile))) {

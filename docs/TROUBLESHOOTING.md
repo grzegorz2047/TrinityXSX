@@ -121,6 +121,7 @@ On your PC, open **`startup.log`** with **Notepad** and scroll to the **very bot
 | `data-mount ... detail=` followed by any number **except `110`** | TrinityXSX **couldn't get the access it needs** from Lapy. Lapy is tested only on some firmware versions and refuses on firmware it doesn't recognise | Check step 1, points **1–3**. If all of them are right, your firmware is probably not supported yet: send the logs (step 4). |
 | `library-incomplete` | An earlier first start was interrupted, so TrinityXSX is only half-installed | See **Repair a half-finished install** below. |
 | `storage-...-copy status=28` | The PS5's internal storage is **full** | Free up some space, then do **Repair a half-finished install** below. |
+| `seed-repair-elevated status=1 ... detail=28` (not only at the bottom) | The PS5's internal storage became **full** while an update was copied | Free up at least 500 MB and start TrinityXSX again. Don't rename or delete anything. |
 | `load-exec-returned` | The app's files are damaged | Download the release again and reinstall it (step 1, point 4). |
 
 `data-mount ... detail=110` is the good case: the access worked.
