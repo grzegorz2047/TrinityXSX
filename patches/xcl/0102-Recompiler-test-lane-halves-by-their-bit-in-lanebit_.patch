@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 08:10:01 +0100
+Subject: [PATCH] Recompiler: test lane halves by their bit in lanebit_at and
+ v_mbcnt_hi too
+
+Direct DXIL still compared a lane number with 32 in two places that pixel
+shaders reach: `lanebit_at` (DPP, ds_swizzle, permlane, the quad compare) and
+the upper word of `lanemask_lt` (v_mbcnt_hi). NVIDIA's compiler gets such a
+compare wrong in some pixel shaders that sample behind a branch (see
+`setup_lanes_gfx`).
+
+This is a precaution: no program was found that these two draw wrong. 17
+orders of these instructions around a branch that samples, drawn with three
+cuts in wave64 on an RTX 3060 Laptop (HLSL and direct DXIL), were right before
+and after. With the old compare back in `setup_lanes_gfx` the same draws show
+the known fault. The lane is always below 64, so the results are the same.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/gpu/dxil/lanes.rs      | 4 +++-
+ crates/xcl/src/gpu/dxil/lower_valu.rs | 7 +++++--
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/crates/xcl/src/gpu/dxil/lanes.rs b/crates/xcl/src/gpu/dxil/lanes.rs
+index 5746adaa..8429d4d2 100644
+--- a/crates/xcl/src/gpu/dxil/lanes.rs
++++ b/crates/xcl/src/gpu/dxil/lanes.rs
+@@ -307,7 +307,9 @@ impl Lw {
+     /// The bit of lane `l` (uniform or per-lane i32) of the mask (lo, hi).
+     pub fn lanebit_at(&mut self, lo: Value, hi: Value, l: Value) -> Value {
+         let w = if self.wave64 {
+-            let up = self.cmpc(Pred::UGe, l, 32);
++            // (a bit test, not `l >= 32`: see `setup_lanes_gfx`)
++            let up = self.andc(l, 32);
++            let up = self.nz(up);
+             self.sel(up, hi, lo)
+         } else {
+             lo
+diff --git a/crates/xcl/src/gpu/dxil/lower_valu.rs b/crates/xcl/src/gpu/dxil/lower_valu.rs
+index c54c3840..4f71f13a 100644
+--- a/crates/xcl/src/gpu/dxil/lower_valu.rs
++++ b/crates/xcl/src/gpu/dxil/lower_valu.rs
+@@ -1542,8 +1542,11 @@ impl Lw {
+             let s = self.sub(k, l);
+             let s = self.andc(s, 31);
+             let m = self.bin(BinOp::LShr, all, s);
+-            let le = self.cmpc(Pred::ULe, l, 32);
+-            self.selc(le, 0, m)
++            // (no compare with 32: see `setup_lanes_gfx`; lane 32 alone has no shift)
++            let z = self.cmpc(Pred::Eq, self.lane31, 0);
++            let m = self.selc(z, 0, m);
++            let z = self.c(0);
++            self.sel(self.upper, m, z)
+         }
+     }
+ }
