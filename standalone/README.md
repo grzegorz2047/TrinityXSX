@@ -76,7 +76,11 @@ this; it has not been tested on a console.
 The clean prefix needs its 32-bit half, or 32-bit games have no sound:
 `verify_prefix_seed` refuses one without it. `tools/build-standalone-ffpkg.sh`
 therefore makes the prefix with the release's own Windows modules and a host
-build of the same Wine's Unix side.
+build of the same Wine's Unix side. Images up to 0.2.21 had no 32-bit half. In a
+prefix from such an image, the same step adds to `system.reg` the 32-bit
+(`Wow6432Node`) keys that it lacks, once and without changing what is there
+(`registry-added system.reg 32bit-keys=<n> from=clean-prefix`), and the elevated
+runner copies the missing files.
 
 For a local rebuild, use Clang 18, LLD and the published PS5 SDK. The launcher
 and runner builds use the native application boilerplate's startup and image

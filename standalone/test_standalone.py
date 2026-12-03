@@ -695,6 +695,86 @@ class StandaloneTests(unittest.TestCase):
                           f"failed registry-no-good-copy system.reg {errno.ENOENT}"])
         self.assertEqual((prefix / "system.reg").read_bytes(), cut)
 
+    def test_a_registry_without_32_bit_programs_gets_their_keys_once(self):
+        binary = self.build_registry_harness()
+        install, _, _ = self.registry_install("wow64")
+        prefix, clean = install / "prefix", self.root / "seed/prefix/system.reg"
+
+        def key(name: str, *lines: str) -> bytes:
+            return "\n".join(("", f"[{name}] 1796184391", "#time=1dd821283496316", *lines, "")).encode("ascii")
+
+        head = registry_text("user", 3)
+        classes = "Software\\\\Classes\\\\Wow6432Node\\\\"
+        sound = key(WOW_SOUND_CLASS.decode("ascii")[1:-1], '@="C:\\\\windows\\\\system32\\\\mmdevapi.dll"')
+        new = [
+            key(classes + "AppId", "#link", '"SymbolicLinkValue"=hex(6):5c,00,52,00,65,00,\\', "  67,00,69,00,73,00"),
+            key(classes + "CLSID\\\\{0000002F-0000-0000-C000-000000000046}", '@="CLSID_RecordInfo"'),
+            sound,
+            key(classes + "Odd \\] name", '"[Not\\\\Wow6432Node\\\\a key]"="[Wow6432Node]"'),
+            # a line longer than the reader's buffer whose next part begins with a bracket, and one that ends there
+            key("Software\\\\WOW6432NODE\\\\Long", '"a"="' + "x" * 4090 + "[Software] 1" + "y" * 9000 + '"',
+                '"b"="' + "z" * 4089 + '"', '"c"="after"'),
+            key("Software\\\\Wow6432Node\\\\Microsoft", '"Seed"="1"'),
+        ]
+        mine = [  # what the user has stays, also where the seed says something else
+            key("software\\\\wow6432node\\\\a Game", '"Language"="EN"'),
+            key("Software\\\\Wow6432Node\\\\Shared", '"Value"="user"'),
+        ]
+        theirs = [key("Software\\\\Wow6432Node\\\\A GAME", '"Language"="seed"'),
+                  key("Software\\\\Wow6432Node\\\\shared", '"Value"="seed"')]
+        seed = registry_text("seed", 5) + new[0] + theirs[0] + b"".join(new[1:5]) + theirs[1] + new[5] + key("Zlib", '"x"="y"')
+        user = head + b"".join(mine) + key("System\\\\Select", '"Current"=dword:00000001')
+        merged = user + b"".join(new)
+
+        # Nothing is taken from a clean prefix that has no 32-bit half, or that is damaged.
+        for other in (seed.replace(sound, b""), seed[:-1]):
+            clean.write_bytes(other)
+            (prefix / "system.reg").write_bytes(user)
+            self.assertEqual(self.keep_registry(binary, install), ["ok"])
+            self.assertEqual((prefix / "system.reg").read_bytes(), user)
+
+        # A copy that did not reach the disk replaces nothing.
+        clean.write_bytes(seed)
+        self.assertEqual(self.keep_registry(binary, install, FSYNC_ERRNO=str(errno.EIO)),
+                         [f"failed registry-add-32bit system.reg {errno.EIO}"])
+        self.assertEqual((prefix / "system.reg").read_bytes(), user)
+        self.assertEqual((prefix / "system.reg.good").read_bytes(), user)
+
+        self.assertEqual(self.keep_registry(binary, install),
+                         [f"registry-added system.reg 32bit-keys={len(new)} from=clean-prefix status=0", "ok"])
+        self.assertEqual((prefix / "system.reg").read_bytes(), merged)
+        self.assertEqual((prefix / "system.reg.good").read_bytes(), user)
+        self.assertEqual(clean.read_bytes(), seed)
+        self.assertEqual(self.keep_registry(binary, install), ["ok"])
+        self.assertEqual((prefix / "system.reg.good").read_bytes(), merged)
+
+        # It happens once; a key that the user removes later does not come back.
+        (prefix / "system.reg").write_bytes(merged.replace(new[5], b""))
+        before = (prefix / "system.reg").stat()
+        self.assertEqual(self.keep_registry(binary, install), ["ok"])
+        after = (prefix / "system.reg").stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+        # A file restored from a copy without them gets them at once.
+        (prefix / "system.reg").write_bytes(b"")
+        (prefix / "system.reg.good").write_bytes(user)
+        self.assertEqual(self.keep_registry(binary, install),
+                         ["registry-restored system.reg empty from=backup status=0",
+                          f"registry-added system.reg 32bit-keys={len(new)} from=clean-prefix status=0", "ok"])
+        self.assertEqual((prefix / "system.reg").read_bytes(), merged)
+
+        # More keys than there is room for: the file stays as it is, and still gets its copy.
+        many = head + b"".join(key(f"Software\\\\Wow6432Node\\\\{index}") for index in range(16385))
+        for copy in (None, user):
+            (prefix / "system.reg").write_bytes(many)
+            (prefix / "system.reg.good").unlink()
+            if copy:
+                (prefix / "system.reg.good").write_bytes(copy)
+            self.assertEqual(self.keep_registry(binary, install),
+                             [f"failed registry-add-32bit system.reg {errno.EFBIG}"])
+            self.assertEqual((prefix / "system.reg").read_bytes(), many)
+            self.assertEqual((prefix / "system.reg.good").read_bytes(), many)
+
     def test_launcher_restores_the_registry_and_logs_it(self):
         self.build_registry_harness()  # skips where the launcher cannot be built for the host
         cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
