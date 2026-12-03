@@ -508,7 +508,7 @@ class StandaloneTests(unittest.TestCase):
     def build_registry_harness(self) -> Path:
         """prefix_seed.c's registry repair as a program: `registry <seed> <root>` prints its events,
         then "ok" or "failed <what> <errno>". Each file it renames into place must have been synced;
-        FSYNC_ERRNO makes fsync fail."""
+        FSYNC_ERRNO makes fsync fail. Opening a stdio stream fails as it did on the console."""
         if os.name != "posix":
             self.skipTest("POSIX C11 host test for pw_prefix_registry.h runs on Linux/CI")
         cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
@@ -526,6 +526,16 @@ class StandaloneTests(unittest.TestCase):
             #include <sys/stat.h>
             int trinityxsx_keep_registry(const char *source, const char *root, void (*log)(const char *, int),
                                          char *failed, size_t failed_size);
+            FILE *__wrap_fopen(const char *path, const char *mode) {
+                (void)path; (void)mode;
+                errno = ENOENT;
+                return NULL;
+            }
+            FILE *__wrap_fdopen(int fd, const char *mode) {
+                (void)fd; (void)mode;
+                errno = ENOENT;
+                return NULL;
+            }
             int __real_fsync(int fd);
             int __real_rename(const char *from, const char *to);
             static ino_t synced;
@@ -557,7 +567,7 @@ class StandaloneTests(unittest.TestCase):
         )
         subprocess.run(
             [cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-O2", "-Wall", "-Wextra", "-Werror",
-             "-Wl,--wrap=fsync,--wrap=rename",
+             "-Wl,--wrap=fsync,--wrap=rename,--wrap=fopen,--wrap=fdopen",
              str(Path(__file__).with_name("native") / "prefix_seed.c"), str(harness), "-o", str(binary)],
             check=True,
         )
@@ -739,7 +749,7 @@ class StandaloneTests(unittest.TestCase):
         # A copy that did not reach the disk replaces nothing.
         clean.write_bytes(seed)
         self.assertEqual(self.keep_registry(binary, install, FSYNC_ERRNO=str(errno.EIO)),
-                         [f"failed registry-add-32bit system.reg {errno.EIO}"])
+                         [f"failed registry-add-32bit-copy system.reg {errno.EIO}"])
         self.assertEqual((prefix / "system.reg").read_bytes(), user)
         self.assertEqual((prefix / "system.reg.good").read_bytes(), user)
 
@@ -774,7 +784,7 @@ class StandaloneTests(unittest.TestCase):
             if copy:
                 (prefix / "system.reg.good").write_bytes(copy)
             self.assertEqual(self.keep_registry(binary, install),
-                             [f"failed registry-add-32bit system.reg {errno.EFBIG}"])
+                             [f"failed registry-add-32bit-read system.reg {errno.EFBIG}"])
             self.assertEqual((prefix / "system.reg").read_bytes(), many)
             self.assertEqual((prefix / "system.reg.good").read_bytes(), many)
 

@@ -21,7 +21,11 @@
  *
  * Used by the launcher (standalone/native/prefix_seed.c) and again by the
  * runner: the launcher has not been elevated yet and often may not write the
- * prefix. */
+ * prefix.
+ *
+ * Files are read and written with system calls only, no stdio streams. Adding
+ * the keys used fdopen and fopen(path, "a") at first; that passed every test on
+ * a PC and failed with ENOENT on the console, in a call the log did not name. */
 
 #include <ctype.h>
 #include <errno.h>
@@ -73,6 +77,20 @@ static inline ssize_t pw_registry_read(int fd, char *buffer, size_t size)
         total += (size_t)count;
     }
     return (ssize_t)total;
+}
+
+/* Writes all of it: 0, or -1 with errno. */
+static inline int pw_registry_write(int fd, const char *data, size_t size)
+{
+    while (size) {
+        ssize_t count = write(fd, data, size);
+        if (count < 0 && errno == EINTR) continue;
+        if (count == 0) errno = EIO;
+        if (count <= 0) return -1;
+        data += count;
+        size -= (size_t)count;
+    }
+    return 0;
 }
 
 static inline PwRegistryState pw_registry_state(const char *path)
@@ -150,14 +168,7 @@ static inline int pw_registry_copy(const char *from, const char *to)
         return -1;
     }
     while ((count = pw_registry_read(input, buffer, sizeof(pw_registry_piece))) > 0) {
-        ssize_t written = 0;
-        while (written < count) {
-            ssize_t chunk = write(output, buffer + written, (size_t)(count - written));
-            if (chunk < 0 && errno == EINTR) continue;
-            if (chunk <= 0) break;
-            written += chunk;
-        }
-        if (written < count) {
+        if (pw_registry_write(output, buffer, (size_t)count) != 0) {
             count = -1;
             break;
         }
@@ -204,25 +215,66 @@ typedef struct {
     uint64_t keys[16384];
 } PwRegistryWowKeys;
 
-/* 1 if the file has the sound device class, 0 if not, -1 with errno. Notes the
- * file's 32-bit keys in `have`; with `output` it writes there, as they are,
- * those that `have` does not have, and counts them in `added`. */
-static inline int pw_registry_wow(const char *path, PwRegistryWowKeys *have, FILE *output, unsigned *added)
+typedef struct {
+    int fd;
+    size_t at, end;
+    char data[65536];
+} PwRegistryInput;
+
+/* The next line with its end, or as much of it as fits: 1, 0 at the end of the
+ * file, or -1 with errno. */
+static inline int pw_registry_line(PwRegistryInput *input, char *line, size_t size)
 {
+    size_t length = 0;
+    while (length + 1 < size) {
+        if (input->at == input->end) {
+            ssize_t count = pw_registry_read(input->fd, input->data, sizeof(input->data));
+            if (count < 0) return -1;
+            if (count == 0) break;
+            input->at = 0;
+            input->end = (size_t)count;
+        }
+        line[length] = input->data[input->at++];
+        if (line[length++] == '\n') break;
+    }
+    line[length] = 0;
+    return length > 0;
+}
+
+/* Gathers its text in pw_registry_piece; `error` is the first one, or 0. */
+typedef struct {
+    int fd, error;
+    size_t count;
+} PwRegistryOutput;
+
+static inline void pw_registry_flush(PwRegistryOutput *output)
+{
+    if (!output->error && pw_registry_write(output->fd, pw_registry_piece, output->count) != 0) output->error = errno;
+    output->count = 0;
+}
+
+static inline void pw_registry_put(PwRegistryOutput *output, const char *text)
+{
+    for (; *text; text++) {
+        if (output->count == sizeof(pw_registry_piece)) pw_registry_flush(output);
+        pw_registry_piece[output->count++] = *text;
+    }
+}
+
+/* 1 if the file has the sound device class, 0 if not, -1 with errno. Notes the
+ * file's 32-bit keys in `have`; with `output` it puts there, as they are,
+ * those that `have` does not have, and counts them in `added`. */
+static inline int pw_registry_wow(const char *path, PwRegistryWowKeys *have, PwRegistryOutput *output, unsigned *added)
+{
+    static PwRegistryInput input;
     const uint64_t wanted = pw_registry_wow_key(PW_REGISTRY_WOW_CLASS);
     char line[4096];
-    int found = 0, starts = 1, copy = 0, full = 0;
+    int found = 0, starts = 1, copy = 0, full = 0, more = 0;
 
-    int fd = pw_registry_open(path);
-    if (fd < 0) return -1;
-    FILE *input = fdopen(fd, "r");
-    if (!input) {
-        int error = errno;
-        close(fd);
-        errno = error;
-        return -1;
-    }
-    while (!full && (output || !found) && fgets(line, sizeof(line), input)) {
+    input.at = input.end = 0;
+    input.fd = pw_registry_open(path);
+    if (input.fd < 0) return -1;
+    while (!full && (output || !found) && (more = pw_registry_line(&input, line, sizeof(line))) > 0) {
         if (starts && *line == '[') {
             uint64_t key = pw_registry_wow_key(line);
             if (key == wanted) found = 1;
@@ -230,7 +282,7 @@ static inline int pw_registry_wow(const char *path, PwRegistryWowKeys *have, FIL
                 copy = key && !bsearch(&key, have->keys, have->count, sizeof(key), pw_registry_wow_order);
                 if (copy) {
                     ++*added;
-                    fputs("\n", output);
+                    pw_registry_put(output, "\n");
                 }
             } else if (key && have) {
                 if (have->count < sizeof(have->keys) / sizeof(have->keys[0])) have->keys[have->count++] = key;
@@ -238,41 +290,50 @@ static inline int pw_registry_wow(const char *path, PwRegistryWowKeys *have, FIL
             }
         }
         /* an empty line is only the one before the next key */
-        if (copy && !(starts && *line == '\n')) fputs(line, output);
+        if (copy && !(starts && *line == '\n')) pw_registry_put(output, line);
         starts = line[strlen(line) - 1] == '\n'; /* a long line comes in parts */
     }
-    int error = full ? EFBIG : errno, failed = full || ferror(input);
-    fclose(input);
+    int error = full ? EFBIG : errno;
+    close(input.fd);
     errno = error;
-    return failed ? -1 : found;
+    return full || more < 0 ? -1 : found;
 }
 
 /* Adds the 32-bit keys of the clean system.reg that the good one at `path`
  * does not have, if it has none for sound. Nothing it has is changed. Returns
- * how many, or -1 with errno and the file as it was. */
-static inline int pw_registry_add_wow(const char *path, const char *clean, const char *pending)
+ * how many, or -1 with errno, the step in `action` and the file as it was. */
+static inline int pw_registry_add_wow(const char *path, const char *clean, const char *pending, const char **action)
 {
     static PwRegistryWowKeys have;
     unsigned added = 0;
 
+    *action = "registry-add-32bit-read";
     have.count = 0;
     int found = pw_registry_wow(path, &have, NULL, NULL);
     if (found != 0) return found < 0 ? -1 : 0;
     if (pw_registry_state(clean) != PW_REGISTRY_GOOD || pw_registry_wow(clean, NULL, NULL, NULL) != 1) return 0;
     qsort(have.keys, have.count, sizeof(have.keys[0]), pw_registry_wow_order);
 
+    *action = "registry-add-32bit-copy";
     if (pw_registry_copy(path, pending) != 0) return -1;
-    FILE *output = fopen(pending, "a");
-    if (output) (void)setvbuf(output, pw_registry_piece, _IOFBF, sizeof(pw_registry_piece));
-    int failed = !output || pw_registry_wow(clean, &have, output, &added) < 0 || ferror(output) ||
-                 fflush(output) != 0 || pw_registry_sync(fileno(output)) != 0;
+    *action = "registry-add-32bit-write";
+    PwRegistryOutput output = { .fd = open(pending, O_WRONLY | O_APPEND | O_NOFOLLOW) };
+    int failed = output.fd < 0 || pw_registry_wow(clean, &have, &output, &added) < 0;
+    if (!failed) {
+        pw_registry_flush(&output);
+        if (output.error) errno = output.error;
+        failed = output.error || pw_registry_sync(output.fd) != 0;
+    }
     int error = errno;
-    if (output && fclose(output) != 0 && !failed) {
+    if (output.fd >= 0 && close(output.fd) != 0 && !failed) {
         failed = 1;
         error = errno;
     }
-    if (!failed && rename(pending, path) == 0) return (int)added;
-    if (!failed) error = errno;
+    if (!failed) {
+        *action = "registry-add-32bit-replace";
+        if (rename(pending, path) == 0) return (int)added;
+        error = errno;
+    }
     (void)unlink(pending);
     errno = error;
     return -1;
@@ -335,8 +396,7 @@ static inline int pw_registry_keep_file(const char *prefix, const char *seed, co
     }
     /* Last: where this fails at every start, on a full disk say, the file still gets its copy. */
     if (!failed && seed && strcmp(name, "system.reg") == 0) {
-        *action = "registry-add-32bit";
-        int added = pw_registry_add_wow(path, clean, pending);
+        int added = pw_registry_add_wow(path, clean, pending, action);
         failed = added < 0;
         if (added > 0 && log) {
             snprintf(event, sizeof(event), "registry-added %s 32bit-keys=%d from=clean-prefix", name, added);
