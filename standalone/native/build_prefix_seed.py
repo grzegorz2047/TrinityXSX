@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""Convert a freshly initialized host Wine64 prefix into a clean PS5 console prefix seed."""
+"""Convert a freshly initialized host Wine prefix into a clean PS5 console prefix seed.
+
+The host Wine must run 32-bit programs: else the prefix has nothing for them, and is refused."""
 
 import argparse
 import os
@@ -108,7 +110,8 @@ def build_prefix_seed(
         WINEDEBUG="-all",
         DISPLAY="",
     )
-    subprocess.run([wine_bin, "wineboot", "--init"], env=env, check=True)
+    # takes seconds; it would wait forever for a file that Wine's wine.inf names and the host Wine lacks
+    subprocess.run([wine_bin, "wineboot", "--init"], env=env, check=True, timeout=900)
     if shutil.which(wineserver_bin):
         subprocess.run([wineserver_bin, "-w"], env=env, check=True)
 
@@ -155,7 +158,7 @@ def main() -> None:
         build_prefix_seed(
             args.release_zip, args.output, wine_bin=args.wine, wineserver_bin=args.wineserver
         )
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"build_prefix_seed: {error}\n")
     print(f"Built verified console prefix seed: {args.output.resolve()}")
 

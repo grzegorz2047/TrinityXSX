@@ -73,6 +73,11 @@ file is kept as `<name>.damaged`. `startup.log` gets a
 `registry-restored <name> <state> from=<source>` line. The host tests cover
 this; it has not been tested on a console.
 
+The clean prefix needs its 32-bit half, or 32-bit games have no sound:
+`verify_prefix_seed` refuses one without it. `tools/build-standalone-ffpkg.sh`
+therefore makes the prefix with the release's own Windows modules and a host
+build of the same Wine's Unix side.
+
 For a local rebuild, use Clang 18, LLD and the published PS5 SDK. The launcher
 and runner builds use the native application boilerplate's startup and image
 tools at `38c9175869f101c8ab7f2c14195c69c5e581e905`. The runtime files come

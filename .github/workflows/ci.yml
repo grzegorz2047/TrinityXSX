@@ -444,13 +444,13 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Install PS5 cross-build & Wine prefix toolchain
+      - name: Install PS5 cross-build & host Wine toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang-18 lld-18 llvm-18 \
             mingw-w64 bison flex pkg-config zlib1g-dev \
-            wine64 wine zip unzip xz-utils
+            zip unzip xz-utils
 
       - uses: actions/cache@v6
         with:
@@ -463,7 +463,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .work/wine-cache
-          key: wine-cache-v7-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'standalone/prospero-win-overlay/src/pw_toast.*', 'patches/prospero-win/0001-*', 'patches/prospero-win/0002-*', 'patches/prospero-win/0008-*', 'patches/prospero-win/0015-*', 'standalone/native/build_prefix_seed.py') }}
+          key: wine-cache-v8-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'standalone/prospero-win-overlay/src/pw_toast.*', 'patches/prospero-win/0001-*', 'patches/prospero-win/0002-*', 'patches/prospero-win/0008-*', 'patches/prospero-win/0015-*', 'standalone/native/build_prefix_seed.py', 'tools/build-standalone-ffpkg.sh') }}
 
       - name: Fetch DXVK and DXC
         run: tools/fetch-deps.sh

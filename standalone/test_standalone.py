@@ -17,7 +17,9 @@ import zipfile
 from .catalog import ManifestError, read_game, scan
 from .image import write_app_zip
 from .native.build_prefix_seed import CONSOLE_CPU, CPU_KEY, PC_CPU, rewrite_system_reg, sanitize_symlinks
-from .stage import RUNNER_EXECUTABLE, RUNTIME_FILES, profile_text, stage, vkd3d_cache_folder
+from .stage import (
+    RUNNER_EXECUTABLE, RUNTIME_FILES, WOW_SOUND_CLASS, profile_text, stage, verify_prefix_seed, vkd3d_cache_folder,
+)
 
 
 MANIFEST = """<Game>
@@ -77,13 +79,42 @@ class StandaloneTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile_text("Minecraft\nexecutable = other.exe")
 
+    def prefix_seed(self) -> Path:
+        """A clean prefix with its 32-bit half."""
+        seed = self.root / "seed"
+        for name in ("kernel32.dll", "mmdevapi.dll"):
+            entry = seed / "drive_c/windows/syswow64" / name
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_bytes(b"test module")
+        (seed / "system.reg").write_bytes(WOW_SOUND_CLASS + b" 1796184391\n")
+        for name in ("user.reg", "userdef.reg"):
+            (seed / name).write_text("test registry", encoding="utf-8")
+        (seed / "dosdevices").mkdir()
+        (seed / "dosdevices/.pw-symlinks").write_text("c:\t../drive_c\n", encoding="utf-8")
+        return seed
+
+    def test_prefix_seed_without_its_32_bit_half_is_refused(self):
+        seed = self.prefix_seed()
+        verify_prefix_seed(seed)
+        (seed / "system.reg").write_bytes(WOW_SOUND_CLASS.lower() + b" 1796184391\n")
+        verify_prefix_seed(seed)
+
+        # Wine without its 32-bit half writes the 64-bit class only, and an empty syswow64
+        (seed / "system.reg").write_bytes(WOW_SOUND_CLASS.replace(rb"Wow6432Node\\", b"") + b" 1796184391\n")
+        with self.assertRaisesRegex(ValueError, "without its 32-bit half.*lacks: the 32-bit sound device class"):
+            verify_prefix_seed(seed)
+        (seed / "system.reg").write_bytes(WOW_SOUND_CLASS + b" 1796184391\n")
+        for name in ("kernel32.dll", "mmdevapi.dll"):
+            (seed / "drive_c/windows/syswow64" / name).unlink()
+        with self.assertRaisesRegex(ValueError, "without its 32-bit half.*lacks: kernel32.dll, mmdevapi.dll$"):
+            verify_prefix_seed(seed)
+
     def test_full_stage_keeps_seed_and_profiles_isolated(self):
         runtime = self.root / "runtime"
         runner = self.root / "runner"
-        seed = self.root / "seed"
+        seed = self.prefix_seed()
         runtime.mkdir()
         runner.mkdir()
-        seed.mkdir()
         (runtime / "licenses").mkdir()
         for name in RUNTIME_FILES:
             (runtime / name).write_bytes(b"test runtime file")
@@ -95,11 +126,6 @@ class StandaloneTests(unittest.TestCase):
             entry.write_bytes(b"test runner file")
         param = runner / "sce_sys/param.json"
         param.write_text('{"titleId":"PPSA99995"}', encoding="utf-8")
-        for name in ("system.reg", "user.reg", "userdef.reg"):
-            (seed / name).write_text("test registry", encoding="utf-8")
-        (seed / "drive_c/windows").mkdir(parents=True)
-        (seed / "dosdevices").mkdir()
-        (seed / "dosdevices/.pw-symlinks").write_text("c:\t../drive_c\n", encoding="utf-8")
 
         output = self.root / "PPSA83601"
         with self.assertRaisesRegex(ValueError, "already be built for PPSA83601"):
@@ -110,7 +136,7 @@ class StandaloneTests(unittest.TestCase):
         stage(self.game, runtime, output, runner, seed)
         record = json.loads((output / "TRINITYXSX-BUILD.json").read_text(encoding="utf-8"))
         self.assertTrue(record["contains_native_runner_and_prefix_seed"])
-        self.assertEqual((output / "prefix/system.reg").read_text(), "test registry")
+        self.assertEqual((output / "prefix/user.reg").read_text(), "test registry")
         self.assertEqual((output / "profiles/profiles.lst").read_text(), "minecraft-beta.profile\n")
         self.assertEqual(list((output / record["game_install_path"]).iterdir()), [])
         # vkd3d-proton does not create its cache folder: the staged prefix has it, empty
@@ -1076,6 +1102,8 @@ class StandaloneTests(unittest.TestCase):
             for name in ("ci.yml", "release.yml")
         ]
         self.assertEqual(keys[0], keys[1])
+        self.assertIn("'tools/build-standalone-ffpkg.sh'", keys[0])  # it says how the cached files are made
+        self.assertIn('verify_prefix_seed(pathlib.Path(sys.argv[1]))', ffpkg_sh)  # an old cached seed is not kept
 
         # The cache is used only with the stamp of its sources, which is written after the last copy.
         self.assertIn('[ "$(cat "$cached_wine/source.stamp" 2>/dev/null)" = "$wine_stamp" ] || wine_cached=0', ffpkg_sh)

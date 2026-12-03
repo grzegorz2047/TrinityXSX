@@ -28,6 +28,10 @@ RUNTIME_DLLS = (
 )
 RUNTIME_FILES = ("xcl.exe", *RUNTIME_DLLS)
 USER_DATA = Path("drive_c/users/prospero/AppData/Local/XCL")
+# The 32-bit class of the sound devices, as in system.reg: a Wine without its 32-bit half writes none.
+WOW_SOUND_CLASS = (
+    rb"[Software\\Classes\\Wow6432Node\\CLSID\\{BCDE0395-E52F-467C-8E3D-C4579291692E}\\InprocServer32]"
+)
 
 
 def require_files(root: Path, names: tuple[str, ...]) -> None:
@@ -120,6 +124,13 @@ def verify_prefix_seed(seed: Path) -> None:
     links = (seed / "dosdevices/.pw-symlinks").read_text(encoding="utf-8").splitlines()
     if "c:\t../drive_c" not in links or not (seed / "drive_c/windows").is_dir():
         raise ValueError("Prefix seed is missing the console C: drive mapping or Windows folder")
+    missing = [name for name in ("kernel32.dll", "mmdevapi.dll")
+               if not (seed / "drive_c/windows/syswow64" / name).is_file()]
+    if WOW_SOUND_CLASS.lower() not in (seed / "system.reg").read_bytes().lower():
+        missing.append("the 32-bit sound device class in system.reg")
+    if missing:
+        raise ValueError(f"Prefix seed {seed} was made by a Wine without its 32-bit half, 32-bit games would have "
+                         f"no sound. Make it again with a Wine that runs 32-bit programs. It lacks: {', '.join(missing)}")
     if (seed / "drive_c/XCL").exists() or (seed / USER_DATA).exists():
         raise ValueError("Use a clean prefix seed without installed XCL files or saves")
 

@@ -203,6 +203,19 @@ if [ ! -f "$runtime_stage/opus.dll" ]; then
   cp "$cached_opus_lic" "$runtime_stage/licenses/opus-BSD-3-Clause.txt"
 fi
 
+# The pinned Wine's source and a host build of it, configured only: step 6 makes its tools, step 7 its Unix side
+wine_src="$work/wine-source"
+host_build="$work/wine-host-tools"
+configure_host_wine() {
+  fetch_commit "$WINE_REPO" "$WINE_REV" "$wine_src"
+  mkdir -p "$host_build"
+  [ -f "$host_build/Makefile" ] || (
+    cd "$host_build"
+    "$wine_src/configure" --enable-archs=i386,x86_64 --disable-tests \
+      --without-x --without-freetype --without-wayland --without-gstreamer >/dev/null
+  )
+}
+
 # 6. Patched Wine modules + report.json (cached in wine_cache); build_runner.py names the files it takes
 cached_wine="$wine_cache/wine-build"
 wine_files=$(PYTHONPATH="$root" python3 -c \
@@ -218,19 +231,9 @@ for file in $wine_files; do
 done
 if [ "$wine_cached" = 0 ]; then
   echo "==> Building PS5 Wine modules (Wine ${WINE_REV:0:12})"
-  wine_src="$work/wine-source"
-  fetch_commit "$WINE_REPO" "$WINE_REV" "$wine_src"
-
-  host_build="$work/wine-host-tools"
-  mkdir -p "$host_build"
-  if [ ! -x "$host_build/tools/winebuild/winebuild" ]; then
-    (
-      cd "$host_build"
-      "$wine_src/configure" --enable-archs=i386,x86_64 --disable-tests \
-        --without-x --without-freetype --without-wayland --without-gstreamer >/dev/null
-      make -j"$jobs" tools/winebuild/winebuild tools/widl/widl tools/winegcc/winegcc tools/wrc/wrc tools/wmc/wmc >/dev/null
-    )
-  fi
+  configure_host_wine
+  make -C "$host_build" -j"$jobs" \
+    tools/winebuild/winebuild tools/widl/widl tools/winegcc/winegcc tools/wrc/wrc tools/wmc/wmc >/dev/null
   # wrc and wmc look for locale.nls in their own build tree first; the targets above do not put it
   # there, and without it gdi32 and kernelbase do not build.
   mkdir -p "$host_build/nls"
@@ -266,14 +269,37 @@ if [ "$wine_cached" = 0 ]; then
   echo "$wine_stamp" > "$cached_wine/source.stamp"
 fi
 
-# 7. Clean PS5 console prefix seed (cached in wine_cache)
+# 7. Clean PS5 console prefix seed (cached in wine_cache), made by the release's own Windows modules: for the
+# host they only lack the Unix side, which is built here from the same Wine revision. Ubuntu's Wine is older and
+# writes nothing for 32-bit games without its i386 packages, which often cannot be installed on GitHub's runners.
 cached_prefix="$wine_cache/prefix-seed"
-if [ ! -f "$cached_prefix/system.reg" ] || [ ! -f "$cached_prefix/dosdevices/.pw-symlinks" ]; then
+# The check that step 11 makes: a cached seed that it would refuse is made again
+if ! PYTHONPATH="$root" python3 -c \
+  'import pathlib, sys; from standalone.stage import verify_prefix_seed; verify_prefix_seed(pathlib.Path(sys.argv[1]))' \
+  "$cached_prefix" 2>/dev/null; then
+  echo "==> Building the host side of Wine ${WINE_REV:0:12} for the prefix seed"
+  configure_host_wine
+  # Without fonts, as here, Wine would save stack garbage as the menu height
+  git -C "$wine_src" apply "$pw_src"/wine/patches/0410-*.patch
+  unix_side=$(grep -oE '(^dlls/[^ :]+\.so|include/[^ :]+\.winmd):' "$host_build/Makefile" | tr -d : | sort -u)
+  # shellcheck disable=SC2086
+  make -C "$host_build" -j"$jobs" $unix_side tools/wine/wine server/wineserver \
+    loader/wine loader/wine-preloader loader/wine.inf >/dev/null
+  rm -rf "$work/wine-host"
+  unzip -q "$pw_zip" 'PPSA99995/win/wine/*' -x '*/x86_64-unix/*' -d "$work/wine-host"
+  host_wine="$work/wine-host/PPSA99995/win/wine"
+  mkdir -p "$host_wine"/{bin,lib/wine/x86_64-unix,share/wine/winmd}
+  cp "$host_build"/{tools/wine/wine,server/wineserver} "$host_wine/bin/"
+  cp "$host_build"/dlls/*/*.so "$host_build"/loader/{wine,wine-preloader} "$host_wine/lib/wine/x86_64-unix/"
+  cp "$host_build"/include/*.winmd "$host_wine/share/wine/winmd/"
+  cp "$host_build/loader/wine.inf" "$host_wine/share/wine/"
   echo "==> Initializing clean PS5 console Wine prefix seed"
   rm -rf "$cached_prefix"
   PYTHONPATH="$root" python3 -m standalone.native.build_prefix_seed \
     --release-zip "$pw_zip" \
-    --output "$cached_prefix"
+    --output "$cached_prefix" \
+    --wine "$host_wine/bin/wine" \
+    --wineserver "$host_wine/bin/wineserver"
 fi
 
 # 8. Bundled MIT lapy.elf one-shot helper for PPSA83601
