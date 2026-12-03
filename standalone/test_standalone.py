@@ -699,8 +699,13 @@ class StandaloneTests(unittest.TestCase):
             self.assertIn(f"{name} SHA-256: {sha256(data).hexdigest()}", sources)
         for name in others:
             self.assertEqual((library / name).read_bytes(), b"release")
-        for patch in PATCHED_MODULES:
-            self.assertIn(f"Patch: prospero-win wine/patches/{patch}", sources)
+        # SOURCES.txt says where each patch is: upstream's, or ours in the overlay.
+        self.assertEqual([line for line in sources if line.startswith("Patch: ")], [
+            "Patch: prospero-win wine/patches/0471-xinput-ps5-four-controllers.patch",
+            "Patch: prospero-win wine/patches/0956-gdi32-keep-a-window-s-pixel-format-with-a-native-opengl32.patch",
+            "Patch: prospero-win wine/patches/0957-kernelbase-fall-back-to-the-stored-computer-name.patch",
+            "Patch: standalone/prospero-win-overlay/wine/patches/"
+            "0985-ntdll-take-a-waiter-off-the-queue-before-clearing-its-address.patch"])
 
         # A file the release archive does not have is a wrong path, not a new module.
         (library / "i386-windows/gdi32.dll").unlink()

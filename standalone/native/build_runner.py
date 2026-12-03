@@ -62,6 +62,7 @@ def _pe_modules(*names: str) -> tuple[str, ...]:
 # xinput9_1_0.dll only forwards to xinput1_4.dll. After a change here, raise the version of the
 # wine-cache key in .github/workflows/ci.yml and release.yml.
 WINE_LIBRARY = "win/wine/lib/wine"
+OVERLAY_PATCHES = Path(__file__).resolve().parents[1] / "prospero-win-overlay/wine/patches"
 PATCHED_MODULES = {
     "0471-xinput-ps5-four-controllers.patch": (
         "x86_64-unix/xinput1_3.prx",
@@ -215,7 +216,8 @@ def patched_module_sources(rebuilt: dict[str, tuple[Path, str]]) -> str:
     """The lines of SOURCES.txt that name the patches and the files built with them."""
     lines = []
     for patch, modules in PATCHED_MODULES.items():
-        lines.append(f"Patch: prospero-win wine/patches/{patch}\n")
+        ours = (OVERLAY_PATCHES / patch).is_file()
+        lines.append(f"Patch: {'standalone/prospero-win-overlay/' if ours else 'prospero-win '}wine/patches/{patch}\n")
         lines += [f"{module} SHA-256: {rebuilt[module][1]}\n" for module in modules]
     return "".join(lines)
 
