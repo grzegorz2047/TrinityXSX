@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 00:38:34 +0100
+Subject: [PATCH] D3D12.X: the count of textures to upload is of those in use
+ only
+
+`refresh` returns at once when no texture waits for an upload (`PENDING`) and
+nothing else changed. The count stands for the pending textures of `by_res`, but
+two things raised it for good, and from then on no submit could return early:
+
+- A change of page mappings also counted textures another one lies over.
+  `Table::remove` counts such a texture when it is uncovered, and takes nothing off
+  when it is released first.
+- A render target or UAV without a CPU side, read back and then uncovered, became
+  pending. It is never uploaded, so it never left the count.
+
+What the early return saves is not measured.
+
+Tests: a shadowed texture whose pages change, uncovered or released first; an
+uncovered texture without a CPU side.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 105 +++++++++++++++++---
+ 1 file changed, 93 insertions(+), 12 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index 980f77a0..8ec0f079 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -659,7 +659,8 @@ impl Table {
+                 if e.unmapped {
+                     e.unmapped = false;
+                     to_remap.push(sres);
+-                    if !e.gpu_written {
++                    // (one the CPU does not back is never uploaded, so it would stay pending)
++                    if e.cpu_backed && !e.gpu_written {
+                         e.pending = true;
+                     }
+                 }
+@@ -1189,19 +1190,20 @@ fn recheck_gpu_view_sources() {
+     let mut moved: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
+     let mut again: Vec<usize> = Vec::new();
+     let Table { by_res, shadowed, .. } = t;
++    let mut added = 0;
+     let mut look = |res: usize, e: &mut Entry, active: bool| {
+         let (old, size) = (e.src, e.tex.size() as usize);
+-        if recheck_source(e) {
++        let l = look_again(e, remapped.remove(&res), active);
++        if l.moved {
+             changed = true;
+             if active {
+                 moved.push((res, old, e.src, size, e.pending));
+             }
+         }
+-        if let Some((call, parts)) = remapped.remove(&res) {
+-            if mapping_changed(e, call, parts, active) {
+-                again.push(res);
+-            }
++        if l.again {
++            again.push(res);
+         }
++        added += l.added;
+     };
+     match &names {
+         Some(s) => {
+@@ -1229,6 +1231,7 @@ fn recheck_gpu_view_sources() {
+             t.pending_res.insert(res);
+         }
+     }
++    adjust_pending(added);
+     drop(g);
+     if !again.is_empty() {
+         AGAIN.lock().unwrap().extend(again);
+@@ -1238,6 +1241,27 @@ fn recheck_gpu_view_sources() {
+     }
+ }
+ 
++/// What a look at a texture after a change of mappings found (`look_again`).
++struct Looked {
++    /// its source is another one
++    moved: bool,
++    /// it goes into AGAIN
++    again: bool,
++    /// to the count of textures to upload (`PENDING`)
++    added: isize,
++}
++
++/// `e` after the mappings changed: its source, and `change`, the newest call among its changed pages
++/// with those pages' bytes of it. `PENDING` counts the textures of `by_res` only: a shadowed one (not
++/// `active`) is counted once it is uncovered (`Table::remove`). Counted here as well, it stayed in the
++/// count for good, and no submit could leave the refresh early any more.
++fn look_again(e: &mut Entry, change: Option<(u64, Vec<(usize, usize)>)>, active: bool) -> Looked {
++    let before = e.pending;
++    let moved = recheck_source(e);
++    let again = change.is_some_and(|(call, parts)| mapping_changed(e, call, parts, active));
++    Looked { moved, again, added: isize::from(active && e.pending && !before) }
++}
++
+ /// The queue's page mappings changed `parts` (from, to) of `e` by call `call`. A texture read
+ /// through its pages sends them again with its next upload, as known changes with no comparison
+ /// (a clean pool page newly mapped holds bytes the PC texture never had): true, and it goes into
+@@ -1251,7 +1275,6 @@ fn mapping_changed(e: &mut Entry, call: u64, parts: Vec<(usize, usize)>, active:
+     REREAD.fetch_add(1, Ordering::Relaxed);
+     if !active {
+         e.pending = true;
+-        PENDING.fetch_add(1, Ordering::Relaxed);
+         return false;
+     }
+     texture_upload::stale(&e.known, parts);
+@@ -1272,10 +1295,7 @@ fn recheck_source(e: &mut Entry) -> bool {
+         note_paged(e.va);
+     }
+     (e.src, e.paged) = (src, paged);
+-    if !e.pending {
+-        e.pending = true;
+-        PENDING.fetch_add(1, Ordering::Relaxed);
+-    }
++    e.pending = true;
+     true
+ }
+ 
+@@ -5526,6 +5546,68 @@ pub(super) mod tests {
+         }
+     }
+ 
++    /// A change of the pages of a shadowed texture leaves `PENDING` with the textures of `by_res` to
++    /// upload and no others, whether the texture is uncovered or released under the one over it.
++    #[test]
++    fn a_shadowed_texture_whose_pages_change_is_counted_once_it_is_uncovered() {
++        const VA: usize = 0x7E00_0000_0000;
++        let mut d = [0u8; 0x38];
++        d[0..4].copy_from_slice(&3u32.to_le_bytes());
++        d[0x10..0x18].copy_from_slice(&64u64.to_le_bytes());
++        d[0x18..0x1C].copy_from_slice(&64u32.to_le_bytes());
++        d[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
++        d[0x1E..0x20].copy_from_slice(&1u16.to_le_bytes());
++        d[0x20..0x24].copy_from_slice(&28u32.to_le_bytes());
++        d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
++        d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
++        let tex = Arc::new(xg::Texture::new(&d).unwrap());
++        let entry = |va: usize| Entry { device: 0, committed_bytes: 0, committed_reason: CommittedReason::None, va, src: va, in_gpu_view: false, paged: true, tex: tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false };
++        let change = || Some((1, vec![(0, 4096)]));
++        for uncovered in [true, false] {
++            let (mut t, mut count) = (Table::new(), 0);
++            let due = |t: &Table| t.by_res.values().filter(|e| e.pending).count() as isize;
++            count += t.insert(1, entry(VA)).0;
++            count += t.insert(2, entry(VA + 4096)).0;
++            assert!(t.by_res.contains_key(&2) && t.shadowed.contains_key(&1), "the second lies over the first");
++            let l = look_again(t.shadowed.get_mut(&1).unwrap(), change(), false);
++            assert!(!l.moved && !l.again && t.shadowed[&1].pending, "it goes up whole once it is uncovered");
++            count += l.added;
++            assert_eq!((count, due(&t)), (0, 0));
++            // a second look adds nothing
++            count += look_again(t.shadowed.get_mut(&1).unwrap(), change(), false).added;
++            for res in if uncovered { [2, 1] } else { [1, 2] } {
++                count += t.remove(res).1;
++                assert_eq!((count, due(&t)), (isize::from(uncovered && res == 2), isize::from(uncovered && res == 2)));
++            }
++        }
++    }
++
++    /// A render target or UAV without a CPU side is never uploaded: uncovered after a read-back it
++    /// gets its tiles again, but no place in `PENDING`, which it would never leave.
++    #[test]
++    fn an_uncovered_texture_without_a_cpu_side_is_not_pending() {
++        const VA: usize = 0x7E10_0000_0000;
++        let mut d = [0u8; 0x38];
++        d[0..4].copy_from_slice(&3u32.to_le_bytes());
++        d[0x10..0x18].copy_from_slice(&64u64.to_le_bytes());
++        d[0x18..0x1C].copy_from_slice(&64u32.to_le_bytes());
++        d[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
++        d[0x1E..0x20].copy_from_slice(&1u16.to_le_bytes());
++        d[0x20..0x24].copy_from_slice(&28u32.to_le_bytes());
++        d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
++        d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
++        let tex = Arc::new(xg::Texture::new(&d).unwrap());
++        let entry = |va: usize, cpu_backed: bool| Entry { device: 0, committed_bytes: 0, committed_reason: CommittedReason::None, va, src: va, in_gpu_view: false, paged: false, tex: tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed, placed: true, unmapped: false, generation: 0, known: Default::default(), target: false };
++        for cpu_backed in [true, false] {
++            let mut t = Table::new();
++            assert_eq!(t.insert(1, entry(VA, cpu_backed)), (0, vec![]));
++            assert_eq!(t.insert(2, entry(VA + 4096, true)), (0, vec![1]));
++            let (_, count, remap, _) = t.remove(2);
++            assert_eq!((count, remap), (isize::from(cpu_backed), vec![1]));
++            assert_eq!((t.by_res[&1].pending, t.pending_res.contains(&1)), (cpu_backed, cpu_backed));
++        }
++    }
++
+     /// A physical page mapped into a GPU view but not used yet (reserved until its first
+     /// access, `kernelx::lazy`) is that address's own source, not the CPU view behind it.
+     /// (Test by Kalmarv, review of PR #283.)
+@@ -5563,7 +5645,6 @@ pub(super) mod tests {
+             assert!(recheck_source(&mut e));
+             assert_eq!(e.src, at);
+             assert!(e.pending);
+-            PENDING.fetch_sub(1, Ordering::Relaxed);
+             let before = mirror_source(at);
+             (at as *mut u32).write_volatile(7); // its first use commits it
+             let after = mirror_source(at);

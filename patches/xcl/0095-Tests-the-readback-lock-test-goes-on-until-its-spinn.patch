@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:50:03 +0100
+Subject: [PATCH] Tests: the readback lock test goes on until its spinner has
+ spun
+
+state_lock_latency_stays_unblocked_under_readback_spin_contention asks for 5 turns
+of the spinner during 50 looks at the lock. On a busy PC the spinner got to 2 and
+the test failed, with the lock free as it should be. It now looks on until there
+were 5 turns, for 10 s at most. The limits on the lock's wait are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/sparse.rs | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index 9ce6589a..488dfccf 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -14882,18 +14882,20 @@ mod tests {
+             let state_c = Arc::clone(&iso.state);
+             let rb_c = Arc::clone(&iso.rb);
+             let stop_c = Arc::clone(&stop);
++            let spins = Arc::new(AtomicU64::new(0));
++            let spins_c = Arc::clone(&spins);
+             let spinner = std::thread::spawn(move || {
+-                let mut spins = 0u32;
+                 while !stop_c.load(Ordering::Acquire) {
+                     assert!(settle_readbacks_with(&state_c, &rb_c, Drain::TitleDone, 2000, None));
+-                    spins += 1;
++                    spins_c.fetch_add(1, Ordering::Release);
+                 }
+-                spins
+             });
+ 
+             std::thread::sleep(std::time::Duration::from_millis(5));
+             let mut waits_us = Vec::with_capacity(50);
+-            for _ in 0..50 {
++            // (on a busy PC the spinner gives its turn away and needs longer than 50 looks)
++            let begun = std::time::Instant::now();
++            while waits_us.len() < 50 || (spins.load(Ordering::Acquire) < 5 && begun.elapsed().as_secs() < 10) {
+                 let t0 = std::time::Instant::now();
+                 let g = iso.state.lock().unwrap();
+                 waits_us.push(t0.elapsed().as_micros() as u64);
+@@ -14902,7 +14904,8 @@ mod tests {
+             }
+             stop.store(true, Ordering::Release);
+             done_f.Signal(1).expect("signal done");
+-            let spins = spinner.join().unwrap();
++            spinner.join().unwrap();
++            let spins = spins.load(Ordering::Acquire);
+             assert!(settle_readbacks_with(&iso.state, &iso.rb, Drain::TitleDone, 2000, None));
+ 
+             waits_us.sort_unstable();

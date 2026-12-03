@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 06:23:08 +0100
+Subject: [PATCH] D3D12.X: buffers being reclaimed are never out of sight
+
+`reclaim_fenced` took the completed batches off the submitted ones, gave that lock
+back, and put their two-pass buffers into `FREE_RES` after it. A thread that looked
+in between found them in neither: it made a new buffer, or at the cap was told there
+is nothing to wait for and skipped the draw. The buffers now go into `FREE_RES`
+before the lock and the count of submitted bytes are given back. Those that go for
+them are still dropped outside the lock.
+
+Seen once in 30 runs of the whole suite as a failure of
+resubmitted_list_waits_for_all_queue_fences, when a test on another thread reclaimed
+its batch. The new test stops the other thread at that place: 5 of 5 runs fail
+without the change, none of 10 with it. `bind::tests`: 30 of 30 runs clean.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/bind.rs | 78 ++++++++++++++++++++++++-------
+ 1 file changed, 60 insertions(+), 18 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index 3e686b1b..f56d33fc 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -458,21 +458,25 @@ fn hold_res_until_reset(allocator: usize, mut bufs: Vec<TwoPassBuf>) {
+ }
+ 
+ fn put_free_bufs(bufs: Vec<TwoPassBuf>) {
++    drop(add_free_bufs(bufs));
++}
++
++/// `bufs` into `FREE_RES`: those that go for them, for the caller to drop outside its locks.
++fn add_free_bufs(bufs: Vec<TwoPassBuf>) -> Vec<TwoPassBuf> {
+     if bufs.is_empty() {
+-        return;
++        return Vec::new();
+     }
++    #[cfg(test)]
++    tests::BEFORE_FREE.with_borrow(|f| if let Some(f) = f { f() });
+     let free_cap = two_pass_cap().min(FREE_RES_CAP);
+-    let gone = {
+-        let mut free = FREE_RES.lock().unwrap();
+-        free.cap = free_cap;
+-        let now = std::time::Instant::now();
+-        let mut gone = free.take_idle(now, FREE_RES_IDLE);
+-        for b in bufs {
+-            gone.extend(free.put(now, b.bytes, b.dev, b));
+-        }
+-        gone
+-    };
+-    drop(gone);
++    let mut free = FREE_RES.lock().unwrap();
++    free.cap = free_cap;
++    let now = std::time::Instant::now();
++    let mut gone = free.take_idle(now, FREE_RES_IDLE);
++    for b in bufs {
++        gone.extend(free.put(now, b.bytes, b.dev, b));
++    }
++    gone
+ }
+ 
+ const FENCE_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(10);
+@@ -684,7 +688,7 @@ fn reclaim_fenced() -> u64 {
+     }
+     let mut reclaimed_bufs = Vec::new();
+     let mut reclaimed = 0u64;
+-    {
++    let gone = {
+         let mut fenced = FENCED_RES.lock().unwrap();
+         let mut i = 0;
+         while i < fenced.len() {
+@@ -697,15 +701,17 @@ fn reclaim_fenced() -> u64 {
+                 i += 1;
+             }
+         }
++        // (before the lock goes and the bytes are taken off: a thread that finds the batch gone
++        // from here finds its buffers free)
++        let gone = add_free_bufs(reclaimed_bufs);
+         if reclaimed > 0 {
++            RECLAIMS.fetch_add(1, Ordering::Release);
+             FENCED_BYTES.fetch_sub(reclaimed, Ordering::Release);
+             WAIT_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
+         }
+-    }
+-    put_free_bufs(reclaimed_bufs);
+-    if reclaimed > 0 {
+-        RECLAIMS.fetch_add(1, Ordering::Release);
+-    }
++        gone
++    };
++    drop(gone);
+     reclaimed
+ }
+ 
+@@ -9567,6 +9573,42 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
+         assert_eq!(ready, Some(rec_raw));
+     }
+ 
++    thread_local! {
++        /// Runs on this thread before it puts buffers into `FREE_RES`.
++        pub(super) static BEFORE_FREE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
++    }
++
++    /// Buffers on their way from the submitted ones to the free ones on one thread are not lost to
++    /// another that looks meanwhile: before, it found them in neither and made a new one.
++    #[test]
++    fn buffers_another_thread_is_reclaiming_are_found() {
++        let _warp_guard = lock_warp_tests();
++        let Some(dev) = warp_device_for_test() else { return };
++        let key = dev.as_raw() as usize;
++        while FREE_RES.lock().unwrap().take(key, 0, u64::MAX).is_some() {}
++        let (fence, value) = make_test_fence(0);
++        let buf = unsafe { TwoPassBuf::make(&dev, RECORD_MIN, "record buffer") }.unwrap();
++        let raw = buf.res.as_raw() as usize;
++        retire_recording_res(0, vec![buf], vec![(1, fence, 1)], false);
++        let (reached_tx, reached) = std::sync::mpsc::channel();
++        let got = std::thread::scope(|s| {
++            s.spawn(|| {
++                BEFORE_FREE.set(Some(Box::new(move || {
++                    let _ = reached_tx.send(());
++                    std::thread::sleep(std::time::Duration::from_millis(100));
++                })));
++                value.store(1, Ordering::Release);
++                reclaim_fenced();
++                BEFORE_FREE.set(None);
++            });
++            // (an error: a third thread took the batch first, then it is free just as well)
++            let _ = reached.recv_timeout(std::time::Duration::from_secs(10));
++            take_free(key, RECORD_MIN, u64::MAX).map(|b| b.res.as_raw() as usize)
++        });
++        while FREE_RES.lock().unwrap().take(key, 0, u64::MAX).is_some() {}
++        assert_eq!(got, Some(raw));
++    }
++
+     #[test]
+     fn empty_allocator_release_trims_idle_two_pass_buffers() {
+         let _warp_guard = lock_warp_tests();
