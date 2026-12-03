@@ -19,6 +19,9 @@ for a page, XCL's ballast is freed for it, and then the process ends and says
 so, as for a lazy page of the title's. A heap whose slots find no place in unified
 memory is refused: its PC heap has none of the descriptors any more.
 
+A copy past a heap's end stops there. A look at a slot that waited for room in
+the shared heap starts again when another heap has taken the address meanwhile.
+
 Heaps outside the shared heap and sampler heaps are made as before.
 
 Test: a_view_heap_has_its_own_descriptors_a_page_at_a_time.
@@ -26,14 +29,14 @@ Test: a_view_heap_has_its_own_descriptors_a_page_at_a_time.
 Assisted-by: Claude Code (Claude Opus 5.5)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- crates/xcl/src/hle/d3d12x/console_heap.rs     | 137 ++++++++++++----
- crates/xcl/src/hle/d3d12x/console_heap/own.rs | 151 ++++++++++++++++++
- crates/xcl/src/hle/d3d12x/real.rs             | 126 ++++++++++++++-
- 3 files changed, 380 insertions(+), 34 deletions(-)
+ crates/xcl/src/hle/d3d12x/console_heap.rs     | 153 ++++++++++++++----
+ crates/xcl/src/hle/d3d12x/console_heap/own.rs | 151 +++++++++++++++++
+ crates/xcl/src/hle/d3d12x/real.rs             | 136 +++++++++++++++-
+ 3 files changed, 406 insertions(+), 34 deletions(-)
  create mode 100644 crates/xcl/src/hle/d3d12x/console_heap/own.rs
 
 diff --git a/crates/xcl/src/hle/d3d12x/console_heap.rs b/crates/xcl/src/hle/d3d12x/console_heap.rs
-index 47953923..a45c11f0 100644
+index 47953923..5ae5d75f 100644
 --- a/crates/xcl/src/hle/d3d12x/console_heap.rs
 +++ b/crates/xcl/src/hle/d3d12x/console_heap.rs
 @@ -15,9 +15,10 @@
@@ -220,14 +223,18 @@ index 47953923..a45c11f0 100644
      let k = ((cpu - heaps[idx].shadow as u64) / heaps[idx].slot_bytes() as u64) as u32;
      if heaps[idx].sampler {
          let h = &mut heaps[idx];
-@@ -1166,7 +1231,13 @@ pub fn slot(cpu: u64) -> Option<Slot> {
+@@ -1163,10 +1228,17 @@ pub fn slot(cpu: u64) -> Option<Slot> {
+         // `drain_global_retired_with`): observing `GLOBAL_RETIRED == false` guarantees the
+         // preceding `GLOBAL_DRAIN_SEQ` increment is visible.
+         if GLOBAL_RETIRED.load(Acquire) {
++            let generation = heaps[idx].generation;
              drop(heaps);
              let drained = drain_global_retired_since(drain_seq);
              heaps = HEAPS.lock().unwrap();
 -            let h = heaps.iter_mut().find(|h| cpu >= h.shadow as u64 && cpu < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
 +            let i = find(&heaps)?;
-+            // (another heap may be there now, with no page of its own yet)
-+            if !heaps[i].want_own(k) {
++            // (another heap is there now: `k` is not its slot, and it may be a sampler heap)
++            if heaps[i].generation != generation {
 +                drop(heaps);
 +                return slot(cpu);
 +            }
@@ -235,7 +242,7 @@ index 47953923..a45c11f0 100644
              let page = if drained || GLOBAL_DRAIN_SEQ.load(Acquire) != drain_seq { page_of(h, k) } else { None };
              return Some(finish_view_slot(h, k, page));
          }
-@@ -1196,10 +1267,10 @@ pub unsafe fn publish(s: &Slot, uav: bool, res: usize) {
+@@ -1196,10 +1268,10 @@ pub unsafe fn publish(s: &Slot, uav: bool, res: usize) {
                  && s.at == h.shadow + (s.k * h.slot_bytes()) as usize
          })?;
          let raw = h.obj as *mut std::ffi::c_void;
@@ -248,7 +255,7 @@ index 47953923..a45c11f0 100644
                  return None;
              }
              let idx = first + s.k % SAMPLER_PAGE_SLOTS;
-@@ -1214,7 +1285,7 @@ pub unsafe fn publish(s: &Slot, uav: bool, res: usize) {
+@@ -1214,7 +1286,7 @@ pub unsafe fn publish(s: &Slot, uav: bool, res: usize) {
          } else {
              let first = *h.pages.get((s.k / PAGE_SLOTS) as usize)?;
              let src = if uav { s.pc_uav } else { s.pc_srv };
@@ -257,7 +264,7 @@ index 47953923..a45c11f0 100644
              if first == UNMAPPED || expected_src != src {
                  return None;
              }
-@@ -1287,11 +1358,12 @@ pub unsafe fn publish_range(first: &Slot, n: u32, names: &[(usize, usize)]) {
+@@ -1287,11 +1359,12 @@ pub unsafe fn publish_range(first: &Slot, n: u32, names: &[(usize, usize)]) {
                  && first.at == h.shadow + (first.k * h.slot_bytes()) as usize
          })?;
          let mul = if h.sampler { 1u32 } else { 2u32 };
@@ -272,7 +279,7 @@ index 47953923..a45c11f0 100644
          let page_slots = if h.sampler { SAMPLER_PAGE_SLOTS } else { PAGE_SLOTS };
          let limit = n.min(first.remaining).min(h.n - first.k);
          let mut runs = Vec::with_capacity(limit.div_ceil(page_slots) as usize);
-@@ -1300,9 +1372,14 @@ pub unsafe fn publish_range(first: &Slot, n: u32, names: &[(usize, usize)]) {
+@@ -1300,9 +1373,14 @@ pub unsafe fn publish_range(first: &Slot, n: u32, names: &[(usize, usize)]) {
              let k = first.k + done;
              let run = (page_slots - k % page_slots).min(limit - done);
              let (page, k0) = if h.sampler { sampler_page_of(h, k)? } else { page_of(h, k)? };
@@ -288,7 +295,7 @@ index 47953923..a45c11f0 100644
          if h.sampler {
              let mut globals = GLOBAL_SAMPLER.lock().unwrap();
              let global = globals.as_mut()?;
-@@ -1841,7 +1918,7 @@ mod tests {
+@@ -1841,7 +1919,7 @@ mod tests {
              HEAPS.lock().unwrap().push(Heap {
                  generation: 70, obj: &mut source_heap as *mut Object as usize, shadow: 0x5000,
                  n: 4, pc_cpu: 0x30_0000, pc_gpu: 0, inc: 32, sampler: false,
@@ -297,7 +304,7 @@ index 47953923..a45c11f0 100644
              });
              let lease = lease_view_slot(70, 2, 0x30_0080, 0x10_0880, 68).expect("exact slot");
              assert_eq!((source_heap.refs.load(Ordering::Relaxed), global_heap.refs.load(Ordering::Relaxed), device.refs.load(Ordering::Relaxed)), (2, 2, 2));
-@@ -1864,7 +1941,7 @@ mod tests {
+@@ -1864,7 +1942,7 @@ mod tests {
              HEAPS.lock().unwrap().push(Heap {
                  generation: 72, obj: &mut source_heap as *mut Object as usize, shadow: 0x6000,
                  n: 1, pc_cpu: 0x50_0000, pc_gpu: 0, inc: 32, sampler: false,
@@ -306,7 +313,7 @@ index 47953923..a45c11f0 100644
              });
              RELEASE_REENTERED.store(false, Ordering::Relaxed);
              assert!(lease_view_slot(72, 0, 0x50_0000, 0, 0).is_none(), "GetDevice fails");
-@@ -2403,8 +2480,8 @@ mod tests {
+@@ -2403,8 +2481,8 @@ mod tests {
                  assert_eq!(GLOBAL_SAMPLER.lock().unwrap().as_ref().unwrap().free, vec![(1, 8)]);
              } else {
                  let mut heaps = HEAPS.lock().unwrap();
@@ -317,7 +324,7 @@ index 47953923..a45c11f0 100644
                  drop(heaps);
                  assert!(!in_global(0xC100) && in_global_sampler(0xC100));
                  assert!(in_global(0xC101) && !in_global_sampler(0xC101));
-@@ -2664,7 +2741,7 @@ mod tests {
+@@ -2664,7 +2742,7 @@ mod tests {
                  inc: 32,
                  sampler: false,
                  pages: vec![UNMAPPED],
@@ -326,7 +333,29 @@ index 47953923..a45c11f0 100644
                  memory: Memory::Uma,
                  generation: NEXT_HEAP_GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
              });
-@@ -2792,9 +2869,9 @@ mod tests {
+@@ -2717,6 +2795,21 @@ mod tests {
+         assert!(drained2 && fallback_drained, "drain_global_retired_since must wait for and observe in-flight merge");
+         assert_eq!(reserve_global(range), Some(base));
+ 
++        // Another heap takes the address while `slot` waits for the drain, with the shared heap full.
++        let heap = |shadow, n, generation| Heap { obj: 0xE200, shadow, n, pc_cpu: 0x60_0000, pc_gpu: 0, inc: 32, sampler: false, pages: vec![UNMAPPED], own: Vec::new(), visible: true, memory: Memory::Uma, generation };
++        let cpu = 0x50_0000 + 200 * SLOT as u64;
++        let mut heaps = HEAPS.lock().unwrap();
++        *heaps = vec![heap(0x50_0000, PAGE_SLOTS, 901)];
++        let looker = std::thread::spawn(move || slot(cpu).map(|s| (s.generation, s.k, s.remaining)));
++        std::thread::sleep(std::time::Duration::from_millis(80)); // (it is past its first drain, at HEAPS)
++        let drain = GLOBAL_DRAIN.lock().unwrap();
++        GLOBAL_RETIRED.store(true, Release);
++        drop(heaps);
++        std::thread::sleep(std::time::Duration::from_millis(80)); // (it found no place and waits for the drain)
++        *HEAPS.lock().unwrap() = vec![heap(cpu as usize - 2 * SLOT as usize, 4, 902)];
++        drop(drain);
++        assert_eq!(looker.join().unwrap(), Some((902, 2, 2)), "the slot of the heap that is there now");
++
+         HEAPS.lock().unwrap().clear();
+         *GLOBAL.lock().unwrap() = None;
+     }
+@@ -2792,9 +2885,9 @@ mod tests {
              });
              {
                  let mut heaps = HEAPS.lock().unwrap();
@@ -339,7 +368,7 @@ index 47953923..a45c11f0 100644
              }
              let v1 = slot(view4.as_ptr() as u64 + SLOT as u64).unwrap();
              publish_range(&v1, 10, &[]);
-@@ -2881,7 +2958,7 @@ mod tests {
+@@ -2881,7 +2974,7 @@ mod tests {
              });
              HEAPS.lock().unwrap().push(Heap {
                  generation: 77, obj: &mut source_heap as *mut Object as usize, shadow: shadow.as_ptr() as usize,
@@ -348,7 +377,7 @@ index 47953923..a45c11f0 100644
              });
              let stale = slot(shadow.as_ptr() as u64).unwrap();
              let worker = std::thread::spawn(move || publish(&stale, false, 0));
-@@ -2944,7 +3021,7 @@ mod trinityxsx_tests {
+@@ -2944,7 +3037,7 @@ mod trinityxsx_tests {
                  inc,
                  sampler,
                  pages,
@@ -515,7 +544,7 @@ index 00000000..00e351b1
 +    PAGES.lock().unwrap().as_ref().map_or((0, 0), |p| (p.chunks.len() * CHUNK_PAGES as usize - p.ready.len() - p.used.len(), p.chunks.len()))
 +}
 diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
-index 8a1d667e..979fc466 100644
+index 8a1d667e..9b303546 100644
 --- a/crates/xcl/src/hle/d3d12x/real.rs
 +++ b/crates/xcl/src/hle/d3d12x/real.rs
 @@ -1883,7 +1883,13 @@ unsafe extern "system" fn dev_create_descriptor_heap_x(this: *mut c_void, desc:
@@ -549,15 +578,16 @@ index 8a1d667e..979fc466 100644
          }
      }
      hr
-@@ -3071,13 +3083,30 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty:
+@@ -3071,13 +3083,31 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty:
      if d0.sampler != s0.sampler {
          return false;
      }
 -    let _tracked_write_lock = (!d0.sampler).then(super::vram::lock_tracked_srv_write).flatten();
      let step = if d0.sampler { SAMPLER_SLOT } else { SLOT } as u64;
++    // (slots past a heap's end are left out: what lies there may be another heap's)
++    let n = n.min(d0.remaining).min(s0.remaining);
 +    // Where the slots' own descriptors lie one after the other: a run ends with a page of either
-+    // view heap. Found before the write gate, as a page may have to be made. Slots past a heap's end
-+    // are left out everywhere below.
++    // view heap. Found before the write gate, as a page may have to be made.
 +    let mut runs = vec![(d0, s0, n)];
 +    if !d0.sampler {
 +        let (mut done, mut at) = (0, Some((d0, s0)));
@@ -582,7 +612,7 @@ index 8a1d667e..979fc466 100644
      super::console_heap::publish_range(&d0, n, &names);
      let mut tracked_copies = (!d0.sampler && super::vram::srv_tracking_enabled()).then(Vec::new);
      for k in 0..n as u64 {
-@@ -13612,6 +13641,95 @@ mod descriptor_heap_tests {
+@@ -13612,6 +13642,104 @@ mod descriptor_heap_tests {
          }
      }
  
@@ -667,6 +697,15 @@ index 8a1d667e..979fc466 100644
 +                assert!(!views.contains(&bytes(s.pc_srv)) && !views.contains(&bytes(t.pc_srv)), "page {p} shows a view of the released heap");
 +            }
 +            assert_eq!(own_counts().0, 22);
++            // a copy past a heap's end stops there
++            let d = [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32, 10, D3D12_DESCRIPTOR_HEAP_FLAG_NONE.0 as u32, 0];
++            let mut p = std::ptr::null_mut();
++            assert!(dev_create_descriptor_heap_x(dev.as_raw(), &d, riid, &mut p) >= 0);
++            let small = ID3D12DescriptorHeap::from_raw(p);
++            let last = slot(at(&small, 9)).unwrap().pc_srv;
++            let past = bytes(last + 2 * inc as u64);
++            dev_copy_descriptors_simple_x(dev.as_raw(), 4, at(&small, 8), at(&b, to), XBOX_EXTRA_CBV_SRV_UAV);
++            assert_eq!((bytes(last), bytes(last + 2 * inc as u64)), (views[1].clone(), past));
 +            // slots for which there is no place: no heap, not one whose views would go past the PC heap's end
 +            let d = [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32, 1 << 27, D3D12_DESCRIPTOR_HEAP_FLAG_NONE.0 as u32, 0];
 +            let mut p = std::ptr::null_mut();
