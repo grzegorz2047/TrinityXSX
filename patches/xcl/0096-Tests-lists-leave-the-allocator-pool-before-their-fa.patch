@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:50:03 +0100
+Subject: [PATCH] Tests: lists leave the allocator pool before their fake
+ allocators
+
+Two tests of `list_x` and one of `bind` gave the allocator pool numbers as
+allocators (0x333) and forgot these while a list still recorded on them. The pool
+then keeps such an allocator and releases it when the list goes. The lists were on
+the tests' stacks: when a list of a later test had the same address and went, the
+pool called Release on 0x333 (access violation, the whole run ends). Seen twice in
+real::list_release_tests::a_new_list_at_a_released_lists_address_keeps_its_state.
+
+With a second list made at the address at the end of the first test, 3 of 3 runs
+end reading address 0x333; with the list forgotten first, none of 3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/alloc_pool.rs | 12 ++++++++++++
+ crates/xcl/src/hle/d3d12x/bind.rs       |  1 +
+ crates/xcl/src/hle/d3d12x/list_x.rs     |  4 ++++
+ 3 files changed, 17 insertions(+)
+
+diff --git a/crates/xcl/src/hle/d3d12x/alloc_pool.rs b/crates/xcl/src/hle/d3d12x/alloc_pool.rs
+index bbb56bdc..688b477c 100644
+--- a/crates/xcl/src/hle/d3d12x/alloc_pool.rs
++++ b/crates/xcl/src/hle/d3d12x/alloc_pool.rs
+@@ -989,6 +989,18 @@ pub(super) fn stand_in_for_test(alloc: usize, pc: usize) {
+     STATE.lock().unwrap().get_or_insert_with(State::default).cur.insert(alloc, pc);
+ }
+ 
++/// Take away an allocator of a test that is no COM object and that `list` still records on: left
++/// here, it would be released once a list of another test at `list`'s address goes.
++#[cfg(test)]
++pub(super) fn remove_busy_for_test(list: usize, raw: usize) {
++    let mut g = STATE.lock().unwrap();
++    let s = g.as_mut().unwrap();
++    assert_eq!(s.of_list.remove(&list), Some(raw));
++    let gone = s.backings.remove(&raw);
++    drop(g);
++    assert!(gone.is_some_and(|b| b.retire_when_free), "the allocator waits for its list");
++}
++
+ /// The PC allocator the title's allocator `alloc` stands for now.
+ pub fn current(alloc: usize) -> usize {
+     if !enabled() {
+diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index 373f6201..3e686b1b 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -8224,6 +8224,7 @@ void main(uint t : SV_GroupIndex) {
+         // (before the assertions: nothing of this test stays)
+         let left = ALLOC_RES.lock().unwrap().as_mut().and_then(|m| m.remove(&busy));
+         drop(left);
++        super::super::alloc_pool::remove_busy_for_test(recording, busy);
+         assert!(held_done.is_empty(), "the released allocator's buffers do not wait for a Reset that never comes");
+         assert_eq!(freed, vec![a_raw], "they are kept for reuse");
+         assert_eq!(held_busy, vec![b_raw], "a list still records on the other: its buffers stay");
+diff --git a/crates/xcl/src/hle/d3d12x/list_x.rs b/crates/xcl/src/hle/d3d12x/list_x.rs
+index 04f1cdf0..55cc3c47 100644
+--- a/crates/xcl/src/hle/d3d12x/list_x.rs
++++ b/crates/xcl/src/hle/d3d12x/list_x.rs
+@@ -8255,6 +8255,9 @@ mod tests {
+ 
+         LISTS.lock().unwrap().as_mut().unwrap().remove(&key);
+         super::super::bind::remove_state_for_test(list);
++        // (the list first: an allocator it still records on would be released as a COM object once
++        // a list of another test at this address goes)
++        super::super::alloc_pool::forget_list(key);
+         unsafe {
+             super::super::alloc_pool::forget(0x111);
+             super::super::alloc_pool::forget(0x333);
+@@ -8296,6 +8299,7 @@ mod tests {
+         LISTS.lock().unwrap().as_mut().unwrap().remove(&key);
+         super::super::bind::remove_state_for_test(list);
+         super::super::alloc_pool::stand_in_for_test(title, title);
++        super::super::alloc_pool::forget_list(key); // (before its allocators, which are no COM objects)
+         unsafe {
+             super::super::alloc_pool::forget(title);
+             super::super::alloc_pool::forget(pc);
