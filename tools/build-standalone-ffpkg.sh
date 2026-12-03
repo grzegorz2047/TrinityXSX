@@ -203,10 +203,21 @@ if [ ! -f "$runtime_stage/opus.dll" ]; then
   cp "$cached_opus_lic" "$runtime_stage/licenses/opus-BSD-3-Clause.txt"
 fi
 
-# 6. Patched wineserver.prx + ntdll.prx + win32u.prx + report.json (cached in wine_cache)
+# 6. Patched Wine modules + report.json (cached in wine_cache); build_runner.py names the files it takes
 cached_wine="$wine_cache/wine-build"
-if [ ! -f "$cached_wine/prx/sce_module/wineserver.prx" ] || [ ! -f "$cached_wine/prx/sce_module/ntdll.prx" ] || [ ! -f "$cached_wine/prx/sce_module/win32u.prx" ] || [ ! -f "$cached_wine/report.json" ]; then
-  echo "==> Building PS5 wineserver.prx, ntdll.prx & win32u.prx (Wine ${WINE_REV:0:12})"
+wine_files=$(PYTHONPATH="$root" python3 -c \
+  'from standalone.native.build_runner import WINE_BUILD_FILES; print(*WINE_BUILD_FILES, sep="\n")')
+# The cache is only good for the sources it was built from; the same file names do not show that.
+wine_stamp=$(PYTHONPATH="$root" python3 -c \
+  'import pathlib, sys; from standalone.native.build_runner import wine_build_stamp; print(wine_build_stamp(pathlib.Path(sys.argv[1])))' \
+  "$pw_src")
+wine_cached=1
+[ "$(cat "$cached_wine/source.stamp" 2>/dev/null)" = "$wine_stamp" ] || wine_cached=0
+for file in $wine_files; do
+  [ -f "$cached_wine/$file" ] || wine_cached=0
+done
+if [ "$wine_cached" = 0 ]; then
+  echo "==> Building PS5 Wine modules (Wine ${WINE_REV:0:12})"
   wine_src="$work/wine-source"
   fetch_commit "$WINE_REPO" "$WINE_REV" "$wine_src"
 
@@ -220,6 +231,10 @@ if [ ! -f "$cached_wine/prx/sce_module/wineserver.prx" ] || [ ! -f "$cached_wine
       make -j"$jobs" tools/winebuild/winebuild tools/widl/widl tools/winegcc/winegcc tools/wrc/wrc tools/wmc/wmc >/dev/null
     )
   fi
+  # wrc and wmc look for locale.nls in their own build tree first; the targets above do not put it
+  # there, and without it gdi32 and kernelbase do not build.
+  mkdir -p "$host_build/nls"
+  cp "$wine_src/nls/locale.nls" "$host_build/nls/locale.nls"
 
   wine_ps5_work="$work/wine-ps5"
   rm -rf "$wine_ps5_work"
@@ -243,11 +258,12 @@ if [ ! -f "$cached_wine/prx/sce_module/wineserver.prx" ] || [ ! -f "$cached_wine
     --jobs "$jobs"
 
   rm -rf "$cached_wine"
-  mkdir -p "$cached_wine/prx/sce_module"
-  cp "$wine_ps5_work/prx/sce_module/wineserver.prx" "$cached_wine/prx/sce_module/wineserver.prx"
-  cp "$wine_ps5_work/prx/sce_module/ntdll.prx" "$cached_wine/prx/sce_module/ntdll.prx"
-  cp "$wine_ps5_work/prx/sce_module/win32u.prx" "$cached_wine/prx/sce_module/win32u.prx"
-  cp "$wine_ps5_work/report.json" "$cached_wine/report.json"
+  for file in $wine_files; do
+    mkdir -p "$(dirname "$cached_wine/$file")"
+    cp "$wine_ps5_work/$file" "$cached_wine/$file"
+  done
+  # Last, so that an interrupted copy is not taken for a finished one
+  echo "$wine_stamp" > "$cached_wine/source.stamp"
 fi
 
 # 7. Clean PS5 console prefix seed (cached in wine_cache)

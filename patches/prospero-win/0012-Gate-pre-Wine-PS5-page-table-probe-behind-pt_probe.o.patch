@@ -1,5 +1,5 @@
-From 20e45569ecc958ea6e311ddc707e1680280db638 Mon Sep 17 00:00:00 2001
-From: Grzegorz <grzegorz2047@gmail.com>
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 09:01:33 +0100
 Subject: [PATCH] Gate pre-Wine PS5 page-table probe behind pt_probe.on and log
  post-munmap stats
@@ -10,7 +10,7 @@ Keep normal startup free of direct-memory probe overhead by running probe_gpu_on
  1 file changed, 119 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index fa4c16b..098415a 100644
+index 3e95c3c..5cccad3 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -298,6 +298,13 @@ int sceKernelGetModuleInfo(int32_t handle, void *info);
@@ -145,7 +145,7 @@ index fa4c16b..098415a 100644
  /* How many hardware page tables the process's mappings take, estimated from
   * the mappings (pw_page_tables.h): every 2 MiB block mapped other than as one
   * aligned direct-memory superpage takes one, on the CPU and, with GPU access,
-@@ -2202,6 +2320,7 @@ int main(int argc, char **argv)
+@@ -2215,6 +2333,7 @@ int main(int argc, char **argv)
      status = pw_diagnostics_open(library_root, PW_BUILD_ID,
                                   launch.app ? launch.app->id : "launcher", launch.cycle);
      trinityxsx_startup("library-ready", status, launch.mode);
@@ -153,6 +153,3 @@ index fa4c16b..098415a 100644
      PS5LOG_LOG("PW_WINE64 args argc=%d mode=%s profile=%s cycle=%u refused=%u", argc,
                 launch.mode == PW_WINE_LAUNCH_GAME ? "game" : "launcher",
                 launch.app ? launch.app->id : "-", (unsigned)launch.cycle, launch.refused);
--- 
-2.48.1.windows.1
-

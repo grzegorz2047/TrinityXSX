@@ -202,16 +202,36 @@ def git_ls_remote_head(repo_url: str, ref: str = "HEAD") -> str:
     return out.splitlines()[0].split()[0]
 
 
-def patch_subject(patch_path: Path) -> str:
-    """Extract a readable commit subject from a patch file or its filename."""
-    for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines()[:30]:
-        if line.startswith("Subject:"):
-            subj = line[len("Subject:"):].strip()
-            subj = re.sub(r"^\[PATCH[^\]]*\]\s*", "", subj)
-            if subj:
-                return subj
-    stem = re.sub(r"^\d+-", "", patch_path.stem)
-    return stem.replace("-", " ") or patch_path.name
+def read_patch_commit(patch_path: Path) -> tuple[str, dict[str, str]]:
+    """Read a patch file's commit message, and its author and date as `GIT_AUTHOR_*` variables.
+
+    What the mail header lacks is left out of the variables; a patch without a
+    subject gets one from its filename.
+    """
+    with TemporaryDirectory(prefix="mailinfo-") as tmp:
+        body_path = Path(tmp) / "body"
+        # -b keeps `[tags]` other than [PATCH] in the subject.
+        info = subprocess.run(
+            ["git", "mailinfo", "-b", "-u", "--no-scissors", str(body_path), str(Path(tmp) / "diff")],
+            input=patch_path.read_bytes().replace(b"\r\n", b"\n"),
+            capture_output=True, check=True, env=git_env(),
+        ).stdout.decode("utf-8", errors="replace")
+        body = body_path.read_bytes().decode("utf-8", errors="replace").strip("\n")
+
+    header: dict[str, str] = {}
+    for line in info.splitlines():
+        key, sep, value = line.partition(": ")
+        if sep and value.strip():
+            header[key] = value.strip()
+
+    subject = header.get("Subject") or re.sub(r"^\d+-", "", patch_path.stem).replace("-", " ") or patch_path.name
+    author: dict[str, str] = {}
+    if "Author" in header and "Email" in header:
+        author["GIT_AUTHOR_NAME"] = header["Author"]
+        author["GIT_AUTHOR_EMAIL"] = header["Email"]
+    if "Date" in header:
+        author["GIT_AUTHOR_DATE"] = header["Date"]
+    return (f"{subject}\n\n{body}\n" if body else f"{subject}\n"), author
 
 
 def apply_patches_as_commits(repo_dir: Path, patches: list[Path], *, use_git_am: bool) -> list[tuple[str, str]]:
@@ -230,11 +250,6 @@ def apply_patches_as_commits(repo_dir: Path, patches: list[Path], *, use_git_am:
             if res.returncode != 0:
                 subprocess.run(["git", "-C", str(repo_dir), "am", "--abort"], capture_output=True, env=env)
                 raise RuntimeError(f"Base patch `{patch.name}` failed to apply on pinned rev: {(res.stdout + res.stderr).strip()}")
-            subj = subprocess.check_output(
-                ["git", "-C", str(repo_dir), "log", "-1", "--format=%s"],
-                text=True, env=env,
-            ).strip()
-            applied.append((patch.name, subj))
         else:
             res = subprocess.run(
                 ["git", "-C", str(repo_dir), "apply", "--whitespace=nowarn", str(patch)],
@@ -243,12 +258,16 @@ def apply_patches_as_commits(repo_dir: Path, patches: list[Path], *, use_git_am:
             if res.returncode != 0:
                 raise RuntimeError(f"Base patch `{patch.name}` failed to apply on pinned rev: {(res.stdout + res.stderr).strip()}")
             subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, env=env)
-            subj = patch_subject(patch)
+            message, author = read_patch_commit(patch)
             subprocess.run(
-                ["git", "-C", str(repo_dir), "commit", "-q", "-m", subj],
-                check=True, env=env,
+                ["git", "-C", str(repo_dir), "commit", "-q", "--cleanup=whitespace", "-F", "-"],
+                input=message.encode("utf-8"), check=True, env={**env, **author},
             )
-            applied.append((patch.name, subj))
+        subj = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "log", "-1", "--format=%s"],
+            text=True, env=env,
+        ).strip()
+        applied.append((patch.name, subj))
     return applied
 
 

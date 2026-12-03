@@ -49,10 +49,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  6 files changed, 358 insertions(+), 27 deletions(-)
 
 diff --git a/docs/WINE_PS5_BUILD.md b/docs/WINE_PS5_BUILD.md
-index ac97744..dc7613f 100644
+index 5b853a7..3c9a01f 100644
 --- a/docs/WINE_PS5_BUILD.md
 +++ b/docs/WINE_PS5_BUILD.md
-@@ -197,7 +197,12 @@ reserved area becomes a region of `wine/ps5/pw_wine_dmem.c`:
+@@ -205,7 +205,12 @@ reserved area becomes a region of `wine/ps5/pw_wine_dmem.c`:
  - a fixed anonymous mapping (a view, a commit through `anon_mmap_fixed`) is
    direct memory, zeroed, mapped read-write and then protected, since the
    kernel refuses execute permission at map time but grants it through
@@ -695,6 +695,3 @@ index 40ca6c3..f7c6b26 100644
          if (state > 0 && !getenv("WINE_PS5_HEAP_FLEXIBLE")) heap_use_direct_memory();
      }
  }
--- 
-2.48.1.windows.1
-
