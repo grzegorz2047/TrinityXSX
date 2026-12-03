@@ -2,10 +2,11 @@
 """Build the sandboxed PS5 Wine runner with the local native toolchain."""
 
 import argparse
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import json
 from pathlib import Path, PurePosixPath
 import posixpath
+import re
 import shutil
 import subprocess
 import tarfile
@@ -49,6 +50,48 @@ NTDLL_MODULE = "win/wine/lib/wine/x86_64-unix/ntdll.prx"
 WIN32U_MODULE = "win/wine/lib/wine/x86_64-unix/win32u.prx"
 WIN32U_MENU_PAUSE_PATCH = "0987-win32u-ps5-pause-vulkan-present-while-title-menu-open.patch"
 WIN32U_TOAST_PATCH = "0992-win32u-ps5-vulkan-toast-overlay.patch"
+
+
+def _pe_modules(*names: str) -> tuple[str, ...]:
+    return tuple(f"{arch}/{name}.dll" for name in names for arch in ("x86_64-windows", "i386-windows"))
+
+
+# Files below win/wine/lib/wine that upstream's Wine patches change and the older release archive has
+# without them. The xinput DLLs and xinput1_3.prx exchange structures that 0471 changed, and the .prx
+# calls functions that only the rebuilt ntdll.prx exports, so all of them are replaced together.
+# xinput9_1_0.dll only forwards to xinput1_4.dll. After a change here, raise the version of the
+# wine-cache key in .github/workflows/ci.yml and release.yml.
+WINE_LIBRARY = "win/wine/lib/wine"
+PATCHED_MODULES = {
+    "0471-xinput-ps5-four-controllers.patch": (
+        "x86_64-unix/xinput1_3.prx",
+        *_pe_modules("xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4", "xinputuap"),
+    ),
+    "0956-gdi32-keep-a-window-s-pixel-format-with-a-native-opengl32.patch": _pe_modules("gdi32"),
+    "0957-kernelbase-fall-back-to-the-stored-computer-name.patch": _pe_modules("kernelbase"),
+}
+
+
+def wine_build_file(module: str) -> str:
+    """Where prospero-win's build_wine_ps5.sh leaves a file that belongs below WINE_LIBRARY."""
+    directory, name = module.split("/")
+    return f"prx/sce_module/{name}" if directory == "x86_64-unix" else f"pe/{module}"
+
+
+# Everything the runner takes from a PS5 Wine build; tools/build-standalone-ffpkg.sh caches these files.
+WINE_BUILD_FILES = (
+    "report.json", "prx/sce_module/wineserver.prx", "prx/sce_module/ntdll.prx", "prx/sce_module/win32u.prx",
+    *(wine_build_file(module) for modules in PATCHED_MODULES.values() for module in modules),
+)
+# What tools/build_wine_ps5.sh in the patched prospero-win tree builds these files from, beside the pins
+# below. A file that patches/prospero-win or the overlay changes must also be in the wine-cache key of
+# the workflows, or every CI run with that cache builds Wine again.
+WINE_BUILD_SOURCES = (
+    "wine/**/*", "include/**/*", "tools/build_wine_ps5.sh", "tools/gen_prx_descriptor.py",
+    "tools/generate_vk_codecs.py", "tools/stage_vk_*.py", "src/pw_toast.*", "src/pw_audio_mix.*",
+    "src/pw_guest_fp.*", "src/pw_vm*.*", "src/pw_x8*.*",
+)
+WINE_BUILD_PINS = ("WINE_REV", "PS5_SDK_SHA256", "BOILERPLATE_PRX_REV")
 SOURCES = (
     "native/wine64_main.c", "native/pw_diagnostics.c", "native/pw_audio_ps5.c",
     "native/pw_data_mount.c", "native/pw_lapy_elevation.c",
@@ -67,58 +110,113 @@ SOURCES = (
 )
 
 
+def wine_build_stamp(source: Path) -> str:
+    """Identify what a PS5 Wine build of this patched prospero-win tree is made from."""
+    files = set()
+    for pattern in WINE_BUILD_SOURCES:
+        found = {path.relative_to(source).as_posix() for path in source.glob(pattern) if path.is_file()}
+        if not found:
+            raise ValueError(f"The prospero-win tree has no {pattern}")
+        files |= found
+    script = (source / "tools/build_wine_ps5.sh").read_text(encoding="utf-8")
+    unlisted = set(re.findall(r"\bsrc/\w+\.[ch]\b", script)) - files
+    if unlisted:
+        raise ValueError(f"build_wine_ps5.sh compiles files that WINE_BUILD_SOURCES leaves out: {sorted(unlisted)}")
+    stamp = sha256()
+    for pin in WINE_BUILD_PINS:
+        stamp.update(f"{pin}={_PINS[pin]}\n".encode())
+    for name in sorted(files):
+        stamp.update(f"{sha256((source / name).read_bytes()).hexdigest()}  {name}\n".encode())
+    return stamp.hexdigest()
+
+
+def _read_report(wine_build: Path) -> dict:
+    return json.loads((wine_build / "report.json").read_text(encoding="utf-8"))
+
+
+def _checked_digest(path: Path, expected: str | None) -> str:
+    with path.open("rb") as stream:
+        digest = file_digest(stream, "sha256").hexdigest()
+    if expected != digest:
+        raise ValueError(f"{path.name} does not match the build report SHA-256")
+    return digest
+
+
+def _checked_prx(wine_build: Path, report: dict, name: str) -> tuple[Path, str]:
+    module = report.get("prx", {}).get("modules", {}).get(name, {})
+    checks = ("unresolved", "errors", "title_unbound", "webkit_unbound", "raw_syscalls")
+    if not module.get("built") or any(module.get(check) != [] for check in checks):
+        raise ValueError(f"Expected a linked {name}.prx with a clean title import report")
+    path = wine_build / f"prx/sce_module/{name}.prx"
+    return path, _checked_digest(path, module.get("sha256"))
+
+
 def rebuilt_server(wine_build: Path) -> tuple[Path, str, bool, bool]:
-    report = json.loads((wine_build / "report.json").read_text(encoding="utf-8"))
+    report = _read_report(wine_build)
     patches = report.get("patches", [])
     if report.get("wine_commit") != WINE_REVISION or SERVER_PATCH not in patches:
         raise ValueError("Expected Wine's pinned source revision with the TrinityXSX server patch")
-    module = report.get("prx", {}).get("modules", {}).get("wineserver", {})
-    checks = ("unresolved", "errors", "title_unbound", "webkit_unbound", "raw_syscalls")
-    if not module.get("built") or any(module.get(check) != [] for check in checks):
-        raise ValueError("Expected a linked wineserver.prx with a clean title import report")
-    path = wine_build / "prx/sce_module/wineserver.prx"
-    with path.open("rb") as stream:
-        digest = file_digest(stream, "sha256").hexdigest()
-    if module.get("sha256") != digest:
-        raise ValueError("wineserver.prx does not match the build report SHA-256")
+    path, digest = _checked_prx(wine_build, report, "wineserver")
     return path, digest, SERVER_DIAGNOSTIC_PATCH in patches, SERVER_OWNER_PATCH in patches
 
 
 def rebuilt_ntdll(wine_build: Path) -> tuple[Path, str] | None:
-    path = wine_build / "prx/sce_module/ntdll.prx"
-    if not path.is_file():
+    if not (wine_build / "prx/sce_module/ntdll.prx").is_file():
         return None
-    report = json.loads((wine_build / "report.json").read_text(encoding="utf-8"))
+    report = _read_report(wine_build)
     if report.get("wine_commit") != WINE_REVISION:
         raise ValueError("Expected Wine's pinned source revision for ntdll.prx")
-    module = report.get("prx", {}).get("modules", {}).get("ntdll", {})
-    checks = ("unresolved", "errors", "title_unbound", "webkit_unbound", "raw_syscalls")
-    if not module.get("built") or any(module.get(check) != [] for check in checks):
-        raise ValueError("Expected a linked ntdll.prx with a clean title import report")
-    with path.open("rb") as stream:
-        digest = file_digest(stream, "sha256").hexdigest()
-    if module.get("sha256") != digest:
-        raise ValueError("ntdll.prx does not match the build report SHA-256")
-    return path, digest
+    return _checked_prx(wine_build, report, "ntdll")
 
 
 def rebuilt_win32u(wine_build: Path) -> tuple[Path, str, bool, bool] | None:
-    path = wine_build / "prx/sce_module/win32u.prx"
-    if not path.is_file():
+    if not (wine_build / "prx/sce_module/win32u.prx").is_file():
         return None
-    report = json.loads((wine_build / "report.json").read_text(encoding="utf-8"))
+    report = _read_report(wine_build)
     patches = report.get("patches", [])
     if report.get("wine_commit") != WINE_REVISION:
         raise ValueError("Expected Wine's pinned source revision for win32u.prx")
-    module = report.get("prx", {}).get("modules", {}).get("win32u", {})
-    checks = ("unresolved", "errors", "title_unbound", "webkit_unbound", "raw_syscalls")
-    if not module.get("built") or any(module.get(check) != [] for check in checks):
-        raise ValueError("Expected a linked win32u.prx with a clean title import report")
-    with path.open("rb") as stream:
-        digest = file_digest(stream, "sha256").hexdigest()
-    if module.get("sha256") != digest:
-        raise ValueError("win32u.prx does not match the build report SHA-256")
+    path, digest = _checked_prx(wine_build, report, "win32u")
     return path, digest, WIN32U_MENU_PAUSE_PATCH in patches, WIN32U_TOAST_PATCH in patches
+
+
+def rebuilt_patched_modules(wine_build: Path) -> dict[str, tuple[Path, str]]:
+    """The files of PATCHED_MODULES with their SHA-256: all of them, or an error."""
+    report = _read_report(wine_build)
+    if report.get("wine_commit") != WINE_REVISION:
+        raise ValueError("Expected Wine's pinned source revision for the patched Wine modules")
+    if not (wine_build / "prx/sce_module/ntdll.prx").is_file():
+        raise ValueError("The rebuilt xinput needs the ntdll.prx of the same Wine build")
+    rebuilt = {}
+    for patch, modules in PATCHED_MODULES.items():
+        if patch not in report.get("patches", []):
+            raise ValueError(f"Expected a Wine build with {patch}")
+        for module in modules:
+            path = wine_build / wine_build_file(module)
+            if not path.is_file():
+                raise ValueError(f"The Wine build has no {module}, which {patch} changes")
+            if path.suffix == ".prx":
+                rebuilt[module] = _checked_prx(wine_build, report, path.stem)
+            else:
+                rebuilt[module] = path, _checked_digest(path, report.get("pe", {}).get(module))
+    return rebuilt
+
+
+def replace_patched_modules(runner: Path, rebuilt: dict[str, tuple[Path, str]]) -> None:
+    for module, (path, _) in rebuilt.items():
+        target = runner / WINE_LIBRARY / module
+        if not target.is_file():
+            raise ValueError(f"The release archive has no {module} to replace")
+        shutil.copyfile(path, target)
+
+
+def patched_module_sources(rebuilt: dict[str, tuple[Path, str]]) -> str:
+    """The lines of SOURCES.txt that name the patches and the files built with them."""
+    lines = []
+    for patch, modules in PATCHED_MODULES.items():
+        lines.append(f"Patch: prospero-win wine/patches/{patch}\n")
+        lines += [f"{module} SHA-256: {rebuilt[module][1]}\n" for module in modules]
+    return "".join(lines)
 
 
 def extract_wine_mono(archive_path: Path, dest_dir: Path) -> tuple[int, str]:
@@ -190,6 +288,7 @@ def build(
     server = rebuilt_server(wine_build) if wine_build else None
     ntdll_mod = rebuilt_ntdll(wine_build) if wine_build else None
     win32u_mod = rebuilt_win32u(wine_build) if wine_build else None
+    patched_mods = rebuilt_patched_modules(wine_build) if wine_build else None
     if server and server[2] and "WINE_PS5_SERVER_STARTUP_LOG" not in runner_source:
         raise ValueError("Apply the TrinityXSX server startup diagnostic patch to the runner source")
 
@@ -271,6 +370,8 @@ def build(
             shutil.copyfile(ntdll_mod[0], runner / NTDLL_MODULE)
         if win32u_mod:
             shutil.copyfile(win32u_mod[0], runner / WIN32U_MODULE)
+        if patched_mods:
+            replace_patched_modules(runner, patched_mods)
         if lapy_elf is not None:
             lapy_bytes = lapy_elf.read_bytes()
             if not lapy_bytes.startswith(b"\x7fELF"):
@@ -315,6 +416,8 @@ def build(
                 if win32u_mod[3]:
                     sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{WIN32U_TOAST_PATCH}\n")
                 sources.write(f"win32u.prx SHA-256: {win32u_mod[1]}\n")
+            if patched_mods:
+                sources.write(patched_module_sources(patched_mods))
             if mono_info:
                 sources.write(f"Wine Mono {wine_mono_version}: {mono_info[0]} files, SHA-256: {mono_info[1]}\n")
         runner.rename(output)
@@ -325,7 +428,7 @@ def main() -> None:
     names = ("source", "foundation", "sdk", "llvm", "tool", "release", "output")
     for name in names:
         parser.add_argument(name, type=Path)
-    parser.add_argument("--wine-build", type=Path, help="PS5 Wine build directory containing report.json and prx/")
+    parser.add_argument("--wine-build", type=Path, help="PS5 Wine build directory containing report.json, prx/ and pe/")
     parser.add_argument("--lapy-elf", type=Path, help="MIT lapy.elf one-shot helper built for PPSA83601")
     parser.add_argument("--wine-mono", type=Path, help="wine-mono-<ver>-x86.tar.xz archive to bundle in win/wine/share/wine/mono")
     parser.add_argument("--wine-mono-version", default=WINE_MONO_VERSION_DEFAULT, help="Wine Mono version directory suffix")

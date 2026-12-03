@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: MIT
 
 import errno
+from fnmatch import fnmatchcase
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 import zipfile
 
 from .catalog import ManifestError, read_game, scan
@@ -641,6 +645,184 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(build_runner.WINE_REVISION, pins["WINE_REV"])
         self.assertEqual(build_runner.RELEASE_HASH, pins["PROSPERO_WIN_ZIP_SHA256"])
         self.assertEqual(build_runner.WINE_MONO_VERSION_DEFAULT, pins["WINE_MONO_VERSION"])
+
+    def make_wine_build(self) -> tuple[Path, dict]:
+        """A PS5 Wine build's output: every file the runner takes, and the report that names them."""
+        from standalone.native import build_runner
+
+        build = self.root / "wine-build"
+        report = {"wine_commit": build_runner.WINE_REVISION, "patches": list(build_runner.PATCHED_MODULES),
+                  "prx": {"modules": {}}, "pe": {}}
+        for name in build_runner.WINE_BUILD_FILES:
+            if name == "report.json":
+                continue
+            path = build / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(f"rebuilt {name}".encode())
+            digest = sha256(path.read_bytes()).hexdigest()
+            if path.suffix == ".prx":
+                report["prx"]["modules"][path.stem] = {
+                    "built": True, "unresolved": [], "errors": [], "title_unbound": [], "webkit_unbound": [],
+                    "raw_syscalls": [], "sha256": digest}
+            else:
+                report["pe"][name.removeprefix("pe/")] = digest
+        self.write_report(build, report)
+        return build, report
+
+    @staticmethod
+    def write_report(build: Path, report: dict) -> None:
+        (build / "report.json").write_text(json.dumps(report), encoding="utf-8")
+
+    def test_patched_wine_modules_replace_the_release_files(self):
+        from standalone.native.build_runner import (
+            PATCHED_MODULES, patched_module_sources, rebuilt_patched_modules, replace_patched_modules)
+
+        build, _ = self.make_wine_build()
+        rebuilt = rebuilt_patched_modules(build)
+        names = ("xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4", "xinputuap", "gdi32", "kernelbase")
+        expected = {f"{arch}-windows/{name}.dll" for arch in ("x86_64", "i386") for name in names}
+        expected.add("x86_64-unix/xinput1_3.prx")
+        self.assertEqual(set(rebuilt), expected)
+
+        library = self.root / "runner/win/wine/lib/wine"
+        others = {"x86_64-windows/xinput9_1_0.dll", "x86_64-unix/opengl32.prx"}
+        for name in expected | others:
+            (library / name).parent.mkdir(parents=True, exist_ok=True)
+            (library / name).write_bytes(b"release")
+        replace_patched_modules(self.root / "runner", rebuilt)
+        sources = patched_module_sources(rebuilt).splitlines()
+        for name in expected:
+            # Each architecture's file comes from that architecture's directory.
+            origin = "prx/sce_module/xinput1_3.prx" if name.endswith(".prx") else f"pe/{name}"
+            data = (library / name).read_bytes()
+            self.assertEqual(data, f"rebuilt {origin}".encode())
+            self.assertIn(f"{name} SHA-256: {sha256(data).hexdigest()}", sources)
+        for name in others:
+            self.assertEqual((library / name).read_bytes(), b"release")
+        for patch in PATCHED_MODULES:
+            self.assertIn(f"Patch: prospero-win wine/patches/{patch}", sources)
+
+        # A file the release archive does not have is a wrong path, not a new module.
+        (library / "i386-windows/gdi32.dll").unlink()
+        with self.assertRaisesRegex(ValueError, "no i386-windows/gdi32.dll to replace"):
+            replace_patched_modules(self.root / "runner", rebuilt)
+
+    def test_patched_wine_modules_must_match_the_build_report(self):
+        from standalone.native.build_runner import PATCHED_MODULES, rebuilt_patched_modules
+
+        build, report = self.make_wine_build()
+
+        def refused(message: str, changed: dict) -> None:
+            self.write_report(build, changed)
+            with self.assertRaisesRegex(ValueError, message):
+                rebuilt_patched_modules(build)
+            self.write_report(build, report)
+
+        refused("pinned source revision", report | {"wine_commit": "0" * 40})
+        for patch in PATCHED_MODULES:
+            refused(patch, report | {"patches": [name for name in PATCHED_MODULES if name != patch]})
+        # The report names no such DLL, or the other architecture's hash.
+        refused("gdi32.dll does not match", report | {
+            "pe": {name: digest for name, digest in report["pe"].items() if name != "i386-windows/gdi32.dll"}})
+        refused("xinput1_4.dll does not match", report | {
+            "pe": report["pe"] | {"i386-windows/xinput1_4.dll": report["pe"]["x86_64-windows/xinput1_4.dll"]}})
+        xinput = report["prx"]["modules"]["xinput1_3"]
+        for broken in ({"title_unbound": ["ptrace"]}, {"built": False}):
+            modules = report["prx"]["modules"] | {"xinput1_3": xinput | broken}
+            refused("clean title import report", report | {"prx": {"modules": modules}})
+
+        self.assertTrue(rebuilt_patched_modules(build))
+        for name in ("pe/x86_64-windows/kernelbase.dll", "prx/sce_module/xinput1_3.prx", "prx/sce_module/ntdll.prx"):
+            data = (build / name).read_bytes()
+            (build / name).unlink()
+            with self.assertRaisesRegex(ValueError, "has no|needs the ntdll.prx"):
+                rebuilt_patched_modules(build)
+            (build / name).write_bytes(data)
+        (build / "pe/x86_64-windows/kernelbase.dll").write_bytes(b"changed after the report")
+        with self.assertRaisesRegex(ValueError, "kernelbase.dll does not match"):
+            rebuilt_patched_modules(build)
+
+    def test_image_build_caches_every_wine_file_the_runner_takes(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        ffpkg_sh = (repo_root / "tools/build-standalone-ffpkg.sh").read_text(encoding="utf-8")
+        self.assertIn("from standalone.native.build_runner import WINE_BUILD_FILES", ffpkg_sh)
+        self.assertIn('cp "$wine_ps5_work/$file" "$cached_wine/$file"', ffpkg_sh)
+        keys = [
+            next(line.strip() for line in (repo_root / ".github/workflows" / name).read_text(encoding="utf-8").splitlines()
+                 if "key: wine-cache-" in line)
+            for name in ("ci.yml", "release.yml")
+        ]
+        self.assertEqual(keys[0], keys[1])
+
+        # The cache is used only with the stamp of its sources, which is written after the last copy.
+        self.assertIn('[ "$(cat "$cached_wine/source.stamp" 2>/dev/null)" = "$wine_stamp" ] || wine_cached=0', ffpkg_sh)
+        self.assertLess(ffpkg_sh.index('cp "$wine_ps5_work/$file" "$cached_wine/$file"'),
+                        ffpkg_sh.index('echo "$wine_stamp" > "$cached_wine/source.stamp"'))
+
+    def test_wine_cache_key_names_every_wine_source_we_change(self):
+        from standalone.native.build_runner import WINE_BUILD_SOURCES
+
+        repo_root = Path(__file__).resolve().parent.parent
+        overlay = repo_root / "standalone/prospero-win-overlay"
+        ours = {path.relative_to(repo_root).as_posix()
+                for pattern in WINE_BUILD_SOURCES for path in overlay.glob(pattern) if path.is_file()}
+        self.assertIn("standalone/prospero-win-overlay/src/pw_toast.c", ours)
+        for patch in (repo_root / "patches/prospero-win").glob("*.patch"):
+            changed = [line[6:].strip() for line in patch.read_text(encoding="utf-8").splitlines()
+                       if line.startswith("+++ b/")]
+            if any(fnmatchcase(name, pattern.replace("**/*", "*")) for name in changed for pattern in WINE_BUILD_SOURCES):
+                ours.add(patch.relative_to(repo_root).as_posix())
+        self.assertIn("patches/prospero-win/0002-Wire-win32u-toast-overlay-into-Wine-PRX-build.patch", ours)
+        for workflow in ("ci.yml", "release.yml"):
+            text = (repo_root / ".github/workflows" / workflow).read_text(encoding="utf-8")
+            key = next(line for line in text.splitlines() if "key: wine-cache-" in line)
+            patterns = re.findall(r"'([^']+)'", key)
+            self.assertIn("pins.env", patterns)
+            missing = [name for name in sorted(ours) if not any(fnmatchcase(name, pattern) for pattern in patterns)]
+            self.assertEqual(missing, [], f"not in the wine-cache key of {workflow}")
+
+    def test_wine_build_stamp_follows_the_sources_of_the_build(self):
+        from standalone.native import build_runner
+        from standalone.native.build_runner import WINE_BUILD_PINS, wine_build_stamp
+
+        def tree(name: str) -> Path:
+            source = self.root / name
+            for file in ("wine/patches/0001-a.patch", "wine/ps5/menu/pw_menu.h", "include/prospero_win.h",
+                         "tools/gen_prx_descriptor.py", "tools/generate_vk_codecs.py", "tools/stage_vk_batch.py",
+                         "src/pw_toast.c", "src/pw_toast.h", "src/pw_audio_mix.c", "src/pw_guest_fp.c", "src/pw_vm.c",
+                         "src/pw_x87.c", "src/pw_game_menu.c", "native/wine64_main.c"):
+                (source / file).parent.mkdir(parents=True, exist_ok=True)
+                (source / file).write_bytes(file.encode())
+            (source / "tools/build_wine_ps5.sh").write_bytes(b"for unit in src/pw_x87.c src/pw_vm.c; do :; done\n")
+            return source
+
+        source = tree("pw")
+        stamp = wine_build_stamp(source)
+        self.assertRegex(stamp, r"^[0-9a-f]{64}$")
+        self.assertEqual(wine_build_stamp(tree("other/place")), stamp)
+
+        for file in ("wine/patches/0001-a.patch", "wine/ps5/menu/pw_menu.h", "src/pw_toast.c", "src/pw_toast.h",
+                     "include/prospero_win.h", "tools/stage_vk_batch.py", "tools/build_wine_ps5.sh"):
+            data = (source / file).read_bytes()
+            (source / file).write_bytes(data + b"\n")
+            self.assertNotEqual(wine_build_stamp(source), stamp, file)
+            (source / file).write_bytes(data)
+        (source / "wine/patches/0001-a.patch").rename(source / "wine/patches/0002-a.patch")
+        self.assertNotEqual(wine_build_stamp(source), stamp)
+        (source / "wine/patches/0002-a.patch").rename(source / "wine/patches/0001-a.patch")
+
+        # The runner's own sources are not part of the Wine build.
+        (source / "src/pw_game_menu.c").write_bytes(b"changed")
+        (source / "native/wine64_main.c").write_bytes(b"changed")
+        self.assertEqual(wine_build_stamp(source), stamp)
+        for pin in WINE_BUILD_PINS:
+            with mock.patch.dict(build_runner._PINS, {pin: "0" * 40}):
+                self.assertNotEqual(wine_build_stamp(source), stamp, pin)
+
+        # A source the build script names and the stamp would miss is an error.
+        (source / "tools/build_wine_ps5.sh").write_bytes(b"for unit in src/pw_new.c; do :; done\n")
+        with self.assertRaisesRegex(ValueError, "src/pw_new.c"):
+            wine_build_stamp(source)
 
 
 if __name__ == "__main__":
