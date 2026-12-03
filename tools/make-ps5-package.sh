@@ -44,7 +44,7 @@ cat > "$out/profiles/xcl-testtitle.profile" <<'EOF'
 ; XCL (Xbox Series X|S compatibility layer) running its own test title.
 ; Wine on the console runs one process, so XCL runs the title in its own
 ; process (xcl run --in-process). D3D12 is vkd3d-proton with XCL's patches
-; (C:\XCL\d3d12*.dll), dxgi/d3d11 are DXVK 3.1.1, all native from C:\XCL.
+; (C:\XCL\d3d12*.dll), dxgi/d3d11 are DXVK, all native from C:\XCL.
 ; The title prints [PASS]/[FAIL] lines to stdout: STDOUT records of the
 ; session log. XCL's own log: drive_c/users/prospero/AppData/Local/XCL/
 ; XCL.TestTitle/logs/xcl.log (and report.json) in this prefix.

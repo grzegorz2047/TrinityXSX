@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:02:48 +0100
+Subject: [PATCH] Log an estimate of the hardware page tables the process's
+ mappings take
+
+Titles under XCL on the PS5 can stop on E_OUTOFMEMORY from
+CreateReservedResource and CreateCommittedResource while the memory
+line shows direct memory left. One explanation is the fixed pool of CPU
+and GPU page tables a process gets; the other is the direct-memory pool
+itself. Nothing logs the first, so the logs cannot tell them apart.
+
+Every 2 MiB block of address space that is mapped other than as a single
+direct-memory mapping with a 2 MiB-aligned physical offset needs a page
+table. log_page_tables walks the mappings with sceKernelVirtualQuery
+(RADV's included) and counts those blocks for the CPU and, for mappings
+with GPU access, for the GPU. It runs with the memory line every 300
+ticks and logs its own time. The counting is in native/pw_page_tables.h
+and its host test in tests/test_pw_page_tables.c, both from the
+TrinityXSX overlay; they are allowlisted here as 0006 does for the
+overlay's other files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ PUBLICATION_ALLOWLIST.txt |  2 ++
+ native/wine64_main.c      | 31 +++++++++++++++++++++++++++++++
+ 2 files changed, 33 insertions(+)
+
+diff --git a/PUBLICATION_ALLOWLIST.txt b/PUBLICATION_ALLOWLIST.txt
+index 86ea328..41ef14d 100644
+--- a/PUBLICATION_ALLOWLIST.txt
++++ b/PUBLICATION_ALLOWLIST.txt
+@@ -379,6 +379,8 @@ tests/test_check_setup.py
+ native/pw_diagnostics.c
+ native/pw_diagnostics.h
+ tests/test_pw_diagnostics.c
++native/pw_page_tables.h
++tests/test_pw_page_tables.c
+ src/pw_script_input.c
+ src/pw_script_input.h
+ tests/test_pw_script_input.c
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 83f9baa..8642c87 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -26,6 +26,7 @@
+  */
+ #include "ps5log/ps5log.h"
+ #include "pw_diagnostics.h"
++#include "pw_page_tables.h"
+ #undef PS5LOG_LOG
+ #define PS5LOG_LOG(...) pw_diagnostics_log(__VA_ARGS__)
+ #ifndef PW_BUILD_ID
+@@ -370,6 +371,35 @@ static uint64_t now_ns(void)
+     return (uint64_t)value.tv_sec * 1000000000u + (uint64_t)value.tv_nsec;
+ }
+ 
++/* How many hardware page tables the process's mappings take, estimated from
++ * the mappings (pw_page_tables.h): every 2 MiB block mapped other than as one
++ * aligned direct-memory superpage takes one, on the CPU and, with GPU access,
++ * on the GPU. Logged with the memory line, so a run that ends in
++ * E_OUTOFMEMORY shows whether these were running out. The walk is a system
++ * call per mapping, so its time is logged too. */
++static void log_page_tables(void)
++{
++    PwPageTables tables;
++    PwVirtualQueryInfo info;
++    uintptr_t address = 0;
++    unsigned steps = 0;
++    const uint64_t t0 = now_ns();
++
++    pw_page_tables_init(&tables);
++    for (; steps < 200000; steps++) {
++        memset(&info, 0, sizeof(info));
++        if (sceKernelVirtualQuery((const void *)address, 1, &info, sizeof(info)) || info.end <= address) break;
++        address = info.end;
++        pw_page_tables_add(&tables, info.start, info.end, info.offset, info.protection, info.flags);
++    }
++    pw_page_tables_finish(&tables);
++    PS5LOG_LOG("PW_WINE64 page_tables cpu_blocks=%llu cpu_split=%llu gpu_blocks=%llu gpu_split=%llu "
++               "mappings=%u walk_us=%llu",
++               (unsigned long long)tables.cpu.blocks, (unsigned long long)tables.cpu.split,
++               (unsigned long long)tables.gpu.blocks, (unsigned long long)tables.gpu.split, steps,
++               (unsigned long long)((now_ns() - t0) / 1000u));
++}
++
+ /* [runtime] fast_clock: the readers pw_tsc_measure takes. */
+ static uint64_t calibration_clock(void *context) { (void)context; return now_ns(); }
+ static uint64_t calibration_tsc(void *context) { (void)context; return __builtin_ia32_rdtsc(); }
+@@ -3285,6 +3315,7 @@ int main(int argc, char **argv)
+                            (unsigned long long)(m[5] >> 10), (unsigned long long)(m[6] >> 10),
+                            (unsigned long long)(m[7] >> 10), (unsigned long long)(m[8] >> 10),
+                            (unsigned long long)(m[9] >> 10));
++                log_page_tables();
+             }
+         }
+     }

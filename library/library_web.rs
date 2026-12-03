@@ -2269,4 +2269,74 @@ crashpad: WriteDump completed\n";
         }));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn http_pc_diag_enforces_csrf_arms_one_shot_and_serves_summary() {
+        let dir = std::env::temp_dir().join(format!("txsx-web-diag-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths_file = dir.join("game_paths.txt");
+        let session = "fedcba9876543210fedcba9876543210";
+        let mut guard = PinGuard::default();
+        let prev = crate::library_gog::read_pc_diag_once();
+        let _ = crate::library_gog::write_pc_diag_once(crate::library_gog::PcDiagnosticMode::Off);
+
+        // Cross-site POST /pc-diag must be refused with 403 and must not arm tracing.
+        let body = "mode=full";
+        let r = roundtrip(
+            &format!(
+                "POST /pc-diag HTTP/1.1\r\nHost: {{addr}}\r\nOrigin: http://evil.example\r\nCookie: txsx_session={session}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            session,
+            &mut guard,
+            &paths_file,
+        );
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        assert_eq!(crate::library_gog::read_pc_diag_once(), crate::library_gog::PcDiagnosticMode::Off);
+
+        // Same-origin authenticated POST /pc-diag arms FullTrace and redirects with confirmation.
+        let r = roundtrip(
+            &format!(
+                "POST /pc-diag HTTP/1.1\r\nHost: {{addr}}\r\nOrigin: http://{{addr}}\r\nCookie: txsx_session={session}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            session,
+            &mut guard,
+            &paths_file,
+        );
+        assert!(r.starts_with("HTTP/1.1 303"), "{r}");
+        assert!(r.contains("\r\nLocation: /?msg="), "{r}");
+        assert_eq!(crate::library_gog::read_pc_diag_once(), crate::library_gog::PcDiagnosticMode::FullTrace);
+
+        // GET /logs/tail?file=summary reflects the auto-triage header and armed mode.
+        let r = roundtrip(
+            &format!(
+                "GET /logs/tail?file=summary HTTP/1.1\r\nHost: {{addr}}\r\nCookie: txsx_session={session}\r\n\r\n"
+            ),
+            session,
+            &mut guard,
+            &paths_file,
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains("TrinityXSX Auto-Triage Diagnostic Summary"), "{r}");
+        assert!(r.contains("Next PC Launch Diagnostics armed: full"), "{r}");
+
+        // Clearing via POST /pc-diag mode=off resets cleanly to Off.
+        let clear_body = "mode=off";
+        let r = roundtrip(
+            &format!(
+                "POST /pc-diag HTTP/1.1\r\nHost: {{addr}}\r\nOrigin: http://{{addr}}\r\nCookie: txsx_session={session}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{clear_body}",
+                clear_body.len()
+            ),
+            session,
+            &mut guard,
+            &paths_file,
+        );
+        assert!(r.starts_with("HTTP/1.1 303"), "{r}");
+        assert_eq!(crate::library_gog::read_pc_diag_once(), crate::library_gog::PcDiagnosticMode::Off);
+
+        let _ = crate::library_gog::write_pc_diag_once(prev);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

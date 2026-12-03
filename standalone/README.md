@@ -63,12 +63,37 @@ directory. Wine records `startup.log` and `wineserver-startup.log` in the
 new directory. The PS5 must expose `/mnt/ext1` to the title for this layout
 to work.
 
+Before Wine starts, the launcher and again the elevated runner look at the
+prefix's `system.reg`, `user.reg` and `userdef.reg`, which a power loss can
+leave empty or cut; Wine then ends right after the start. Each good file is
+copied to `<name>.good`. A missing, empty or damaged one is restored from that
+copy, or from the clean prefix in the image when there is none (the registry
+entries of installed programs are then lost, the files are not), and a damaged
+file is kept as `<name>.damaged`. `startup.log` gets a
+`registry-restored <name> <state> from=<source>` line. The host tests cover
+this; it has not been tested on a console.
+
+The clean prefix needs its 32-bit half, or 32-bit games have no sound:
+`verify_prefix_seed` refuses one without it. `tools/build-standalone-ffpkg.sh`
+therefore makes the prefix with the release's own Windows modules and a host
+build of the same Wine's Unix side. Images up to 0.2.21 had no 32-bit half. In a
+prefix from such an image, the same step adds to `system.reg` the 32-bit
+(`Wow6432Node`) keys that it lacks, once and without changing what is there
+(`registry-added system.reg 32bit-keys=<n> from=clean-prefix`), and the elevated
+runner copies the missing files.
+
 For a local rebuild, use Clang 18, LLD and the published PS5 SDK. The launcher
 and runner builds use the native application boilerplate's startup and image
 tools at `38c9175869f101c8ab7f2c14195c69c5e581e905`. The runtime files come
-from the verified prospero-win v0.3.0 archive.
-Apply `patches/prospero-win/0001-Use-the-title-sandbox.patch` to the matching
-runner source before building it. Use the clean Playden Kit 0.36 bottle
+from the verified prospero-win v0.3.0 archive. With `--wine-build <dir>` (the
+work directory of prospero-win's `tools/build_wine_ps5.sh`) the runner takes
+`wineserver.prx`, `ntdll.prx` and `win32u.prx` from that build, and the files
+that the Wine patches 0471, 0956, 0957 and 0985 change: `xinput1_3.prx` and the
+xinput, `gdi32`, `kernelbase` and `ntdll` DLLs for 64-bit and 32-bit programs
+(`PATCHED_MODULES` in `native/build_runner.py`). Each must match the SHA-256 in
+the build's `report.json`; `SOURCES.txt` lists them.
+Apply `tools/apply-prospero-win.sh` (which overlays `standalone/prospero-win-overlay/`
+and applies `patches/prospero-win/*.patch`) to the matching runner source before building it. Use the clean Playden Kit 0.36 bottle
 template as the prefix seed.
 
 ```powershell

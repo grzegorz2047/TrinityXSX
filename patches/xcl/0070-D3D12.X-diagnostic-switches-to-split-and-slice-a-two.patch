@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:30:13 +0100
+Subject: [PATCH] D3D12.X: diagnostic switches to split and slice a two-pass
+ DispatchMesh
+
+On the PS5 the GPU hangs on the first frame with two-pass DispatchMesh (three runs, mesh draws
+of 52, 92 and 130 groups); a run whose mesh frame drew 23 groups went on. With the two-pass
+draws refused (XCL_TWO_PASS_MB=0) the route goes past that frame, and skipping the frame's two
+new 16384-group compute programs does not help.
+
+- XCL_TWO_PASS_NO_MESH=1: the compute pass runs and the native mesh draw is left out. A PS5 run
+  with it went past the mesh frame (its record buffer was let go, frames were shown), so the
+  hang is in the mesh draw.
+- XCL_TWO_PASS_SLICE=<groups>: a mesh draw has at most that many groups, in slices (the slicing
+  that a small record buffer already uses), to find the size from which a mesh draw hangs.
+  Only with the whole record buffer (not XCL_TWO_PASS_BATCH's halves), which slicing needs.
+
+Both off by default; each says once that it is on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/bind.rs | 58 +++++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index f3c6304d..2a382b39 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -285,6 +285,40 @@ fn budget_two_pass_cap(non_two_pass_used: u64, local_budget: u64) -> u64 {
+     (local_budget.saturating_sub(non_two_pass_used) / 4).clamp(floor, ceiling)
+ }
+ 
++/// `XCL_TWO_PASS_NO_MESH=1` (diagnostic): a two-pass DispatchMesh runs its compute pass and
++/// leaves out its mesh draw, to tell a GPU hang in one pass from one in the other.
++fn two_pass_no_mesh() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = no_mesh_from(std::env::var("XCL_TWO_PASS_NO_MESH").ok().as_deref());
++        if on {
++            crate::xlog_warn!("D3D12.X: two-pass DispatchMesh draws only its compute pass (XCL_TWO_PASS_NO_MESH=1): its mesh draws are left out");
++        }
++        on
++    })
++}
++
++fn no_mesh_from(env: Option<&str>) -> bool {
++    env.is_some_and(|v| v.trim() == "1")
++}
++
++/// `XCL_TWO_PASS_SLICE=<groups>` (diagnostic): a two-pass DispatchMesh draws at most this many
++/// groups a mesh draw, in slices, to find the size from which a mesh draw hangs the GPU.
++fn two_pass_slice() -> Option<u32> {
++    static MOST: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++    *MOST.get_or_init(|| {
++        let most = slice_from(std::env::var("XCL_TWO_PASS_SLICE").ok().as_deref());
++        if let Some(m) = most {
++            crate::xlog_warn!("D3D12.X: two-pass DispatchMesh draws at most {m} groups a mesh draw (XCL_TWO_PASS_SLICE)");
++        }
++        most
++    })
++}
++
++fn slice_from(env: Option<&str>) -> Option<u32> {
++    env.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&m| m > 0)
++}
++
+ /// Most bytes of two-pass buffers alive at once (`XCL_TWO_PASS_MB`, else DXGI budget headroom
+ /// via `budget_two_pass_cap` cached for 250 ms).
+ fn two_pass_cap() -> u64 {
+@@ -3536,6 +3570,11 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
+             if n == 0 {
+                 return Err(format!("a record of {record_bytes} B does not fit the record buffer"));
+             }
++            // (XCL_TWO_PASS_SLICE: fewer groups a mesh draw; slices need the whole record buffer)
++            let n = match two_pass_slice() {
++                Some(most) if records == Records::Whole => n.min(most),
++                _ => n,
++            };
+             // Slice ordinary mesh draws that would fit a full-sized record buffer. The
+             // compute shader gets the original group ID while each slice reuses record 0.
+             let draw_groups = if tp.kind == "MS" && groups <= record_groups(RECORD_MAX, record_bytes, tp.mesh_groups_per_record) {
+@@ -3570,6 +3609,9 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
+             }
+             let plan = two_pass_plan(slices, records, with(this, |s| s.record_open));
+             run_two_pass_plan(this, list, &plan, &res_buf, res_va, cap, |slice, compute, va| {
++                if !compute && two_pass_no_mesh() {
++                    return Ok(());
++                }
+                 let first = slice * n;
+                 let count = n.min(draw_groups - first);
+                 if let Some((mesh, stages)) = &staged {
+@@ -5455,6 +5497,22 @@ fn state_locks_available_for_test(list: usize) -> bool {
+ mod tests {
+     use super::super::{device_x, list_x, pso_async, real, title_list};
+     use super::*;
++
++    #[test]
++    fn a_slice_size_is_a_positive_number_of_groups() {
++        assert_eq!(slice_from(None), None);
++        assert_eq!(slice_from(Some("0")), None);
++        assert_eq!(slice_from(Some("x")), None);
++        assert_eq!(slice_from(Some(" 16 ")), Some(16));
++    }
++
++    #[test]
++    fn the_mesh_pass_is_left_out_only_when_told() {
++        assert!(!no_mesh_from(None));
++        assert!(!no_mesh_from(Some("0")));
++        assert!(!no_mesh_from(Some("yes")));
++        assert!(no_mesh_from(Some(" 1 ")));
++    }
+     use std::collections::HashSet;
+     use std::sync::atomic::{AtomicBool, AtomicUsize};
+     use std::sync::mpsc;

@@ -1,0 +1,349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 07:16:53 +0100
+Subject: [PATCH] D3D12.X: a two-pass ExecuteIndirect draws with the vertex
+ shader too
+
+With XCL_TWO_PASS_DRAW=vertices these draws were skipped. The pass that
+rewrites the arguments now also writes a Draw of 3 * max_primitives
+vertices and as many instances as the command has groups with a record,
+behind the commands of the mesh pass, and the second pass executes it
+with a Draw signature. Commands past the count or with a zero dimension
+have no instances.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/bind.rs          | 101 ++++++++++++++++-----
+ crates/xcl/tests/gpu_two_pass_cache_e2e.rs |  73 +++++++++++----
+ 2 files changed, 131 insertions(+), 43 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index 8b5aaf9b..2355a5b6 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -2719,7 +2719,7 @@ unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::real::TwoPas
+     let Ok(records) = batch_region(this, region) else { return false };
+     super::list_x::ensure_view_heap(this);
+     let (Ok(compute), Ok(mesh)) = (prepare_two_pass_stage(this, pso, tp, records, true, 0), prepare_two_pass_stage(this, pso, tp, records, false, 0)) else { return false };
+-    let Ok((rewrite, block, at)) = prepare_scaled_args(this, src, count, 1, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, fb_va, fb_slot) else { return false };
++    let Ok((rewrite, block, at)) = prepare_scaled_args(this, src, count, 1, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, 0, fb_va, fb_slot) else { return false };
+     if let Some(d) = &fb_dev {
+         if fb_slot != 0 {
+             let dk = d.as_raw() as usize;
+@@ -3260,7 +3260,9 @@ unsafe fn prepare_two_pass_stage(
+ /// pass and then (at `count · stride`) for the mesh pass, with at most `cap` groups, all in X:
+ /// both passes find a group's record by `gid.x` alone. With a count buffer (u0 dword 7 set: the
+ /// count at dword 8's byte offset in u4), the commands past its count get no groups: they are run
+-/// one by one (`two_pass_steps`), so without one.
++/// one by one (`two_pass_steps`), so without one. With dword 10 set, the vertices of a record, a
++/// Draw of as many instances as the command has groups follows for each (`TwoPassDraw::Vertices`),
++/// at 16 bytes each behind the mesh pass's commands.
+ pub(super) const SCALE_ARGS_HLSL: &str = r#"RWByteAddressBuffer io : register(u0);
+ RWByteAddressBuffer fb : register(u1);
+ RWByteAddressBuffer src : register(u2);
+@@ -3298,9 +3300,30 @@ void main(uint tid : SV_DispatchThreadID) {
+     }
+     dst.Store3(d + offset, uint3(n, 1u, 1u));
+     dst.Store3(m + offset, uint3(n * split, 1u, 1u));
++    uint vertices = io.Load(40);
++    if (vertices != 0u) dst.Store4(io.Load(24) + 2u * count * stride + tid * 16u, uint4(vertices, n, 0u, 0u));
+ }
+ "#;
+ 
++/// D3D12_DRAW_ARGUMENTS
++const DRAW_COMMAND_BYTES: u64 = 16;
++
++/// The command signature of one Draw (`SCALE_ARGS_HLSL`'s last commands), made once a device.
++unsafe fn draw_signature(dev: &ID3D12Device) -> Result<ID3D12CommandSignature, String> {
++    static CACHE: Mutex<Option<HashMap<usize, ID3D12CommandSignature>>> = Mutex::new(None);
++    let key = dev.as_raw() as usize;
++    if let Some(sig) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
++        return Ok(sig);
++    }
++    let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, ..Default::default() };
++    let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: DRAW_COMMAND_BYTES as u32, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 };
++    let mut sig: Option<ID3D12CommandSignature> = None;
++    dev.CreateCommandSignature(&desc, None, &mut sig).map_err(|e| format!("draw command signature: {e}"))?;
++    let sig = sig.ok_or("draw command signature")?;
++    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, sig.clone());
++    Ok(sig)
++}
++
+ unsafe fn scale_indirect_pipeline(dev: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+     static CACHE: Mutex<Option<HashMap<usize, (ID3D12RootSignature, ID3D12PipelineState)>>> = Mutex::new(None);
+     let key = dev.as_raw() as usize;
+@@ -3369,7 +3392,8 @@ fn scale_views(consts: u64, fb: Option<u64>, src: u64, dst: u64, count: Option<u
+ /// The arguments of `max` commands at UMA address `src`, rewritten for the two passes
+ /// (`SCALE_ARGS_HLSL`) into a scratch block: the block (INDIRECT_ARGUMENT until the caller puts
+ /// it back to COMMON; with `batch` it stays there until the next rewrite into it,
+-/// `State::scratch_in_args`) and where the compute pass's commands are; the mesh pass's follow them.
++/// `State::scratch_in_args`) and where the compute pass's commands are; the mesh pass's follow them,
++/// and Draws after those when `vertices` (of a record) is not 0.
+ ///
+ /// They are read through the memory window over them, as translated shaders read memory, not
+ /// through the title's buffer: its state on the PC is the title's and not known here. So is the
+@@ -3385,11 +3409,12 @@ unsafe fn make_scaled_args_buffer(
+     mesh_offset: u32,
+     split: u32,
+     cap: u32,
++    vertices: u32,
+     batch: bool,
+     fb_va: Option<u64>,
+     fb_slot: u32,
+ ) -> Result<(ID3D12Resource, u64), String> {
+-    let (rewrite, dst, dst_off) = prepare_scaled_args(this, src, count, max, stride, mesh_offset, split, cap, fb_va, fb_slot)?;
++    let (rewrite, dst, dst_off) = prepare_scaled_args(this, src, count, max, stride, mesh_offset, split, cap, vertices, fb_va, fb_slot)?;
+     // the title's writes of the arguments before this (`fresh_indirect_arguments`)
+     if batch {
+         let before = scratch_state(with(this, |s| s.scratch_in_args));
+@@ -3434,6 +3459,7 @@ unsafe fn prepare_scaled_args(
+     mesh_offset: u32,
+     split: u32,
+     cap: u32,
++    vertices: u32,
+     fb_va: Option<u64>,
+     fb_slot: u32,
+ ) -> Result<(Rewrite, ID3D12Resource, u64), String> {
+@@ -3453,8 +3479,9 @@ unsafe fn prepare_scaled_args(
+         }
+         None => None,
+     };
+-    let (dst, dst_off) = scratch_args(this, &dev, commands.saturating_mul(2))?;
+-    let consts: Vec<u8> = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot].iter().flat_map(|w| w.to_le_bytes()).collect();
++    let draws = if vertices != 0 { max as u64 * DRAW_COMMAND_BYTES } else { 0 };
++    let (dst, dst_off) = scratch_args(this, &dev, commands.saturating_mul(2).saturating_add(draws))?;
++    let consts: Vec<u8> = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot, vertices].iter().flat_map(|w| w.to_le_bytes()).collect();
+     let p = with(this, |s| s.arena.take(u, consts.len(), 256, &mut s.uma)).ok_or("unified memory is full")?;
+     std::ptr::copy_nonoverlapping(consts.as_ptr(), p, consts.len());
+     let consts_va = super::real::uma_va_of(p as usize).ok_or("unified memory is not open on the GPU")?;
+@@ -3818,21 +3845,10 @@ unsafe fn execute_indirect_snapshot(
+             }
+             return;
+         };
+-        // (its second pass is a DispatchMesh of the GPU's counts, which a vertex pipeline has not)
+-        if tp.draw == TwoPassDraw::Vertices {
+-            flush_two_pass(this, RunEnd::Draw);
+-            mesh_work(this, super::targets::SKIPPED);
+-            count(DRAWS_SKIPPED);
+-            static N: AtomicU64 = AtomicU64::new(0);
+-            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+-            if n <= 8 || n.is_power_of_two() {
+-                crate::xlog_warn!("D3D12.X: two-pass ExecuteIndirect #{n} skipped: XCL_TWO_PASS_DRAW=vertices draws direct DispatchMesh calls only");
+-            }
+-            return;
+-        }
+         // (XCL_TWO_PASS_BATCH=2: one command whose arguments and count are in unified memory
+-        // deferred; anything else as without, after the deferred draws before it)
+-        if two_pass_defer() && max == 1 && args != 0 {
++        // deferred; anything else as without, after the deferred draws before it. Not with a vertex
++        // shader, as in `dispatch_mesh`)
++        if two_pass_defer() && tp.draw == TwoPassDraw::Mesh && max == 1 && args != 0 {
+             let src = commands_at.filter(|&(_, n)| msig.byte_stride as usize <= n).map(|(p, _)| p);
+             let count = match (count_buf, count_at) {
+                 (0, _) => Some(None),
+@@ -3877,7 +3893,12 @@ unsafe fn execute_indirect_snapshot(
+                 };
+                 // the groups past the record buffer, and the commands past the count, are dropped
+                 // on the GPU (`SCALE_ARGS_HLSL`)
+-                let (scaled, at) = make_scaled_args_buffer(this, list, src, count, max, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, batch, fb_va, fb_slot)?;
++                let draw = match tp.draw {
++                    TwoPassDraw::Mesh => None,
++                    TwoPassDraw::Vertices => Some(draw_signature(fb_dev.as_ref().ok_or("no device")?)?),
++                };
++                let vertices = draw.as_ref().map_or(0, |_| crate::gpu::recomp::emit::passthrough_draw_vertices(&tp.record));
++                let (scaled, at) = make_scaled_args_buffer(this, list, src, count, max, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, vertices, batch, fb_va, fb_slot)?;
+                 if let Some(d) = &fb_dev {
+                     if fb_slot != 0 {
+                         let dk = d.as_raw() as usize;
+@@ -3888,6 +3909,11 @@ unsafe fn execute_indirect_snapshot(
+                 let plan = two_pass_plan(max, records, with(this, |s| s.record_open));
+                 let passes = run_two_pass_plan(this, list, &plan, &res_buf, res_va, region, |k, compute, va| {
+                     bind_two_pass_stage(this, list, pso, &tp, va, compute)?;
++                    if let (false, Some(draw)) = (compute, &draw) {
++                        let first = at + 2 * commands as u64 + k as u64 * DRAW_COMMAND_BYTES;
++                        super::list_x::with_triangle_list(this, || pc(this, draw.as_raw() as usize, 1, scaled.as_raw() as usize, first, 0, 0));
++                        return Ok(());
++                    }
+                     let (s, first) = if compute { (msig.companion_dispatch, at) } else { (sig, at + commands as u64) };
+                     pc(this, s, 1, scaled.as_raw() as usize, first + k as u64 * msig.byte_stride as u64, 0, 0);
+                     Ok(())
+@@ -3907,7 +3933,7 @@ unsafe fn execute_indirect_snapshot(
+                     static LOGGED: AtomicU64 = AtomicU64::new(0);
+                     let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+                     if n <= 8 || n.is_power_of_two() {
+-                        crate::xlog_info!("D3D12.X: two-pass ExecuteIndirect(DispatchMesh) #{n} (max {max}, split {}, kind {})", tp.mesh_groups_per_record, tp.kind);
++                        crate::xlog_info!("D3D12.X: two-pass ExecuteIndirect(DispatchMesh) #{n} (max {max}, {} pass, split {}, kind {})", if tp.draw == TwoPassDraw::Vertices { "vertex" } else { "mesh" }, tp.mesh_groups_per_record, tp.kind);
+                     }
+                 }
+                 Err(e) => {
+@@ -8229,18 +8255,43 @@ void main(uint t : SV_GroupIndex) {
+             runner::skip_test("no GPU");
+             return None;
+         }
++        let (compute, mesh, draws) = scale_args_drawn(commands, split, cap, count, 0);
++        assert!(draws.iter().all(|d| *d == [0xDEAD; 4]), "no Draws without vertices: {draws:?}");
++        Some((compute, mesh))
++    }
++
++    /// `scale_args_counted` with the `vertices` of a record: the Draws too.
++    #[allow(clippy::type_complexity)]
++    fn scale_args_drawn(commands: &[[u32; 4]], split: u32, cap: u32, count: Option<u32>, vertices: u32) -> (Vec<[u32; 4]>, Vec<[u32; 4]>, Vec<[u32; 4]>) {
++        use crate::gpu::recomp::runner;
+         let dxil = crate::gpu::recomp::dxc::compile(SCALE_ARGS_HLSL, "main", "cs_6_6", &[]).unwrap();
+         let n = commands.len();
+         let (src, dst) = (0u32, 256u32);
+         let mut mem: Vec<u32> = commands.iter().flatten().copied().collect();
+-        mem.resize(64 + 2 * 4 * n, 0xDEAD);
++        mem.resize(64 + 3 * 4 * n, 0xDEAD);
+         // the count at dword 60 (u4 is the same memory in the runner)
+         assert!(4 * n <= 60);
+         mem[60] = count.unwrap_or(0);
+-        let io = [n as u32, 16, 4, split, cap, src, dst, count.is_some() as u32, 240, 0];
++        let io = [n as u32, 16, 4, split, cap, src, dst, count.is_some() as u32, 240, 0, vertices];
+         let out = runner::dispatch(&dxil, [(n as u32).div_ceil(64), 1, 1], &io, &mem).unwrap();
+         let cmd = |k: usize| [out[64 + 4 * k], out[65 + 4 * k], out[66 + 4 * k], out[67 + 4 * k]];
+-        Some(((0..n).map(cmd).collect(), (n..2 * n).map(cmd).collect()))
++        ((0..n).map(cmd).collect(), (n..2 * n).map(cmd).collect(), (2 * n..3 * n).map(cmd).collect())
++    }
++
++    /// `TwoPassDraw::Vertices`: each command's Draw has an instance a group with a record, none
++    /// past the count or with a zero dimension, and the compute pass's commands are as without.
++    #[test]
++    fn gpu_indirect_two_pass_draws_have_an_instance_a_record() {
++        use crate::gpu::recomp::runner;
++        if runner::adapter().is_err() {
++            runner::skip_test("no GPU");
++            return;
++        }
++        let commands = [[1, 3, 1, 1], [2, 100, 100, 1], [3, 2, 3, 4], [4, 5, 0, 2], [5, 4, 1, 1]];
++        let (compute, mesh, draws) = scale_args_drawn(&commands, 1, 1000, Some(4), 384);
++        assert_eq!(draws, [[384, 3, 0, 0], [384, 1000, 0, 0], [384, 24, 0, 0], [384, 0, 0, 0], [384, 0, 0, 0]]);
++        assert_eq!(compute, [[1, 3, 1, 1], [2, 1000, 1, 1], [3, 24, 1, 1], [4, 0, 1, 1], [5, 0, 1, 1]]);
++        assert_eq!(mesh, compute);
+     }
+ 
+     #[test]
+diff --git a/crates/xcl/tests/gpu_two_pass_cache_e2e.rs b/crates/xcl/tests/gpu_two_pass_cache_e2e.rs
+index 378a9ed4..0a4e56a6 100644
+--- a/crates/xcl/tests/gpu_two_pass_cache_e2e.rs
++++ b/crates/xcl/tests/gpu_two_pass_cache_e2e.rs
+@@ -530,8 +530,8 @@ fn two_pass_driver_cache_reuses_both_passes_and_recovers_corrupt_blobs() {
+ }
+ 
+ /// `XCL_TWO_PASS_DRAW=vertices`: the pipelines draw what the mesh form draws, built cold and from
+-/// the driver blobs on disk; and a DispatchMesh through the hooked command list does too, whole,
+-/// in slices and with the batching modes, and leaves the title's pipeline on the list.
++/// the driver blobs on disk; and a DispatchMesh or ExecuteIndirect through the hooked command list
++/// does too, whole, in slices and with the batching modes, and leaves the title's pipeline on it.
+ #[test]
+ fn two_pass_mesh_pipelines_draw_with_a_vertex_shader() {
+     let exe = std::env::current_exe().unwrap();
+@@ -561,11 +561,17 @@ impl TitleCalls {
+     const PAGE: usize = 0x1000;
+ 
+     fn new() -> TitleCalls {
+-        // sub rsp, 28h; mov rax, rcx; mov rcx, rdx; mov rdx, r8; mov r8, r9; mov r9, [rsp+50h];
+-        // call rax; add rsp, 28h; ret
+-        const CODE: [u8; 28] = [
+-            0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xC8, 0x48, 0x89, 0xD1, 0x4C, 0x89, 0xC2, 0x4D, 0x89, 0xC8,
+-            0x4C, 0x8B, 0x4C, 0x24, 0x50, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3,
++        // (function, its 8 arguments): sub rsp, 48h; mov rax, rcx; mov r10, rdx; the last four to
++        // [rsp+20h] .. [rsp+38h] through r9; the first four to rcx, rdx, r8, r9; call rax;
++        // add rsp, 48h; ret
++        const CODE: [u8; 68] = [
++            0x48, 0x83, 0xEC, 0x48, 0x48, 0x89, 0xC8, 0x49, 0x89, 0xD2,
++            0x4D, 0x8B, 0x4A, 0x20, 0x4C, 0x89, 0x4C, 0x24, 0x20,
++            0x4D, 0x8B, 0x4A, 0x28, 0x4C, 0x89, 0x4C, 0x24, 0x28,
++            0x4D, 0x8B, 0x4A, 0x30, 0x4C, 0x89, 0x4C, 0x24, 0x30,
++            0x4D, 0x8B, 0x4A, 0x38, 0x4C, 0x89, 0x4C, 0x24, 0x38,
++            0x49, 0x8B, 0x0A, 0x49, 0x8B, 0x52, 0x08, 0x4D, 0x8B, 0x42, 0x10, 0x4D, 0x8B, 0x4A, 0x18,
++            0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x48, 0xC3,
+         ];
+         use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE};
+         let at = unsafe { VirtualAlloc(std::ptr::null(), Self::PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) } as usize;
+@@ -588,10 +594,13 @@ impl TitleCalls {
+     }
+ 
+     /// Method `slot` of `this`, called by the title.
+-    unsafe fn call(&self, this: *mut std::ffi::c_void, slot: usize, args: [usize; 3]) {
++    unsafe fn call(&self, this: *mut std::ffi::c_void, slot: usize, args: &[usize]) {
+         let f = *(*(this as *const *const usize)).add(slot);
+-        let stub: unsafe extern "system" fn(usize, usize, usize, usize, usize) = std::mem::transmute(self.0);
+-        stub(f, this as usize, args[0], args[1], args[2]);
++        let mut all = [0usize; 8];
++        all[0] = this as usize;
++        all[1..=args.len()].copy_from_slice(args);
++        let stub: unsafe extern "system" fn(usize, *const usize) = std::mem::transmute(self.0);
++        stub(f, all.as_ptr());
+     }
+ }
+ 
+@@ -637,17 +646,17 @@ fn draw_through_the_list(dev: &ID3D12Device, rs: &ID3D12RootSignature, ps: &[u8]
+         list.RSSetViewports(&[D3D12_VIEWPORT { Width: DIM as f32, Height: DIM as f32, MaxDepth: 1.0, ..Default::default() }]);
+         let title = TitleCalls::new();
+         // (the console's slots: its SetGraphicsRootSignature and DispatchMesh are not at the PC's)
+-        let topology = |t: i32| title.call(raw, 20, [t as usize, 0, 0]);
+-        let scissors = |left: i32, top: i32| title.call(raw, 22, [1, scissor(left, top).as_ptr() as usize, 0]);
+-        let pipeline = |p: &ID3D12PipelineState| title.call(raw, 25, [p.as_raw() as usize, 0, 0]);
+-        let dispatch_mesh = |x: usize, y: usize, z: usize| title.call(raw, 127, [x, y, z]);
++        let topology = |t: i32| title.call(raw, 20, &[t as usize, 0, 0]);
++        let scissors = |left: i32, top: i32| title.call(raw, 22, &[1, scissor(left, top).as_ptr() as usize, 0]);
++        let pipeline = |p: &ID3D12PipelineState| title.call(raw, 25, &[p.as_raw() as usize, 0, 0]);
++        let dispatch_mesh = |x: usize, y: usize, z: usize| title.call(raw, 127, &[x, y, z]);
+         // the title's own shader-visible heap: the shared one is on the list from then on
+         let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 16, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default() };
+         let mut title_heap: Option<ID3D12DescriptorHeap> = None;
+-        title.call(dev.as_raw(), 14, [&desc as *const _ as usize, &ID3D12DescriptorHeap::IID as *const _ as usize, &mut title_heap as *mut _ as usize]);
++        title.call(dev.as_raw(), 14, &[&desc as *const _ as usize, &ID3D12DescriptorHeap::IID as *const _ as usize, &mut title_heap as *mut _ as usize]);
+         let title_heap = title_heap.unwrap();
+-        title.call(raw, 32, [1, &title_heap.as_raw() as *const _ as usize, 0]);
+-        title.call(raw, 34, [rs.as_raw() as usize, 0, 0]);
++        title.call(raw, 32, &[1, &title_heap.as_raw() as *const _ as usize, 0]);
++        title.call(raw, 34, &[rs.as_raw() as usize, 0, 0]);
+         // (the title's topology is no business of a DispatchMesh)
+         topology(D3D_PRIMITIVE_TOPOLOGY_LINESTRIP.0);
+         // three groups: slices with XCL_TWO_PASS_SLICE
+@@ -660,6 +669,34 @@ fn draw_through_the_list(dev: &ID3D12Device, rs: &ID3D12RootSignature, ps: &[u8]
+         pipeline(&dark);
+         scissors(0, HALF);
+         dispatch_mesh(1, 1, 1);
++        // an ExecuteIndirect of two commands, the first with no groups, in the corner left
++        let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, ..Default::default() };
++        let sig_desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 };
++        let mut sig: Option<ID3D12CommandSignature> = None;
++        title.call(dev.as_raw(), 41, &[&sig_desc as *const _ as usize, 0, &ID3D12CommandSignature::IID as *const _ as usize, &mut sig as *mut _ as usize]);
++        let sig = sig.unwrap();
++        // (a title's buffer: in unified memory, its GPU address is where the CPU writes it)
++        let buf_desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: 4096,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
++        let mut args: Option<ID3D12Resource> = None;
++        title.call(dev.as_raw(), 27, &[&heap_props as *const _ as usize, 0, &buf_desc as *const _ as usize, D3D12_RESOURCE_STATE_GENERIC_READ.0 as usize, 0, &ID3D12Resource::IID as *const _ as usize, &mut args as *mut _ as usize]);
++        let args = args.unwrap();
++        let mut at = std::ptr::null_mut();
++        args.Map(0, None, Some(&mut at)).unwrap();
++        let commands: [u32; 9] = [3, 0, 1, 2, 1, 1, 1, 1, 1];
++        std::ptr::copy_nonoverlapping(commands.as_ptr(), at as *mut u32, commands.len());
++        *(at as *mut u32).add(16) = 2;
++        scissors(HALF, HALF);
++        title.call(raw, 59, &[sig.as_raw() as usize, 3, args.as_raw() as usize, 0, args.as_raw() as usize, 64]);
+ 
+         let mut barrier = D3D12_RESOURCE_BARRIER {
+             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+@@ -697,7 +734,7 @@ fn draw_through_the_list(dev: &ID3D12Device, rs: &ID3D12RootSignature, ps: &[u8]
+                 let want = match (x < HALF as usize, y < HALF as usize) {
+                     (_, true) => [1.0, 0.0, 0.0, 1.0],
+                     (true, false) => [0.5, 0.0, 0.0, 1.0],
+-                    (false, false) => clear,
++                    (false, false) => [0.5, 0.0, 0.0, 1.0],
+                 };
+                 assert_eq!(got, want, "pixel ({x}, {y})");
+             }

@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 09:31:52 +0100
+Subject: [PATCH] xcl run: hook code goes below the system DLLs under Wine
+
+The first inline hook makes retour look for a page within 2 GiB of the
+function, upwards first, one VirtualAlloc for each 4 KiB. Wine on the PS5
+has its DLLs at the top of the range the kernel lets it use, so every try
+above them is refused: 521,297 calls and 3.3 s at the start of a title.
+
+Under Wine, make that memory before the first hook, with a detour of a
+function of our own in the first hole below the module. The hooks of the
+system DLLs share it afterwards. Without such a hole a hook finds its
+memory as before.
+
+Measured on the PS5: the step took 5.04 s in the run before (3.3 s without
+Wine's message for each refusal) and 0.03 s with this, and the session log
+has no such refusals any more.
+
+The test fails without the new code (the trampoline lies above the module).
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hooks.rs | 90 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 90 insertions(+)
+
+diff --git a/crates/xcl/src/hooks.rs b/crates/xcl/src/hooks.rs
+index 364ee3a1..f0d41273 100644
+--- a/crates/xcl/src/hooks.rs
++++ b/crates/xcl/src/hooks.rs
+@@ -21,6 +21,14 @@ pub unsafe fn hook(module: &str, func: &str, detour: usize, orig: &AtomicUsize)
+     }
+     let cname = std::ffi::CString::new(func).unwrap();
+     let target = GetProcAddress(h, cname.as_ptr() as *const u8).ok_or_else(|| format!("hook: {module}!{func} not found"))?;
++    if crate::util::under_wine() {
++        static POOL: std::sync::Once = std::sync::Once::new();
++        POOL.call_once(|| {
++            if pool_below(target as usize).is_none() {
++                crate::xlog_debug!("hook {module}!{func}: no place for the code of hooks found below the module");
++            }
++        });
++    }
+     let d = RawDetour::new(target as *const (), detour as *const ()).map_err(|e| format!("hook {module}!{func}: {e}"))?;
+     orig.store(d.trampoline() as *const () as usize, Ordering::Release);
+     d.enable().map_err(|e| format!("hook {module}!{func}: {e}"))?;
+@@ -28,3 +36,85 @@ pub unsafe fn hook(module: &str, func: &str, detour: usize, orig: &AtomicUsize)
+     crate::xlog_debug!("hook {module}!{func} active");
+     Ok(())
+ }
++
++/// Make `retour`'s memory for trampolines in the first 64 KiB hole below the module of `target`.
++/// None: no hole within 1 GiB, or the detour was refused (nothing is lost: a hook then finds its
++/// memory as before).
++///
++/// `retour` puts a hook's code within 2 GiB of the function. Without memory there yet it tries
++/// every free page above the function first, one `VirtualAlloc` for each 4 KiB, and only then goes
++/// down. Wine on the PS5 has its DLLs at the top of the range the kernel lets it use, so all of
++/// the 521,297 tries above them fail: 3.3 s at the start of every title. A detour of a function
++/// of our own below the DLLs, with the block above it free, finds its memory at the first try,
++/// and the hooks of the system DLLs share that memory afterwards.
++unsafe fn pool_below(target: usize) -> Option<usize> {
++    use windows_sys::Win32::System::Memory::{
++        VirtualAlloc, VirtualFree, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
++    };
++    const BLOCK: usize = 0x1_0000;
++    /// xor rax, rax; xor rax, rax; ret: never run, long enough for a detour's jump
++    const CODE: [u8; 7] = [0x48, 0x31, 0xC0, 0x48, 0x31, 0xC0, 0xC3];
++    let query = |at: usize| {
++        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++        (VirtualQuery(at as *const _, &mut m, std::mem::size_of_val(&m)) != 0).then_some(m)
++    };
++    let mut at = (query(target)?.AllocationBase as usize & !(BLOCK - 1)).checked_sub(2 * BLOCK)?;
++    while target - at < 0x4000_0000 {
++        let m = query(at)?;
++        if m.State != MEM_FREE {
++            // (what is mapped here: go on below all of it)
++            at = (m.AllocationBase as usize & !(BLOCK - 1)).checked_sub(2 * BLOCK)?;
++            continue;
++        }
++        // (a free region is told from the address asked for upwards)
++        if m.RegionSize >= 2 * BLOCK {
++            let code = VirtualAlloc(at as *const _, BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as usize;
++            if code != 0 {
++                std::ptr::copy_nonoverlapping(CODE.as_ptr(), code as *mut u8, CODE.len());
++                return match RawDetour::new(code as *const (), pool_below as *const ()) {
++                    // (leaked: the memory stays as long as a detour uses it)
++                    Ok(d) => Some(Box::leak(Box::new(d)).trampoline() as *const () as usize),
++                    Err(_) => {
++                        VirtualFree(code as *mut _, 0, MEM_RELEASE);
++                        None
++                    }
++                };
++            }
++        }
++        at = at.checked_sub(BLOCK)?;
++    }
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use windows_sys::Win32::System::Memory::*;
++
++    /// A hook's code goes into the hole below the module, not above it: the first hole there with
++    /// two free blocks, past one that is too small.
++    #[test]
++    fn hook_code_goes_into_the_first_hole_below_the_module() {
++        const BLOCK: usize = 0x1_0000;
++        const SPAN: usize = 8 << 30;
++        unsafe {
++            // a place of its own, more than 2 GiB from everything that has a detour
++            let span = VirtualAlloc(std::ptr::null(), SPAN, MEM_RESERVE, PAGE_NOACCESS) as usize;
++            assert_ne!(span, 0);
++            assert_ne!(VirtualFree(span as *mut _, 0, MEM_RELEASE), 0);
++            let module = span + SPAN / 2;
++            let alloc = |at: usize| VirtualAlloc(at as *const _, BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as usize;
++            assert_eq!(alloc(module), module);
++            assert_eq!(alloc(module - 2 * BLOCK), module - 2 * BLOCK); // leaves a hole of one block
++            let code = [0x48u8, 0x31, 0xC0, 0x48, 0x31, 0xC0, 0xC3];
++            std::ptr::copy_nonoverlapping(code.as_ptr(), (module + 0x100) as *mut u8, code.len());
++
++            let hole = module - 3 * BLOCK..module - 2 * BLOCK;
++            let first = pool_below(module + 0x100).expect("a hole below");
++            assert!(hole.contains(&first), "{first:#x} not in {hole:#x?}");
++            let d = RawDetour::new((module + 0x100) as *const (), pool_below as *const ()).unwrap();
++            let t = d.trampoline() as *const () as usize;
++            assert!(hole.contains(&t), "{t:#x} not in {hole:#x?}");
++        }
++    }
++}

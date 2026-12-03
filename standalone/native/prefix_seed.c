@@ -8,6 +8,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../prospero-win-overlay/native/pw_prefix_registry.h"
+
 static int directory_status(const char *path, struct stat *info)
 {
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -273,4 +275,17 @@ int trinityxsx_prepare_storage(const char *source, const char *parent, const cha
         if (joined(from, sizeof(from), source, "profiles") != 0 || copy_tree(from, profiles) != 0) return -1;
     }
     return 0;
+}
+
+/* Restore the prefix's registry files that a power loss emptied or cut, from
+ * their last good copy or from the seed, and copy the good ones for the next
+ * start. Returns 0, or -1 with errno and what failed in `failed`. */
+int trinityxsx_keep_registry(const char *source, const char *root, PwRegistryLog log, char *failed, size_t failed_size)
+{
+    char prefix[PATH_MAX], seed[PATH_MAX];
+    if (joined(prefix, sizeof(prefix), root, "prefix") != 0 || joined(seed, sizeof(seed), source, "prefix") != 0) {
+        snprintf(failed, failed_size, "registry-path");
+        return -1;
+    }
+    return pw_prefix_registry_keep(prefix, seed, log, failed, failed_size);
 }

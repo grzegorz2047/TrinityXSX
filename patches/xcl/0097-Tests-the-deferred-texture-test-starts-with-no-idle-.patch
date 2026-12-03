@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:50:04 +0100
+Subject: [PATCH] Tests: the deferred texture test starts with no idle pages at
+ its address
+
+A texture is not deferred when pages are mapped at its address, also idle ones that
+a released texture left a moment ago. deferred_lazy_texture_stays_on_placeholder_*
+takes its memory from VirtualAlloc, which can give it the address of an earlier
+test's texture: "texture must start deferred", and about 12 tests after it fail on
+the locks it poisoned. The test now lets idle pages go first, with the helper that
+another test already uses for this.
+
+The test run five times in one process: 5 of 5 fail without it, with the address
+in the pages, and none of 5 with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index 8ec0f079..dc548603 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -8565,6 +8565,8 @@ pub(super) mod tests {
+             let size = tex.size() as usize;
+             let mem = VirtualAlloc(std::ptr::null(), size.next_multiple_of(0x1_0000), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+             assert!(mem != 0);
++            // (pages an earlier test's texture left idle at this address would keep it from being deferred)
++            super::super::vram::sweep_idle_pages_for_test(dev.as_raw() as usize);
+ 
+             let mut raw = std::ptr::null_mut();
+             let hr = super::super::device_x::create_placed_resource_x(

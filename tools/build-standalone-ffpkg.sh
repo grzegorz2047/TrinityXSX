@@ -71,6 +71,32 @@ download_checked() {
   }
 }
 
+download_checked_any() {
+  local dest=$1 sha=$2
+  shift 2
+  if [ -f "$dest" ] && echo "$sha  $dest" | sha256sum -c - >/dev/null 2>&1; then
+    return 0
+  fi
+  rm -f "$dest" "$dest.part"
+  local url
+  for url in "$@"; do
+    echo "==> Downloading $(basename "$dest") from $url"
+    if curl -fsSL --retry 2 --retry-delay 3 --connect-timeout 15 --max-time 180 -o "$dest.part" "$url"; then
+      if echo "$sha  $dest.part" | sha256sum -c - >/dev/null 2>&1; then
+        mv "$dest.part" "$dest"
+        return 0
+      fi
+      echo "SHA-256 mismatch from $url, trying next mirror" >&2
+      rm -f "$dest.part"
+    else
+      echo "Download failed from $url, trying next mirror" >&2
+      rm -f "$dest.part"
+    fi
+  done
+  echo "All mirrors failed for $(basename "$dest")" >&2
+  exit 1
+}
+
 fetch_commit() {
   local repo=$1 rev=$2 dir=$3
   if [ ! -d "$dir/.git" ]; then
@@ -143,11 +169,7 @@ fi
 # 4. Patched prospero-win source (HEAD stays at PROSPERO_WIN_REV for build_runner.py verification)
 pw_src="$work/prospero-win"
 fetch_commit "$PROSPERO_WIN_REPO" "$PROSPERO_WIN_REV" "$pw_src"
-echo "==> Applying patches/prospero-win"
-for p in "$root"/patches/prospero-win/*.patch; do
-  echo "    $(basename "$p")"
-  git -C "$pw_src" apply --whitespace=nowarn "$p"
-done
+bash "$root/tools/apply-prospero-win.sh" "$pw_src"
 
 # 5. Cross-compiled opus.dll (BSD-3-Clause, cached in wine_cache)
 runtime_stage="$work/xcl-runtime-stage"
@@ -181,27 +203,55 @@ if [ ! -f "$runtime_stage/opus.dll" ]; then
   cp "$cached_opus_lic" "$runtime_stage/licenses/opus-BSD-3-Clause.txt"
 fi
 
-# 6. Patched wineserver.prx + ntdll.prx + win32u.prx + report.json (cached in wine_cache)
-cached_wine="$wine_cache/wine-build"
-if [ ! -f "$cached_wine/prx/sce_module/wineserver.prx" ] || [ ! -f "$cached_wine/prx/sce_module/ntdll.prx" ] || [ ! -f "$cached_wine/prx/sce_module/win32u.prx" ] || [ ! -f "$cached_wine/report.json" ]; then
-  echo "==> Building PS5 wineserver.prx, ntdll.prx & win32u.prx (Wine ${WINE_REV:0:12})"
-  wine_src="$work/wine-source"
+# The pinned Wine's source and a host build of it, configured only: step 6 makes its tools, step 7 its Unix side
+wine_src="$work/wine-source"
+host_build="$work/wine-host-tools"
+configure_host_wine() {
   fetch_commit "$WINE_REPO" "$WINE_REV" "$wine_src"
-
-  host_build="$work/wine-host-tools"
   mkdir -p "$host_build"
-  if [ ! -x "$host_build/tools/winebuild/winebuild" ]; then
-    (
-      cd "$host_build"
-      "$wine_src/configure" --enable-archs=i386,x86_64 --disable-tests \
-        --without-x --without-freetype --without-wayland --without-gstreamer >/dev/null
-      make -j"$jobs" tools/winebuild/winebuild tools/widl/widl tools/winegcc/winegcc tools/wrc/wrc tools/wmc/wmc >/dev/null
-    )
-  fi
+  [ -f "$host_build/Makefile" ] || (
+    cd "$host_build"
+    "$wine_src/configure" --enable-archs=i386,x86_64 --disable-tests \
+      --without-x --without-freetype --without-wayland --without-gstreamer >/dev/null
+  )
+}
+
+# 6. Patched Wine modules + report.json (cached in wine_cache); build_runner.py names the files it takes
+cached_wine="$wine_cache/wine-build"
+wine_files=$(PYTHONPATH="$root" python3 -c \
+  'from standalone.native.build_runner import WINE_BUILD_FILES; print(*WINE_BUILD_FILES, sep="\n")')
+# The cache is only good for the sources it was built from; the same file names do not show that.
+wine_stamp=$(PYTHONPATH="$root" python3 -c \
+  'import pathlib, sys; from standalone.native.build_runner import wine_build_stamp; print(wine_build_stamp(pathlib.Path(sys.argv[1])))' \
+  "$pw_src")
+wine_cached=1
+[ "$(cat "$cached_wine/source.stamp" 2>/dev/null)" = "$wine_stamp" ] || wine_cached=0
+for file in $wine_files; do
+  [ -f "$cached_wine/$file" ] || wine_cached=0
+done
+if [ "$wine_cached" = 0 ]; then
+  echo "==> Building PS5 Wine modules (Wine ${WINE_REV:0:12})"
+  configure_host_wine
+  make -C "$host_build" -j"$jobs" \
+    tools/winebuild/winebuild tools/widl/widl tools/winegcc/winegcc tools/wrc/wrc tools/wmc/wmc >/dev/null
+  # wrc and wmc look for locale.nls in their own build tree first; the targets above do not put it
+  # there, and without it gdi32 and kernelbase do not build.
+  mkdir -p "$host_build/nls"
+  cp "$wine_src/nls/locale.nls" "$host_build/nls/locale.nls"
 
   wine_ps5_work="$work/wine-ps5"
   rm -rf "$wine_ps5_work"
-  bash "$pw_src/tools/build_wine_ps5.sh" \
+  ft_ver=$(sed -n 's/^FREETYPE_VERSION=//p' "$pw_src/tools/build_wine_ps5.sh" | head -n1)
+  ft_sha=$(sed -n 's/^FREETYPE_SHA256=//p' "$pw_src/tools/build_wine_ps5.sh" | head -n1)
+  ft_tar=""
+  if [ -n "$ft_ver" ] && [ -n "$ft_sha" ]; then
+    ft_tar="$wine_cache/freetype-${ft_ver}.tar.xz"
+    download_checked_any "$ft_tar" "$ft_sha" \
+      "https://download-mirror.savannah.gnu.org/releases/freetype/freetype-${ft_ver}.tar.xz" \
+      "https://downloads.sourceforge.net/project/freetype/freetype2/${ft_ver}/freetype-${ft_ver}.tar.xz" \
+      "https://download.savannah.gnu.org/releases/freetype/freetype-${ft_ver}.tar.xz"
+  fi
+  PROSPERO_FREETYPE_TARBALL="$ft_tar" bash "$pw_src/tools/build_wine_ps5.sh" \
     --work "$wine_ps5_work" \
     --source "$wine_src" \
     --host-tools "$host_build" \
@@ -211,21 +261,45 @@ if [ ! -f "$cached_wine/prx/sce_module/wineserver.prx" ] || [ ! -f "$cached_wine
     --jobs "$jobs"
 
   rm -rf "$cached_wine"
-  mkdir -p "$cached_wine/prx/sce_module"
-  cp "$wine_ps5_work/prx/sce_module/wineserver.prx" "$cached_wine/prx/sce_module/wineserver.prx"
-  cp "$wine_ps5_work/prx/sce_module/ntdll.prx" "$cached_wine/prx/sce_module/ntdll.prx"
-  cp "$wine_ps5_work/prx/sce_module/win32u.prx" "$cached_wine/prx/sce_module/win32u.prx"
-  cp "$wine_ps5_work/report.json" "$cached_wine/report.json"
+  for file in $wine_files; do
+    mkdir -p "$(dirname "$cached_wine/$file")"
+    cp "$wine_ps5_work/$file" "$cached_wine/$file"
+  done
+  # Last, so that an interrupted copy is not taken for a finished one
+  echo "$wine_stamp" > "$cached_wine/source.stamp"
 fi
 
-# 7. Clean PS5 console prefix seed (cached in wine_cache)
+# 7. Clean PS5 console prefix seed (cached in wine_cache), made by the release's own Windows modules: for the
+# host they only lack the Unix side, which is built here from the same Wine revision. Ubuntu's Wine is older and
+# writes nothing for 32-bit games without its i386 packages, which often cannot be installed on GitHub's runners.
 cached_prefix="$wine_cache/prefix-seed"
-if [ ! -f "$cached_prefix/system.reg" ] || [ ! -f "$cached_prefix/dosdevices/.pw-symlinks" ]; then
+# The check that step 11 makes: a cached seed that it would refuse is made again
+if ! PYTHONPATH="$root" python3 -c \
+  'import pathlib, sys; from standalone.stage import verify_prefix_seed; verify_prefix_seed(pathlib.Path(sys.argv[1]))' \
+  "$cached_prefix" 2>/dev/null; then
+  echo "==> Building the host side of Wine ${WINE_REV:0:12} for the prefix seed"
+  configure_host_wine
+  # Without fonts, as here, Wine would save stack garbage as the menu height
+  git -C "$wine_src" apply "$pw_src"/wine/patches/0410-*.patch
+  unix_side=$(grep -oE '(^dlls/[^ :]+\.so|include/[^ :]+\.winmd):' "$host_build/Makefile" | tr -d : | sort -u)
+  # shellcheck disable=SC2086
+  make -C "$host_build" -j"$jobs" $unix_side tools/wine/wine server/wineserver \
+    loader/wine loader/wine-preloader loader/wine.inf >/dev/null
+  rm -rf "$work/wine-host"
+  unzip -q "$pw_zip" 'PPSA99995/win/wine/*' -x '*/x86_64-unix/*' -d "$work/wine-host"
+  host_wine="$work/wine-host/PPSA99995/win/wine"
+  mkdir -p "$host_wine"/{bin,lib/wine/x86_64-unix,share/wine/winmd}
+  cp "$host_build"/{tools/wine/wine,server/wineserver} "$host_wine/bin/"
+  cp "$host_build"/dlls/*/*.so "$host_build"/loader/{wine,wine-preloader} "$host_wine/lib/wine/x86_64-unix/"
+  cp "$host_build"/include/*.winmd "$host_wine/share/wine/winmd/"
+  cp "$host_build/loader/wine.inf" "$host_wine/share/wine/"
   echo "==> Initializing clean PS5 console Wine prefix seed"
   rm -rf "$cached_prefix"
   PYTHONPATH="$root" python3 -m standalone.native.build_prefix_seed \
     --release-zip "$pw_zip" \
-    --output "$cached_prefix"
+    --output "$cached_prefix" \
+    --wine "$host_wine/bin/wine" \
+    --wineserver "$host_wine/bin/wineserver"
 fi
 
 # 8. Bundled MIT lapy.elf one-shot helper for PPSA83601

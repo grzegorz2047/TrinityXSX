@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@localhost>
+Date: Sun, 29 Nov 2026 02:29:23 +0100
+Subject: [PATCH] Wire win32u toast overlay into Wine PRX build
+
+Expose the toast ring/sink helpers and include win32u toast patch wiring in
+tools/build_wine_ps5.sh and host tests.
+---
+ tests/test_build_wine_ps5.py | 12 ++++++++++-
+ tests/test_pw_wine_sink.c    | 42 ++++++++++++++++++++++++++++++++++++
+ tools/build_wine_ps5.sh      | 10 ++++++++-
+ wine/ps5/pw_wine_sink.c      | 41 +++++++++++++++++++++++++++++++++++
+ wine/ps5/pw_wine_sink.h      |  8 +++++++
+ 5 files changed, 111 insertions(+), 2 deletions(-)
+
+diff --git a/tests/test_build_wine_ps5.py b/tests/test_build_wine_ps5.py
+index 8ccf8fd..70565a8 100644
+--- a/tests/test_build_wine_ps5.py
++++ b/tests/test_build_wine_ps5.py
+@@ -284,15 +284,25 @@ def check_vk_runtime_staging() -> None:
+         headers = []
+         for family, module, name in [('time', 'ntdll', 'pw_qpc_clock.h'),
+                                      ('menu', 'ntdll', 'pw_title_menu.h'),
++                                     ('menu', 'ntdll', 'pw_title_toast.h'),
+                                      ('input', 'win32u', 'pw_key_shared.h')]:
+             if f'wine/ps5/{family}/' not in block:
+                 continue
+             original = base / f'wine/ps5/{family}/{name}'
+-            original.parent.mkdir(parents=True)
++            original.parent.mkdir(parents=True, exist_ok=True)
+             original.write_text(f'{family} shared ABI fixture\n')
+             target = source / f'dlls/{module}/{name}'
+             target.parent.mkdir(parents=True, exist_ok=True)
+             headers.append((original, target))
++        for src_name, dst_name in [('pw_toast.h', 'pw_toast.h'), ('pw_toast.c', 'pw_toast_impl.h')]:
++            if f'src/{src_name}' not in block:
++                continue
++            original = base / 'src' / src_name
++            original.parent.mkdir(parents=True, exist_ok=True)
++            original.write_text(f'{src_name} fixture\n')
++            target = source / 'dlls/win32u' / dst_name
++            target.parent.mkdir(parents=True, exist_ok=True)
++            headers.append((original, target))
+         helper = base / 'tools/stage_vk_batch.py'
+         helper.write_text('import sys, pathlib\nassert sys.argv[1:] == ["--source", '
+                           + repr(str(source)) + ', "--repo", ' + repr(str(base))
+diff --git a/tests/test_pw_wine_sink.c b/tests/test_pw_wine_sink.c
+index 0b683e0..81f9993 100644
+--- a/tests/test_pw_wine_sink.c
++++ b/tests/test_pw_wine_sink.c
+@@ -219,6 +219,47 @@ static void test_menu(void)
+     assert(got.sequence==6 && !got.open && !got.title[0]);
+ }
+ 
++static void test_toast(void)
++{
++    struct pw_title_toast got,toast;
++    memset(&got,0xa5,sizeof(got));
++    pw_wine_toast(&got);
++    assert(got.version==PW_TITLE_TOAST_VERSION && !got.visible && !got.line1[0]);
++    pw_wine_toast(NULL);
++
++    memset(&toast,0,sizeof(toast));
++    toast.visible=1;toast.accent=PW_TITLE_TOAST_ACCENT_AMBER;toast.duration_ms=3300;
++    toast.created_ns=123456789ull;
++    strcpy(toast.line1,"PC K+M ACTIVE");strcpy(toast.line2,"F9 MENU");
++    pw_wine_set_toast(&toast);
++    pw_wine_toast(&got);
++    assert(got.version==PW_TITLE_TOAST_VERSION && got.sequence==1 && got.visible==1);
++    assert(got.accent==PW_TITLE_TOAST_ACCENT_AMBER && got.duration_ms==3300);
++    assert(got.created_ns==123456789ull && !strcmp(got.line1,"PC K+M ACTIVE") && !strcmp(got.line2,"F9 MENU"));
++
++    /* Re-posting increments sequence so repeated notifications refresh fade-in. */
++    pw_wine_set_toast(&toast);
++    pw_wine_toast(&got);
++    assert(got.sequence==2);
++
++    /* Out-of-range accent and duration are clamped; strings terminated. */
++    toast.accent=99;toast.duration_ms=50;
++    memset(toast.line1,'A',sizeof(toast.line1));
++    memset(toast.line2,'B',sizeof(toast.line2));
++    pw_wine_set_toast(&toast);
++    pw_wine_toast(&got);
++    assert(got.sequence==3 && got.accent==PW_TITLE_TOAST_ACCENT_MINT && got.duration_ms==500);
++    assert(strlen(got.line1)==PW_TITLE_TOAST_COLUMNS-1 && strlen(got.line2)==PW_TITLE_TOAST_COLUMNS-1);
++
++    /* Clearing hides toast; clearing again keeps sequence unchanged. */
++    pw_wine_set_toast(NULL);
++    pw_wine_toast(&got);
++    assert(!got.visible && !got.line1[0]);
++    pw_wine_set_toast(NULL);
++    pw_wine_toast(&got);
++    assert(!got.visible);
++}
++
+ int main(void)
+ {
+     uint32_t frame[4*3];
+@@ -364,5 +405,6 @@ int main(void)
+     assert(!pw_wine_rumble_at(PW_WINE_PADS,&left,&right));
+     test_display_release();
+     test_menu();
++    test_toast();
+     return 0;
+ }
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+index 40ab6f5..9e732d7 100755
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -263,8 +263,14 @@ cp "$root/wine/ps5/time/pw_qpc_clock.h" "$tree/dlls/ntdll/pw_qpc_clock.h" ||
+     fail "cannot stage shared-clock ABI"
+ cp "$root/wine/ps5/menu/pw_title_menu.h" "$tree/dlls/ntdll/pw_title_menu.h" ||
+     fail "cannot stage title-menu ABI"
++cp "$root/wine/ps5/menu/pw_title_toast.h" "$tree/dlls/ntdll/pw_title_toast.h" ||
++    fail "cannot stage title-toast ABI"
+ cp "$root/wine/ps5/input/pw_key_shared.h" "$tree/dlls/win32u/pw_key_shared.h" ||
+     fail "cannot stage shared-input ABI"
++cp "$root/src/pw_toast.h" "$tree/dlls/win32u/pw_toast.h" ||
++    fail "cannot stage toast header"
++cp "$root/src/pw_toast.c" "$tree/dlls/win32u/pw_toast_impl.h" ||
++    fail "cannot stage toast rasterizer"
+ 
+ cflags=${CFLAGS:--g -O2}
+ 
+@@ -275,7 +281,8 @@ stamp=$(
+       for patch in $ordered; do cat "$patches/$patch"; done
+       cat "$root/tools/stage_vk_batch.py" "$root/tools/generate_vk_codecs.py" "$root"/wine/ps5/pw_vk_*.[ch] \
+           "$root"/wine/ps5/vulkan/*.[ch] "$root/wine/ps5/time/pw_qpc_clock.h" "$root/wine/ps5/input/pw_key_shared.h" \
+-          "$root/wine/ps5/menu/pw_title_menu.h"; } | sha256sum | cut -c1-64)
++          "$root/wine/ps5/menu/pw_title_menu.h" "$root/wine/ps5/menu/pw_title_toast.h" \
++          "$root/src/pw_toast.h" "$root/src/pw_toast.c"; } | sha256sum | cut -c1-64)
+ build=$work/build
+ if [ ! -f "$build/Makefile" ] || [ "$(cat "$build/.prospero-stamp" 2>/dev/null)" != "$stamp" ]; then
+     rm -rf "$build"
+@@ -423,6 +430,7 @@ if [ "$prx_status" = 0 ]; then
+         pw_wine_present pw_wine_next_input pw_wine_input_fd \
+         pw_wine_set_pad pw_wine_rumble pw_wine_pad pw_wine_set_rumble pw_wine_set_menu pw_wine_menu \
+         pw_wine_set_pad_at pw_wine_rumble_at pw_wine_pad_at pw_wine_set_rumble_at pw_wine_pads_wanted pw_wine_pad_changes \
++        pw_wine_set_toast pw_wine_toast \
+         pw_wine_set_audio_sink pw_wine_audio_available pw_wine_audio_output \
+         __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
+         __wine_ps5_set_segv_hook __wine_ps5_set_segv_unresolved_hook pw_wine_set_display_release pw_wine_release_display \
+diff --git a/wine/ps5/pw_wine_sink.c b/wine/ps5/pw_wine_sink.c
+index defa062..18fa6d1 100644
+--- a/wine/ps5/pw_wine_sink.c
++++ b/wine/ps5/pw_wine_sink.c
+@@ -22,6 +22,8 @@ static uint32_t pad_changes;
+ static uint32_t rumble_left[PW_WINE_PADS],rumble_right[PW_WINE_PADS],rumble_changed[PW_WINE_PADS];
+ static uint32_t pads_wanted;
+ static struct pw_title_menu menu_state={.version=PW_TITLE_MENU_VERSION};
++static struct pw_title_toast toast_state={.version=PW_TITLE_TOAST_VERSION};
++static uint32_t toast_visible_atomic;
+ /* Audio has its own lock: its sink blocks for a grain, which must not hold
+  * up frames or input. */
+ static pthread_mutex_t audio_lock=PTHREAD_MUTEX_INITIALIZER;
+@@ -278,3 +280,42 @@ void pw_wine_menu(struct pw_title_menu *menu)
+     *menu=menu_state;
+     pthread_mutex_unlock(&lock);
+ }
++void pw_wine_set_toast(const struct pw_title_toast *toast)
++{
++    struct pw_title_toast next={.version=PW_TITLE_TOAST_VERSION};
++    if(toast && toast->visible && toast->line1[0]) {
++        next.visible=1;
++        next.accent=toast->accent<=PW_TITLE_TOAST_ACCENT_CORAL?toast->accent:PW_TITLE_TOAST_ACCENT_MINT;
++        next.duration_ms=toast->duration_ms?toast->duration_ms:3300u;
++        if(next.duration_ms<500u)next.duration_ms=500u;
++        if(next.duration_ms>15000u)next.duration_ms=15000u;
++        next.created_ns=toast->created_ns;
++        memcpy(next.line1,toast->line1,sizeof(next.line1));
++        next.line1[sizeof(next.line1)-1]=0;
++        memcpy(next.line2,toast->line2,sizeof(next.line2));
++        next.line2[sizeof(next.line2)-1]=0;
++    }
++    pthread_mutex_lock(&lock);
++    if(next.visible) {
++        next.sequence=toast_state.sequence+1;
++        toast_state=next;
++        __atomic_store_n(&toast_visible_atomic,1u,__ATOMIC_RELEASE);
++    } else if(toast_state.visible) {
++        next.sequence=toast_state.sequence+1;
++        toast_state=next;
++        __atomic_store_n(&toast_visible_atomic,0u,__ATOMIC_RELEASE);
++    }
++    pthread_mutex_unlock(&lock);
++}
++void pw_wine_toast(struct pw_title_toast *toast)
++{
++    if(!toast)return;
++    if(!__atomic_load_n(&toast_visible_atomic,__ATOMIC_ACQUIRE)) {
++        memset(toast,0,sizeof(*toast));
++        toast->version=PW_TITLE_TOAST_VERSION;
++        return;
++    }
++    pthread_mutex_lock(&lock);
++    *toast=toast_state;
++    pthread_mutex_unlock(&lock);
++}
+diff --git a/wine/ps5/pw_wine_sink.h b/wine/ps5/pw_wine_sink.h
+index 5dedb51..278a7d8 100644
+--- a/wine/ps5/pw_wine_sink.h
++++ b/wine/ps5/pw_wine_sink.h
+@@ -3,6 +3,7 @@
+ #define PW_WINE_SINK_H
+ #include <stdint.h>
+ #include "menu/pw_title_menu.h"
++#include "menu/pw_title_toast.h"
+ 
+ /* The meeting point between the title and Wine's PS5 user driver. ntdll
+  * links it: the title reaches the set/post calls through ntdll.prx's
+@@ -92,6 +93,10 @@ uint32_t pw_wine_pads_wanted(void);
+ /* The menu to draw, or NULL to close it. The sink sets version and
+  * sequence, clamps lines and selected, and terminates every string. */
+ void pw_wine_set_menu(const struct pw_title_menu *menu);
++/* A short semi-transparent notification toast to draw, or NULL to hide it.
++ * The sink sets version and sequence, clamps accent and duration, and
++ * terminates every string. */
++void pw_wine_set_toast(const struct pw_title_toast *toast);
+ 
+ /* Driver side. -1 when no sink is set or the arguments are invalid. */
+ int pw_wine_present(const void *bgra,uint32_t width,uint32_t height,uint32_t stride);
+@@ -110,6 +115,9 @@ int pw_wine_pad(PwWinePad *pad);
+ /* The newest menu snapshot; a closed menu reads as zeros apart from
+  * version and sequence. */
+ void pw_wine_menu(struct pw_title_menu *menu);
++/* The newest toast snapshot; a hidden toast reads as zeros apart from
++ * version and sequence (fast atomic check when hidden). */
++void pw_wine_toast(struct pw_title_toast *toast);
+ 
+ /* How many times a controller (any slot) connected or disconnected. Each time also
+  * wakes the input fd, so the driver can tell the game's windows that a

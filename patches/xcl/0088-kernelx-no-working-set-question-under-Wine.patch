@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:26:13 +0100
+Subject: [PATCH] kernelx: no working-set question under Wine
+
+`committed_page_in` asks whether a page is in the working set before it asks
+VirtualQuery, which is slower on Windows. Wine answers from /proc/self/pagemap,
+which the PS5 does not have: there the answer is always no, after a wait for the
+address space's lock that VirtualQuery then takes again.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/kernelx.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index 26bdd79f..eb189a70 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -3037,8 +3037,11 @@ fn committed_page_in(a: usize, run: &mut StateRun) -> bool {
+     // A page in the working set is committed: asking for that is one entry, where VirtualQuery
+     // walks the page table to the end of the committed range the page is in (gigabytes of
+     // homes: 0.25 ms a page, and a scatter of pages from their homes grew with its square).
++    // Not under Wine: without /proc/self/pagemap (the PS5) the answer is always no, after a wait
++    // for the lock VirtualQuery then takes again.
+     let mut ws = windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: a as *mut c_void, ..Default::default() };
+-    if unsafe { windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx(thr::GetCurrentProcess(), &mut ws as *mut _ as *mut c_void, std::mem::size_of_val(&ws) as u32) } != 0
++    if !crate::util::under_wine()
++        && unsafe { windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx(thr::GetCurrentProcess(), &mut ws as *mut _ as *mut c_void, std::mem::size_of_val(&ws) as u32) } != 0
+         && unsafe { ws.VirtualAttributes.Flags } & 1 != 0
+     {
+         return true;

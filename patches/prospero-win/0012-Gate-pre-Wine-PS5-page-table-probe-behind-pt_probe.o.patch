@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:01:33 +0100
+Subject: [PATCH] Gate pre-Wine PS5 page-table probe behind pt_probe.on and log
+ post-munmap stats
+
+Keep normal startup free of direct-memory probe overhead by running probe_gpu_only_page_tables only when <data_root>/pt_probe.on exists, and log u1/u2/u3 page-table counts after each sceKernelMunmap so map30/fix30 deltas are unambiguously separated from prior unmaps.
+---
+ native/wine64_main.c | 119 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 119 insertions(+)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 14364b8..7958268 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -298,6 +298,13 @@ int sceKernelGetModuleInfo(int32_t handle, void *info);
+ int sceKernelAvailableFlexibleMemorySize(size_t *bytes);
+ size_t sceKernelGetDirectMemorySize(void);
+ int sceKernelAvailableDirectMemorySize(int64_t start, int64_t end, size_t alignment, int64_t *address, size_t *bytes);
++int sceKernelReserveVirtualRange(void **address, size_t bytes, int flags, size_t alignment);
++int sceKernelAllocateDirectMemory(int64_t start, int64_t end, size_t bytes, size_t alignment, int type, int64_t *offset);
++int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type, int64_t *offset);
++int sceKernelMapDirectMemory(void **address, size_t bytes, int protection, int flags, int64_t offset, size_t alignment);
++int sceKernelMprotect(const void *address, size_t bytes, int protection);
++int sceKernelMunmap(void *address, size_t bytes);
++int sceKernelReleaseDirectMemory(int64_t offset, size_t bytes);
+ int sceKernelGetPageTableStats(int *cpu_total, int *cpu_free, int *gpu_total, int *gpu_free);
+ 
+ /* libkernel's description of one mapping of the title's own address space
+@@ -407,6 +414,117 @@ static void sample_page_tables(void)
+     note_page_table_stats(status, cpu_total, cpu_free, gpu_total, gpu_free);
+ }
+ 
++/* One-shot pre-Wine probe on a throwaway 16 MiB (8x 2 MiB) direct-memory
++ * block, run single-threaded before Wine starts so hardware page-table deltas
++ * have zero background thread noise. Measures for one direct-memory type:
++ * - map33: MAP_FIXED 0x33 over reserved range + touch 1 byte per 2 MiB
++ * - mprot30: sceKernelMprotect(..., 0x30) (GPU-only, NO CPU access)
++ * - remap1: MAP_FIXED 0x33 of one 64 KiB tile in block 0 only (leaving blocks 1..7 untouched)
++ * - map30: direct 16 MiB 0x30 map (GPU-only)
++ * - fix30: 8x 64 KiB MAP_FIXED 0x30 tiles across 8 distinct 2 MiB blocks
++ * - end: stats after full unmap + release (verifies zero noise and zero leak). */
++static void probe_gpu_only_page_tables_one(FILE *fp, size_t dmem_pool, int mem_type)
++{
++    const size_t blocks = 8;
++    const size_t align = (size_t)2 << 20;
++    const size_t bytes = blocks * align;
++    const size_t tile = (size_t)64 << 10;
++    int64_t phys = -1;
++    void *at = NULL, *at2 = NULL, *rv = NULL;
++    int ct = 0, gt = 0;
++    int hw_rc = -1;
++    int base_c = -1, base_g = -1, end_c = -1, end_g = -1;
++    int m33_c = -1, m33_g = -1, mp_c = -1, mp_g = -1, rm_c = -1, rm_g = -1;
++    int u1_c = -1, u1_g = -1, u2_c = -1, u2_g = -1, u3_c = -1, u3_g = -1;
++    int m30_c = -1, m30_g = -1, f30_c = -1, f30_g = -1;
++    int rc_alloc, rc_m33 = -1, rc_mp = -1, rc_rm = -1, rc_m30 = -1, rc_f30 = -1;
++    const char *alloc_api = "direct";
++    char line[640];
++
++    rc_alloc = sceKernelAllocateDirectMemory(0, (int64_t)dmem_pool, bytes, align, mem_type, &phys);
++    if (rc_alloc != 0) {
++        alloc_api = "main";
++        rc_alloc = sceKernelAllocateMainDirectMemory(bytes, align, mem_type, &phys);
++    }
++    if (rc_alloc != 0) {
++        snprintf(line, sizeof(line), "PW_WINE64 pt_probe type=%d api=%s alloc=%d",
++                 mem_type, alloc_api, rc_alloc);
++        PS5LOG_LOG("%s", line);
++        if (fp) fprintf(fp, "%s\n", line);
++        return;
++    }
++
++    hw_rc = sceKernelGetPageTableStats(&ct, &base_c, &gt, &base_g);
++    rc_m33 = sceKernelReserveVirtualRange(&at, bytes, 0, align);
++    if (rc_m33 == 0 && at) {
++        void *p = at;
++        rc_m33 = sceKernelMapDirectMemory(&p, bytes, 0x33, 0x10, phys, align);
++        if (rc_m33 == 0) {
++            for (size_t i = 0; i < blocks; i++)
++                ((volatile uint8_t *)at)[i * align] = 1;
++            (void)sceKernelGetPageTableStats(&ct, &m33_c, &gt, &m33_g);
++            rc_mp = sceKernelMprotect(at, bytes, 0x30);
++            (void)sceKernelGetPageTableStats(&ct, &mp_c, &gt, &mp_g);
++            {
++                void *p0 = at;
++                rc_rm = sceKernelMapDirectMemory(&p0, tile, 0x33, 0x10, phys, tile);
++                if (rc_rm == 0) ((volatile uint8_t *)at)[0] = 2;
++                (void)sceKernelGetPageTableStats(&ct, &rm_c, &gt, &rm_g);
++            }
++        }
++        (void)sceKernelMunmap(at, bytes);
++        (void)sceKernelGetPageTableStats(&ct, &u1_c, &gt, &u1_g);
++    }
++    rc_m30 = sceKernelMapDirectMemory(&at2, bytes, 0x30, 0, phys, align);
++    if (rc_m30 == 0 && at2) {
++        (void)sceKernelGetPageTableStats(&ct, &m30_c, &gt, &m30_g);
++        (void)sceKernelMunmap(at2, bytes);
++        (void)sceKernelGetPageTableStats(&ct, &u2_c, &gt, &u2_g);
++    }
++    rc_f30 = sceKernelReserveVirtualRange(&rv, bytes, 0, align);
++    if (rc_f30 == 0 && rv) {
++        rc_f30 = 0;
++        for (size_t i = 0; i < blocks; i++) {
++            void *pi = (char *)rv + i * align;
++            int ri = sceKernelMapDirectMemory(&pi, tile, 0x30, 0x10, phys, tile);
++            if (ri != 0 && rc_f30 == 0) rc_f30 = ri;
++        }
++        (void)sceKernelGetPageTableStats(&ct, &f30_c, &gt, &f30_g);
++        (void)sceKernelMunmap(rv, bytes);
++        (void)sceKernelGetPageTableStats(&ct, &u3_c, &gt, &u3_g);
++    }
++    (void)sceKernelReleaseDirectMemory(phys, bytes);
++    (void)sceKernelGetPageTableStats(&ct, &end_c, &gt, &end_g);
++    snprintf(line, sizeof(line),
++             "PW_WINE64 pt_probe type=%d api=%s blocks=%u hw_rc=%d base=%d/%d "
++             "map33=%d/%d(rc=%d) mprot30=%d/%d(rc=%d) remap1=%d/%d(rc=%d) u1=%d/%d "
++             "map30=%d/%d(rc=%d) u2=%d/%d fix30=%d/%d(rc=%d) u3=%d/%d end=%d/%d",
++             mem_type, alloc_api, (unsigned)blocks, hw_rc, base_c, base_g,
++             m33_c, m33_g, rc_m33, mp_c, mp_g, rc_mp, rm_c, rm_g, rc_rm, u1_c, u1_g,
++             m30_c, m30_g, rc_m30, u2_c, u2_g, f30_c, f30_g, rc_f30, u3_c, u3_g, end_c, end_g);
++    PS5LOG_LOG("%s", line);
++    if (fp) fprintf(fp, "%s\n", line);
++}
++
++static void probe_gpu_only_page_tables(const char *root)
++{
++    size_t dmem_pool;
++    char flag_path[PW_WINE_LIBRARY_PATH + 32];
++    char out_path[PW_WINE_LIBRARY_PATH + 32];
++    FILE *fp = NULL;
++
++    if (!root || !root[0]) return;
++    snprintf(flag_path, sizeof(flag_path), "%s/pt_probe.on", root);
++    if (access(flag_path, F_OK) != 0) return;
++    dmem_pool = sceKernelGetDirectMemorySize();
++    if (!dmem_pool) return;
++    snprintf(out_path, sizeof(out_path), "%s/pt_probe.txt", root);
++    fp = fopen(out_path, "w");
++    probe_gpu_only_page_tables_one(fp, dmem_pool, 12);
++    probe_gpu_only_page_tables_one(fp, dmem_pool, 3);
++    if (fp) fclose(fp);
++}
++
+ /* How many hardware page tables the process's mappings take, estimated from
+  * the mappings (pw_page_tables.h): every 2 MiB block mapped other than as one
+  * aligned direct-memory superpage takes one, on the CPU and, with GPU access,
+@@ -2221,6 +2339,7 @@ int main(int argc, char **argv)
+     status = pw_diagnostics_open(library_root, PW_BUILD_ID,
+                                  launch.app ? launch.app->id : "launcher", launch.cycle);
+     trinityxsx_startup("library-ready", status, launch.mode);
++    probe_gpu_only_page_tables(library_root);
+     PS5LOG_LOG("PW_WINE64 args argc=%d mode=%s profile=%s cycle=%u refused=%u", argc,
+                launch.mode == PW_WINE_LAUNCH_GAME ? "game" : "launcher",
+                launch.app ? launch.app->id : "-", (unsigned)launch.cycle, launch.refused);

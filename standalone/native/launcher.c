@@ -21,6 +21,8 @@ int sceSystemServiceLoadExec(const char *path, char *const arguments[]);
 
 int trinityxsx_prepare_storage(const char *source, const char *parent, const char *root, const char **step);
 int trinityxsx_sync_runtime(const char *source, const char *root, const char **step);
+int trinityxsx_keep_registry(const char *source, const char *root, void (*log)(const char *event, int status),
+                             char *failed, size_t failed_size);
 
 #include "trinityxsx_problem.h"
 
@@ -86,6 +88,9 @@ int main(int argc, char **argv)
     char *arguments[] = { default_profile, default_cycle, NULL };
     const char *target = targets[0];
     char *const *target_arguments = arguments;
+#ifdef TRINITYXSX_WITH_SEED
+    int from_home = 1; /* or a restart that TrinityXSX asked for: the library starts from nothing */
+#endif
 
     /* On PS5, sceSystemServiceLoadExec(path, argv) passes arguments starting at
      * argv[0] without prepending an executable name, matching pw_wine_launch_parse. */
@@ -108,6 +113,9 @@ int main(int argc, char **argv)
         }
         if (strncmp(argv[i], "profile=", 8) == 0 && argv[i][8] != '\0') {
             arguments[0] = argv[i];
+#ifdef TRINITYXSX_WITH_SEED
+            from_home = 0;
+#endif
         } else if (strncmp(argv[i], "cycle=", 6) == 0 && argv[i][6] != '\0') {
             arguments[1] = argv[i];
         }
@@ -120,7 +128,15 @@ int main(int argc, char **argv)
         (void)mkdir(STORAGE_PARENT, 0777);
         (void)mkdir(STORAGE_ROOT, 0777);
         boot_log("storage-start", (int)getuid());
-        if (!library_ready(STORAGE_ROOT PROFILE_INDEX) || !library_ready(STORAGE_ROOT LIBRARY_EXE)) {
+        int installed = library_ready(STORAGE_ROOT PROFILE_INDEX) && library_ready(STORAGE_ROOT LIBRARY_EXE);
+        if (from_home) {
+            /* nothing is on the screen until the library opens */
+            int refused = trinityxsx_notice(installed ? "TrinityXSX is starting..."
+                                                      : "TrinityXSX is setting itself up. This takes a few minutes "
+                                                        "the first time. Please keep the PS5 on.");
+            if (refused) boot_log("start-notice-refused", refused);
+        }
+        if (!installed) {
             const char *failed_step = "storage-seed";
             if (trinityxsx_prepare_storage(SEED_ROOT, STORAGE_PARENT, STORAGE_ROOT, &failed_step) != 0) {
                 int error = errno;
@@ -148,6 +164,16 @@ int main(int argc, char **argv)
                 }
             } else if (synced > 0) {
                 boot_log("runtime-updated", 0);
+            }
+        }
+        /* Wine does not start with an empty or cut registry. pw_runner.bin does this
+         * again once elevated, for a prefix that only UID 0 may write. */
+        char failed[64] = "registry";
+        if (trinityxsx_keep_registry(SEED_ROOT, STORAGE_ROOT, boot_log, failed, sizeof(failed)) != 0) {
+            if (errno == EPERM || errno == EACCES) {
+                boot_log("registry-deferred", 0);
+            } else {
+                boot_log(failed, errno);
             }
         }
         boot_log("runner-start", 0);

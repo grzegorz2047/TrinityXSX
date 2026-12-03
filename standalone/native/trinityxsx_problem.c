@@ -38,6 +38,11 @@
     "3. Rename the folder \"prefix\" to \"prefix-old\" and \"profiles\" to \"profiles-old\".\n" \
     "4. Start TrinityXSX again. It sets itself up from scratch.\n"
 
+#define FULL_DISK_UPDATE \
+    "1. Free up at least 500 MB on the PS5's internal storage (for example move games or videos).\n" \
+    "2. Start TrinityXSX again. It copies the rest of its files by itself.\n" \
+    "   Do not delete or rename its folders: your games, saves and settings are still there.\n"
+
 #define PERMISSIONS \
     "1. Connect to the PS5 with an FTP program (for example FileZilla) and open /data/homebrew.\n" \
     "2. Open the PPSA83601 folder. Rename \"prefix\" to \"prefix-old\" and \"profiles\" to \"profiles-old\"\n" \
@@ -103,6 +108,12 @@ void trinityxsx_problem_lookup(const char *stage, int code, struct trinityxsx_pr
                                   : "Something already in the folder is in the way (for example a file where a "
                                     "folder should be), so the missing files could not be added.";
         out->steps = code == ENOSPC ? FULL_DISK : HALF_INSTALLED;
+    } else if (is(stage, "seed-update-failed")) { /* on an install that works, and only for ENOSPC */
+        out->notice = "TrinityXSX: the internal storage is full. Free up 500 MB and start it again to finish its update.";
+        out->what = "TrinityXSX could not copy all files of its new version to /data/homebrew/PPSA83601.";
+        out->why = "The PS5's internal storage is full. Until the files are there, 32-bit PC games may have no "
+                   "sound or not start.";
+        out->steps = FULL_DISK_UPDATE;
     } else if (is(stage, "load-exec-returned")) {
         out->notice = "TrinityXSX: the PS5 refused to start its runtime. The app's files may be damaged.";
         out->what = "The PS5 would not start TrinityXSX's runtime (pw_runner.bin).";
@@ -184,14 +195,15 @@ int trinityxsx_problem_notice(const char *stage, int code, int with_file, char *
 #ifdef TRINITYXSX_PROBLEM_HOST
 /* Host tests: the notification goes to a buffer they can read. */
 char trinityxsx_problem_last_notice[1024];
-static void notify(const char *text)
+static int notify(const char *text)
 {
     snprintf(trinityxsx_problem_last_notice, sizeof(trinityxsx_problem_last_notice), "%s", text);
+    return 0;
 }
 #else
 int sceKernelSendNotificationRequest(int device, void *request, size_t size, int blocking);
 
-static void notify(const char *text)
+static int notify(const char *text)
 {
     /* The text notification layout of the PS5 SDK's userland notify sample: target_id -1 at 0x10,
      * the message from byte 45. */
@@ -201,9 +213,17 @@ static void notify(const char *text)
     size_t length = strlen(text);
     if (length > 1024) length = 1024;
     memcpy(request + 45, text, length);
-    (void)sceKernelSendNotificationRequest(0, request, sizeof(request), 0);
+    return sceKernelSendNotificationRequest(0, request, sizeof(request), 0);
 }
 #endif
+
+int trinityxsx_notice(const char *text)
+{
+    int saved_errno = errno;
+    int result = notify(text);
+    errno = saved_errno;
+    return result;
+}
 
 static int reported;
 
@@ -236,7 +256,7 @@ int trinityxsx_problem_report(const char *root, const char *stage, int code)
         }
     }
     char notice[1024];
-    if (trinityxsx_problem_notice(stage, code, written, notice, sizeof(notice)) > 0) notify(notice);
+    if (trinityxsx_problem_notice(stage, code, written, notice, sizeof(notice)) > 0) (void)notify(notice);
     errno = saved_errno;
     return written;
 }

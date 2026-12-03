@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:18:59 +0100
+Subject: [PATCH] Recompiler: XCL_TWO_PASS_FINITE_POS replaces suspect
+ pass-through vertex positions
+
+A diagnostic switch for the PS5 GPU hang on two-pass DispatchMesh frames: with the mesh output
+zeroed the frame goes through, and with a pixel shader that does nothing it still hangs, so the
+triangles themselves hang it. =1 moves a vertex whose position is not finite, has |w| < 1e-6 or
+a coordinate past 1e6 to (0, 0, 0.5, 1); =2 moves every vertex there and keeps the counts and
+triangles, to tell positions the compute pass got wrong from a hang in exporting any triangles.
+Off by default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/gpu/dxil/geometry_tests.rs | 19 +++++++++++
+ crates/xcl/src/gpu/recomp/emit.rs         | 40 +++++++++++++++++++++++
+ 2 files changed, 59 insertions(+)
+
+diff --git a/crates/xcl/src/gpu/dxil/geometry_tests.rs b/crates/xcl/src/gpu/dxil/geometry_tests.rs
+index 92be9b1a..20b1c085 100644
+--- a/crates/xcl/src/gpu/dxil/geometry_tests.rs
++++ b/crates/xcl/src/gpu/dxil/geometry_tests.rs
+@@ -229,6 +229,25 @@ fn a_record_without_vertices_draws_no_triangles() {
+     }
+ }
+ 
++/// `XCL_TWO_PASS_FINITE_POS`'s forms replace every vertex's position as told, and still compile.
++#[test]
++fn the_position_modes_replace_every_vertex_and_compile() {
++    use crate::gpu::recomp::emit::{position_mode_from, with_positions};
++    assert_eq!([position_mode_from(None), position_mode_from(Some("1")), position_mode_from(Some(" 2 ")), position_mode_from(Some("3"))], [0, 1, 2, 0]);
++    let (_, g) = branchy_program();
++    let plain = mesh_passthrough(&g.record());
++    let loads = plain.matches("o.pos = asfloat(res.Load4(b));").count();
++    assert!(loads > 0);
++    for (mode, test) in [(1, "isfinite(o.pos)"), (2, "if (true)")] {
++        let hlsl = with_positions(&plain, mode);
++        assert_eq!(hlsl.matches(test).count(), loads, "mode {mode}: {hlsl}");
++        assert_eq!(hlsl.matches("float4(0.0f, 0.0f, 0.5f, 1.0f)").count(), loads, "mode {mode}");
++        if dxc::location().is_ok() {
++            dxc::compile(&hlsl, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("mode {mode}: {e}\n{hlsl}"));
++        }
++    }
++}
++
+ /// `XCL_TWO_PASS_EMPTY_MESH`'s form of the pass-through outputs nothing and still compiles.
+ #[test]
+ fn the_empty_mesh_pass_through_outputs_nothing() {
+diff --git a/crates/xcl/src/gpu/recomp/emit.rs b/crates/xcl/src/gpu/recomp/emit.rs
+index c91d3315..c84af624 100644
+--- a/crates/xcl/src/gpu/recomp/emit.rs
++++ b/crates/xcl/src/gpu/recomp/emit.rs
+@@ -5759,9 +5759,49 @@ pub fn mesh_passthrough(ms: &MsInterface) -> String {
+ /// distances stay.
+ pub fn mesh_passthrough_for(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) -> String {
+     let h = mesh_passthrough_body(ms, ps_inputs);
++    let h = match position_mode() {
++        0 => h,
++        mode => with_positions(&h, mode),
++    };
+     if empty_mesh_output() { without_mesh_output(&h) } else { h }
+ }
+ 
++/// `XCL_TWO_PASS_FINITE_POS` (diagnostic), to see whether the positions the compute pass writes
++/// are what hangs the GPU when the pass-through's triangles are rasterised: `1` puts a vertex
++/// whose position is not finite, has |w| < 1e-6 or a coordinate past 1e6 at (0, 0, 0.5, 1); `2`
++/// puts every vertex there (the counts and triangles stay).
++fn position_mode() -> u32 {
++    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| {
++        let mode = position_mode_from(std::env::var("XCL_TWO_PASS_FINITE_POS").ok().as_deref());
++        if mode != 0 {
++            crate::xlog_warn!("Recompiler: the mesh pass-through moves {} vertices to (0, 0, 0.5, 1) (XCL_TWO_PASS_FINITE_POS={mode})", if mode == 1 { "out-of-range" } else { "all" });
++        }
++        mode
++    })
++}
++
++pub(crate) fn position_mode_from(env: Option<&str>) -> u32 {
++    match env.map(str::trim) {
++        Some("1") => 1,
++        Some("2") => 2,
++        _ => 0,
++    }
++}
++
++/// The pass-through `h` with its vertex positions replaced as `mode` says (`position_mode`).
++pub(crate) fn with_positions(h: &str, mode: u32) -> String {
++    let test = if mode == 2 {
++        "true".to_string()
++    } else {
++        "any(!isfinite(o.pos)) || abs(o.pos.w) < 1e-6f || any(abs(o.pos.xyz) > 1e6f)".to_string()
++    };
++    h.replace(
++        "o.pos = asfloat(res.Load4(b));\n",
++        &format!("o.pos = asfloat(res.Load4(b));\n        if ({test}) {{ o.pos = float4(0.0f, 0.0f, 0.5f, 1.0f); }}\n"),
++    )
++}
++
+ /// `XCL_TWO_PASS_EMPTY_MESH=1` (diagnostic): the pass-through runs but outputs nothing, to tell a
+ /// GPU hang in the mesh dispatch itself from one in what it outputs (rasterisation, the PS).
+ fn empty_mesh_output() -> bool {

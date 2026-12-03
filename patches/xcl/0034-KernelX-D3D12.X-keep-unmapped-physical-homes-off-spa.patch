@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:04:47 +0100
+Subject: [PATCH] KernelX/D3D12.X: keep unmapped physical homes off sparse VRAM
+ and add tile/heap OOM reclaim
+
+Do not map GPU sparse VRAM tiles when committing cold unmapped physical-page backup homes in unmap_away, commit_homes_ahead, or unmapped page-number reads/writes; instead map sparse tiles and re-arm write-watch when commit_homes actually maps pages at their home address. Also add fence-waited OOM pool reclamation in sparse::take_tile, vram pressure reclaim retry in small_tex::place, input-layout semantic name interning and exact-sized slice storage in OwnedDesc, and physical-RAM bounding in dxc::avail_page_file under Wine.
+---
+ crates/xcl/src/gpu/recomp/dxc.rs       | 10 ++++-
+ crates/xcl/src/hle/d3d12x/real.rs      | 59 +++++++++++++++++++-------
+ crates/xcl/src/hle/d3d12x/small_tex.rs | 50 ++++++++++++++++------
+ crates/xcl/src/hle/d3d12x/sparse.rs    | 37 +++++++++++++++-
+ crates/xcl/src/hle/kernelx.rs          | 40 +++++++++--------
+ 5 files changed, 147 insertions(+), 49 deletions(-)
+
+diff --git a/crates/xcl/src/gpu/recomp/dxc.rs b/crates/xcl/src/gpu/recomp/dxc.rs
+index 84e4e6d6..d4c9154a 100644
+--- a/crates/xcl/src/gpu/recomp/dxc.rs
++++ b/crates/xcl/src/gpu/recomp/dxc.rs
+@@ -846,12 +846,18 @@ impl Drop for MemorySlot {
+     }
+ }
+ 
+-/// Available page-file commit bytes from Windows, or `None` if the query fails.
++fn avail_memory_for(avail_phys: u64, avail_pagefile: u64, under_wine: bool) -> u64 {
++    if under_wine { avail_phys.min(avail_pagefile) } else { avail_pagefile }
++}
++
++/// Available commit bytes from the OS, bounded by physical RAM under Wine (where a synthetic
++/// multi-gigabyte pagefile otherwise masks low unified memory), or `None` if the query fails.
+ fn avail_page_file() -> Option<u64> {
+     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
++    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0)
++        .then(|| avail_memory_for(m.ullAvailPhys, m.ullAvailPageFile, crate::util::under_wine()))
+ }
+ 
+ /// Before a compile: with 6 GB of commit left or more, plus 1 GB for every compile already
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index c0015646..eecc14fa 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -8429,11 +8429,11 @@ pub(in crate::hle::d3d12x) mod compute_build_key;
+ /// A pipeline description that owns what it points to (shader blobs, input layout and its
+ /// semantic names), so a worker can build the pipeline after the title's memory is gone.
+ /// The title's borrowed root signature is cleared; translated paths install XCL's ABI signature.
+-#[allow(dead_code)] // the vectors only keep the copies alive
++#[allow(dead_code)] // the slices only keep the copies alive
+ enum OwnedDesc {
+-    Compute(Box<D3D12_COMPUTE_PIPELINE_STATE_DESC>, Vec<Arc<[u8]>>),
+-    Graphics(Box<D3D12_GRAPHICS_PIPELINE_STATE_DESC>, Vec<Arc<[u8]>>, Vec<D3D12_INPUT_ELEMENT_DESC>, Vec<std::ffi::CString>),
+-    Stream(Box<[usize; 2]>, Vec<u8>, Vec<Arc<[u8]>>),
++    Compute(Box<D3D12_COMPUTE_PIPELINE_STATE_DESC>, Box<[Arc<[u8]>]>),
++    Graphics(Box<D3D12_GRAPHICS_PIPELINE_STATE_DESC>, Box<[Arc<[u8]>]>, Box<[D3D12_INPUT_ELEMENT_DESC]>),
++    Stream([usize; 2], Box<[u8]>, Box<[Arc<[u8]>]>),
+ }
+ 
+ unsafe impl Send for OwnedDesc {}
+@@ -8535,7 +8535,7 @@ impl OwnedDesc {
+         match self {
+             OwnedDesc::Compute(d, _) => &**d as *const _ as *const c_void,
+             OwnedDesc::Graphics(d, ..) => &**d as *const _ as *const c_void,
+-            OwnedDesc::Stream(d, ..) => &**d as *const _ as *const c_void,
++            OwnedDesc::Stream(d, ..) => d.as_ptr() as *const c_void,
+         }
+     }
+ }
+@@ -8595,14 +8595,28 @@ unsafe fn own_shader(b: &mut D3D12_SHADER_BYTECODE, blobs: &mut Vec<Arc<[u8]>>)
+     }
+ }
+ 
++/// Intern D3D12 input-layout semantic names (`"POSITION"`, `"TEXCOORD"`, etc.) to avoid
++/// allocating hundreds of thousands of duplicate `CString`s across tens of thousands of lazy PSOs.
++fn intern_semantic_name(name: &std::ffi::CStr) -> &'static std::ffi::CStr {
++    static NAMES: Mutex<Option<HashSet<&'static std::ffi::CStr>>> = Mutex::new(None);
++    let mut g = NAMES.lock().unwrap();
++    let set = g.get_or_insert_with(HashSet::new);
++    if let Some(&existing) = set.get(name) {
++        return existing;
++    }
++    let leaked: &'static std::ffi::CStr = Box::leak(name.to_owned().into_boxed_c_str());
++    set.insert(leaked);
++    leaked
++}
++
+ unsafe fn own_compute(desc: *const c_void) -> Option<OwnedDesc> {
+     let mut d: Box<D3D12_COMPUTE_PIPELINE_STATE_DESC> = Box::new(std::ptr::read(desc as *const D3D12_COMPUTE_PIPELINE_STATE_DESC));
+-    let mut blobs = Vec::new();
++    let mut blobs = Vec::with_capacity(1);
+     own_shader(&mut d.CS, &mut blobs);
+     // Console translation installs its ABI root signature. Do not retain the title's borrowed one.
+     d.pRootSignature = std::mem::ManuallyDrop::new(None);
+     d.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+-    Some(OwnedDesc::Compute(d, blobs))
++    Some(OwnedDesc::Compute(d, blobs.into_boxed_slice()))
+ }
+ 
+ /// None with stream output (not copied; such pipelines are built in the call).
+@@ -8614,7 +8628,7 @@ unsafe fn own_graphics(desc: *const c_void) -> Option<OwnedDesc> {
+     // Counts are zero, so the pointers are semantically unused; clear them rather than retain
+     // borrowed title addresses in an object declared safe to share and possibly reuse.
+     d.StreamOutput = D3D12_STREAM_OUTPUT_DESC::default();
+-    let mut blobs = Vec::new();
++    let mut blobs = Vec::with_capacity(2);
+     for b in [&mut d.VS, &mut d.PS, &mut d.DS, &mut d.HS, &mut d.GS] {
+         own_shader(b, &mut blobs);
+     }
+@@ -8622,17 +8636,17 @@ unsafe fn own_graphics(desc: *const c_void) -> Option<OwnedDesc> {
+     d.pRootSignature = std::mem::ManuallyDrop::new(None);
+     let n = d.InputLayout.NumElements as usize;
+     let mut elems = Vec::new();
+-    let mut names = Vec::new();
+     if n > 0 && !d.InputLayout.pInputElementDescs.is_null() {
+         elems = std::slice::from_raw_parts(d.InputLayout.pInputElementDescs, n).to_vec();
+         for e in &mut elems {
+-            names.push(std::ffi::CStr::from_ptr(e.SemanticName.0 as *const std::ffi::c_char).to_owned());
+-            e.SemanticName = PCSTR(names.last().unwrap().as_ptr() as *const u8);
++            let name = intern_semantic_name(std::ffi::CStr::from_ptr(e.SemanticName.0 as *const std::ffi::c_char));
++            e.SemanticName = PCSTR(name.as_ptr() as *const u8);
+         }
+     }
++    let elems = elems.into_boxed_slice();
+     d.InputLayout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: if elems.is_empty() { std::ptr::null() } else { elems.as_ptr() }, NumElements: elems.len() as u32 };
+     d.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+-    Some(OwnedDesc::Graphics(d, blobs, elems, names))
++    Some(OwnedDesc::Graphics(d, blobs.into_boxed_slice(), elems))
+ }
+ 
+ /// A pipeline state stream with its shaders copied. None when the stream is unreadable or
+@@ -8647,7 +8661,7 @@ unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
+         return None;
+     }
+     let mut buf = std::slice::from_raw_parts(base as *const u8, size).to_vec();
+-    let mut blobs: Vec<Arc<[u8]>> = Vec::new();
++    let mut blobs: Vec<Arc<[u8]>> = Vec::with_capacity(2);
+     let mut off = 0usize;
+     while off + 8 <= size {
+         let ty = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?);
+@@ -8678,8 +8692,9 @@ unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
+         }
+         off = end.checked_add(7)? & !7;
+     }
+-    let d = Box::new([buf.len(), buf.as_ptr() as usize]);
+-    Some(OwnedDesc::Stream(d, buf, blobs))
++    let buf = buf.into_boxed_slice();
++    let d = [buf.len(), buf.as_ptr() as usize];
++    Some(OwnedDesc::Stream(d, buf, blobs.into_boxed_slice()))
+ }
+ 
+ #[cfg(test)]
+@@ -8728,6 +8743,20 @@ mod owned_desc_tests {
+         let reallocated = intern_shader_blob(a);
+         assert_eq!(reallocated.as_ref(), a);
+     }
++
++    #[test]
++    fn semantic_name_interner_shares_static_cstr() {
++        let a = std::ffi::CString::new("TEXCOORD").unwrap();
++        let b = std::ffi::CString::new("TEXCOORD").unwrap();
++        let c = std::ffi::CString::new("NORMAL").unwrap();
++        let p1 = intern_semantic_name(&a);
++        let p2 = intern_semantic_name(&b);
++        let p3 = intern_semantic_name(&c);
++        assert!(std::ptr::eq(p1.as_ptr(), p2.as_ptr()));
++        assert!(!std::ptr::eq(p1.as_ptr(), p3.as_ptr()));
++        assert_eq!(p1.to_bytes(), b"TEXCOORD");
++        assert_eq!(p3.to_bytes(), b"NORMAL");
++    }
+ }
+ 
+ /// Raw pointers a one-shot worker needs (the existing process-lifetime device invariant).
+diff --git a/crates/xcl/src/hle/d3d12x/small_tex.rs b/crates/xcl/src/hle/d3d12x/small_tex.rs
+index 2dc0e7d4..203ec948 100644
+--- a/crates/xcl/src/hle/d3d12x/small_tex.rs
++++ b/crates/xcl/src/hle/d3d12x/small_tex.rs
+@@ -132,20 +132,44 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
+                 };
+                 let mut heap: Option<ID3D12Heap> = None;
+                 if dev.CreateHeap(&hd, &mut heap).is_err() {
+-                    return None;
++                    drop(g);
++                    super::vram::reclaim_under_pressure_for(this);
++                    g = POOL.lock().unwrap();
++                    let pool = g.as_mut()?;
++                    if pool.dev != this as usize {
++                        return None;
++                    }
++                    if let Some(f) = pool.heaps.iter_mut().enumerate().find_map(|(k, (h, u))| u.take(n).map(|first| (h.as_raw() as usize, k, first))) {
++                        f
++                    } else {
++                        if dev.CreateHeap(&hd, &mut heap).is_err() {
++                            return None;
++                        }
++                        let heap = heap?;
++                        let mut units = Units::new();
++                        let first = units.take(n)?;
++                        let raw = heap.as_raw() as usize;
++                        pool.heaps.push((heap, units));
++                        let k = pool.heaps.len();
++                        if k <= 4 || k.is_power_of_two() {
++                            crate::xlog_info!("D3D12.X: small textures: heap {k} of 4 MiB made, residency priority: default, no override (as for a committed texture)");
++                        }
++                        (raw, k - 1, first)
++                    }
++                } else {
++                    let heap = heap?;
++                    let mut units = Units::new();
++                    let first = units.take(n)?;
++                    let raw = heap.as_raw() as usize;
++                    pool.heaps.push((heap, units));
++                    let k = pool.heaps.len();
++                    if k <= 4 || k.is_power_of_two() {
++                        // (XCL asks no residency priority for these heaps or for a committed texture,
++                        // with or without XCL_VRAM_HOT_PRIORITY)
++                        crate::xlog_info!("D3D12.X: small textures: heap {k} of 4 MiB made, residency priority: default, no override (as for a committed texture)");
++                    }
++                    (raw, k - 1, first)
+                 }
+-                let heap = heap?;
+-                let mut units = Units::new();
+-                let first = units.take(n)?;
+-                let raw = heap.as_raw() as usize;
+-                pool.heaps.push((heap, units));
+-                let k = pool.heaps.len();
+-                if k <= 4 || k.is_power_of_two() {
+-                    // (XCL asks no residency priority for these heaps or for a committed texture,
+-                    // with or without XCL_VRAM_HOT_PRIORITY)
+-                    crate::xlog_info!("D3D12.X: small textures: heap {k} of 4 MiB made, residency priority: default, no override (as for a committed texture)");
+-                }
+-                (raw, k - 1, first)
+             }
+         }
+     };
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index 110916d1..65a1fbdc 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -3802,8 +3802,41 @@ impl State {
+         self.flush_pending();
+         let mut heap: Option<ID3D12Heap> = None;
+         if let Err(e) = super::title_textures::own_work(|| self.dev.CreateHeap(&desc, &mut heap)) {
+-            crate::xlog_warn!("sparse windows: no video memory for more tiles ({e})");
+-            return None;
++            // Pressure recovery within sparse state: flush parked unmaps, wait briefly on our
++            // sparse queue fence, drain quarantined/retired heaps, reuse a freed tile if any
++            // became ready, otherwise retry CreateHeap once before reporting OOM.
++            let _ = self.flush_parked_with(None);
++            self.flush_pending();
++            let target = self.value;
++            if target != 0 && super::real::fence_completed(&self.fence) < target {
++                if self.fence.SetEventOnCompletion(target, self.event).is_ok() {
++                    let _ = windows::Win32::System::Threading::WaitForSingleObject(self.event, 100);
++                }
++            }
++            self.drain_quarantined();
++            let done = super::real::fence_completed(&self.fence);
++            self.retire_free_pools_with(done);
++            let mut kept = Vec::with_capacity(self.retired.len());
++            for (h, v, at) in std::mem::take(&mut self.retired) {
++                if done >= v {
++                    drop(h);
++                } else {
++                    kept.push((h, v, at));
++                }
++            }
++            self.retired = kept;
++            if let Some(t) = reuse_tile(&mut self.free, &mut self.cooling, std::time::Instant::now()) {
++                return Some((t, true));
++            }
++            if let Some((h_reuse, _, _)) = self.retired.pop() {
++                let h = self.add_pool(h_reuse);
++                return Some(((h, 0), true));
++            }
++            if let Err(e2) = super::title_textures::own_work(|| self.dev.CreateHeap(&desc, &mut heap)) {
++                crate::xlog_warn!("sparse windows: no video memory for more tiles ({e2})");
++                let _ = e;
++                return None;
++            }
+         }
+         let heap = heap?;
+         let _ = heap.SetName(windows::core::w!("xcl sparse tile pool"));
+diff --git a/crates/xcl/src/hle/kernelx.rs b/crates/xcl/src/hle/kernelx.rs
+index 2d9064f9..bf71e8be 100644
+--- a/crates/xcl/src/hle/kernelx.rs
++++ b/crates/xcl/src/hle/kernelx.rs
+@@ -1972,7 +1972,7 @@ unsafe fn resolve_physical_pages(away: Option<&Away>, pages: &[usize], offset: u
+         let home = page_home(p)?;
+         let addr = match away.and_then(|a| a.page.get(&p).copied()) {
+             Some(at) => at,
+-            None => home_again(home)?,
++            None => home_again(home, away.is_some_and(|a| a.title.contains_key(&home)))?,
+         };
+         addrs.push(addr);
+     }
+@@ -2100,13 +2100,15 @@ unsafe fn give_back_homes(away: &mut Away) {
+ }
+ 
+ /// The page's home, committed again if `move_home_away` gave it back (None: it could not be).
+-unsafe fn home_again(home: usize) -> Option<usize> {
++/// When `gpu_visible` is false (cold backup storage for an unmapped physical page), only CPU
++/// memory is committed: no sparse GPU tile is allocated until the title maps the page at `home`.
++unsafe fn home_again(home: usize, gpu_visible: bool) -> Option<usize> {
+     if lazy_home(home) && !committed_page(home) {
+         if mem::VirtualAlloc(home as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
+             crate::xlog_warn!("physical page: its home {home:#x} could not be committed again");
+             return None;
+         }
+-        if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(home)) {
++        if gpu_visible && crate::gpu::uma::get().is_some_and(|u| u.is_sparse(home)) {
+             crate::hle::d3d12x::sparse::committed(home, PHYS_PAGE);
+         }
+     }
+@@ -2118,11 +2120,11 @@ unsafe fn home_again(home: usize) -> Option<usize> {
+ const HOMES_AHEAD: usize = 1024;
+ 
+ /// The homes of the pages mapped at `ats`, which the caller unmaps next, committed in runs of
+-/// neighbouring pages (`Away::ready`) – `home_again` does it page by page, and in a sparse window
+-/// each is a tile mapping of its own: a retail game unmapping 4136 and then 6720 pages while it
+-/// loads, the homes of each call one run, spent 2.7 s in those two calls. A home committed
+-/// already (another page may be mapped at that address, given up in this call), or that cannot
+-/// be, is left to `home_again`.
++/// neighbouring pages (`Away::ready`) – `home_again` does it page by page, and committing only
++/// CPU memory avoids allocating GPU sparse tiles for unmapped cold-storage pages (a retail game
++/// unmaps thousands of streaming pages while loading, which otherwise consumed hundreds of MiB
++/// of VRAM for unmapped backup homes). A home committed already (another page may be mapped at
++/// that address, given up in this call), or that cannot be, is left to `home_again`.
+ unsafe fn commit_homes_ahead(away: &mut Away, ats: impl Iterator<Item = usize>) {
+     let mut homes: Vec<usize> = ats
+         .filter_map(|at| away.at.get(&at).filter(|_| !lazy::is_marked(at)).and_then(|&p| page_home(p)))
+@@ -2152,9 +2154,6 @@ unsafe fn commit_homes_ahead(away: &mut Away, ats: impl Iterator<Item = usize>)
+                 && first < last
+                 && !mem::VirtualAlloc(first as *const c_void, last - first, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null()
+             {
+-                if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(first)) {
+-                    crate::hle::d3d12x::sparse::committed(first, last - first);
+-                }
+                 #[cfg(test)]
+                 tests::HOME_RUNS.with(|c| c.set(c.get() + 1));
+                 away.ready.extend((first..last).step_by(PHYS_PAGE));
+@@ -2164,22 +2163,29 @@ unsafe fn commit_homes_ahead(away: &mut Away, ats: impl Iterator<Item = usize>)
+     }
+ }
+ 
+-/// `n` pages from `home` committed (a sparse home is only reserved until it is used).
++/// `n` pages from `home` committed and backed in sparse VRAM if `home` lies in a sparse window
++/// (a sparse home is only reserved, or CPU-committed as cold unmapped storage, until mapped here).
+ unsafe fn commit_homes(home: usize, n: usize) -> bool {
+     let Some(u) = crate::gpu::uma::get() else { return false };
+     if !lazy_home(home) {
+         return true;
+     }
+     let len = n * PHYS_PAGE;
+-    if committed_range(home, len) {
+-        return true;
+-    }
+-    if mem::VirtualAlloc(home as *const c_void, len, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
++    let already_committed = committed_range(home, len);
++    if !already_committed && mem::VirtualAlloc(home as *const c_void, len, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
+         crate::xlog_warn!("physical pages: {n} at their home {home:#x} could not be committed");
+         return false;
+     }
+     if u.is_sparse(home) {
+         crate::hle::d3d12x::sparse::committed(home, len);
++        // Pages previously CPU-committed as cold unmapped storage may hold non-zero bytes whose
++        // write-watch dirty bits were already reset before sparse VRAM tiles were mapped; touch
++        // each 4 KiB page so `sparse` uploads their existing bytes on the next submit.
++        for off in (0..len).step_by(4096) {
++            let ptr = (home + off) as *mut u8;
++            let byte = std::ptr::read_volatile(ptr);
++            std::ptr::write_volatile(ptr, byte);
++        }
+     }
+     true
+ }
+@@ -2270,7 +2276,7 @@ unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usi
+         let home = if away.gone.len() < pending || own.is_some_and(|h| committed.contains(&h) || away.ready.remove(&h)) {
+             own
+         } else {
+-            own.and_then(|h| home_again(h))
++            own.and_then(|h| home_again(h, false))
+         };
+         if let Some(home) = home {
+             std::ptr::copy_nonoverlapping(at as *const u8, home as *mut u8, PHYS_PAGE);

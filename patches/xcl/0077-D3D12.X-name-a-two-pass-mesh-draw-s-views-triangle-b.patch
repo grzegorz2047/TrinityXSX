@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:26:01 +0100
+Subject: [PATCH] D3D12.X: name a two-pass mesh draw's views, triangle budget
+ and shaders where it is drawn
+
+The pipeline-creation lines for two-pass mesh pipelines come in the first seconds and a long
+PS5 session log has rotated them away by the time a draw hangs. Each two-pass DispatchMesh line
+now says its pipeline's views (as the title gave them) and the pass-through's vertices / triangles
+a group, and the hang report's recorded-last list names its MS and PS (no longer only with GPU times).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/bind.rs |  7 ++++++-
+ crates/xcl/src/hle/d3d12x/real.rs | 21 +++++++++++++++++----
+ 2 files changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index 2a382b39..83aefdef 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -3637,7 +3637,12 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
+                 static LOGGED: AtomicU64 = AtomicU64::new(0);
+                 let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+                 if n <= 8 || n.is_power_of_two() {
+-                    crate::xlog_info!("D3D12.X: two-pass DispatchMesh #{n} ({groups} groups, split {}, kind {})", tp.mesh_groups_per_record, tp.kind);
++                    crate::xlog_info!(
++                        "D3D12.X: two-pass DispatchMesh #{n} ({groups} groups, split {}, kind {}, {} view(s){}, pass-through of {} vertices / {} triangles a group)",
++                        tp.mesh_groups_per_record, tp.kind, super::real::two_pass_views(pso),
++                        if super::real::two_pass_no_view_instancing() { " left out" } else { "" },
++                        tp.record.max_vertices, tp.record.max_primitives
++                    );
+                 }
+             }
+             Err(e) => {
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 00220eba..fe3a6125 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -2904,6 +2904,9 @@ fn forget_pso(pso: usize) {
+     if let Some(m) = PSO_SHADERS.lock().unwrap().as_mut() {
+         m.remove(&pso);
+     }
++    if let Some(m) = TWO_PASS_VIEWS.lock().unwrap().as_mut() {
++        m.remove(&pso);
++    }
+     PSO_DISPATCH_REMAP.remove(pso);
+     remap_fallback::forget(pso);
+     super::device_x::forget_base(pso);
+@@ -9852,7 +9855,7 @@ pub(crate) unsafe fn replay_mesh_record(
+ /// `XCL_TWO_PASS_NO_VIEW_INSTANCING=1` (diagnostic): a console MS's two-pass mesh pipeline leaves
+ /// out the title's view instancing. With views, RADV on the PS5 gives a mesh shader a per-primitive
+ /// layer output, and one of more than 85 triangles then runs in parts that wait on each other.
+-fn two_pass_no_view_instancing() -> bool {
++pub(super) fn two_pass_no_view_instancing() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| {
+         let on = std::env::var("XCL_TWO_PASS_NO_VIEW_INSTANCING").is_ok_and(|v| v.trim() == "1");
+@@ -9863,6 +9866,15 @@ fn two_pass_no_view_instancing() -> bool {
+     })
+ }
+ 
++/// The views of each console MS's two-pass mesh pipeline in the title's description (before
++/// `XCL_TWO_PASS_NO_VIEW_INSTANCING`), for the draw's log line.
++static TWO_PASS_VIEWS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
++
++/// The views a two-pass mesh pipeline was created with (0: none, or not known).
++pub(super) fn two_pass_views(mesh_pso: usize) -> u32 {
++    TWO_PASS_VIEWS.lock().unwrap().as_ref().and_then(|m| m.get(&mesh_pso).copied()).unwrap_or(0)
++}
++
+ /// The view instance count of a pipeline stream's VIEW_INSTANCING subobject (0: none).
+ fn view_instance_count(subs: &[(u32, &[u8])]) -> u32 {
+     subs.iter()
+@@ -10573,12 +10585,13 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
+         }
+     }
+     let node_mask = stream_node_mask(&subs);
++    let views = view_instance_count(&subs);
+     let hr = finish_two_pass(this, &out, tp, rs, &ps_samplers, node_mask, "MS", riid, ppv);
+     if hr >= 0 {
+         super::dred::label(*ppv as usize, &[("ms", Some(ms)), ("ps", console_ps)]);
+-        if super::gpu_times::enabled() {
+-            PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (crate::gpu::shader::fnv64(ms), console_ps.map_or(0, crate::gpu::shader::fnv64)));
+-        }
++        // (always: a hang report names a two-pass draw's shaders, and there are few of these)
++        PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (crate::gpu::shader::fnv64(ms), console_ps.map_or(0, crate::gpu::shader::fnv64)));
++        TWO_PASS_VIEWS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, views);
+     }
+     Some(hr)
+ }

@@ -1,0 +1,905 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 00:38:34 +0100
+Subject: [PATCH] D3D12.X: a pipeline a thread waits for is built before
+ put-off ones
+
+On a retail title two threads waited 438 and 446 s for one graphics pipeline each.
+All eleven pipeline workers were busy with compute programs of hundreds of pieces
+that a submit would need later: those had the same priority as a build one of the
+title's threads stands still for, came first, and kept their workers to the end.
+
+- A new top priority, `Blocking`, for builds a thread stands still for (`want`). A
+  wait that runs out of its budget gives the place back (`leave`).
+- Two workers (one under Wine) take only such builds. When one is held up by a
+  split program or the huge-compile gate, a replacement takes its place, as for the
+  normal workers; the counts are under one lock, so that a replacement cannot retire
+  just when a worker counts on it.
+- A worker that helps with a split program goes back to the queue when such a build
+  is waiting. A thread that starts to wait for the program brings its queued
+  helpers forward.
+- A helper that retires passes on the wake-up that may have been for a new job.
+
+Not changed: the worker that owns a split program still builds its pieces without
+a break, and with a wait budget (off by default) programs whose waits ran out can
+still take all reserved workers. After about 1456 s of that run the waits were
+single pipelines of 4 to 7 s each; the order of the queue does not shorten those.
+The gain on a title is not measured yet.
+
+The tests of `build_queue` and `pso_async` alone, 12 runs: 214 passed each time
+(RTX 3060 Laptop, Windows 11).
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/xcl/src/hle/d3d12x/build_queue.rs | 114 +++++-
+ crates/xcl/src/hle/d3d12x/pso_async.rs   | 450 ++++++++++++++++++-----
+ 2 files changed, 466 insertions(+), 98 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/build_queue.rs b/crates/xcl/src/hle/d3d12x/build_queue.rs
+index f82b731a..d9ac2bbb 100644
+--- a/crates/xcl/src/hle/d3d12x/build_queue.rs
++++ b/crates/xcl/src/hle/d3d12x/build_queue.rs
+@@ -20,10 +20,12 @@ pub(super) enum Priority {
+     Preload,
+     BoundSoon,
+     Foreground,
++    /// One of the title's threads stands still until it is built.
++    Blocking,
+ }
+ 
+ impl Priority {
+-    const COUNT: usize = 4;
++    const COUNT: usize = 5;
+ 
+     fn index(self) -> usize {
+         self as usize
+@@ -33,7 +35,7 @@ impl Priority {
+ fn queue_stall_kind(priority: Priority) -> crate::stall::StallKind {
+     match priority {
+         Priority::Speculative | Priority::Preload => crate::stall::StallKind::PipelineQueueSpeculative,
+-        Priority::BoundSoon | Priority::Foreground => crate::stall::StallKind::PipelineQueueDemand,
++        Priority::BoundSoon | Priority::Foreground | Priority::Blocking => crate::stall::StallKind::PipelineQueueDemand,
+     }
+ }
+ 
+@@ -139,6 +141,12 @@ impl JobHandle {
+         self.queue.upgrade().is_some_and(|q| q.promote(self.id, priority))
+     }
+ 
++    /// Lower this queued job to `priority`, behind the others there. The bands must count as one
++    /// in the queue statistics (`queue_stall_kind`).
++    pub(super) fn lower(&self, priority: Priority) -> bool {
++        self.queue.upgrade().is_some_and(|q| q.lower(self.id, priority))
++    }
++
+     /// Cancel this job only if no worker has started it.
+     pub(super) fn cancel(&self) -> bool {
+         self.queue.upgrade().is_some_and(|q| q.cancel(self.id))
+@@ -227,6 +235,8 @@ struct Inner {
+     ranked_preloads: RankedPreloadCounters,
+     preload_changed: Condvar,
+     foreground_changed: Condvar,
++    /// workers of the `Blocking` band alone: a wake-up for other work must not go to them
++    blocking_changed: Condvar,
+     all_changed: Condvar,
+ }
+ 
+@@ -234,6 +244,8 @@ impl Inner {
+     fn changed(&self, low: Priority, high: Priority) -> &Condvar {
+         if high <= Priority::Preload {
+             &self.preload_changed
++        } else if low == Priority::Blocking {
++            &self.blocking_changed
+         } else if low >= Priority::BoundSoon {
+             &self.foreground_changed
+         } else {
+@@ -247,6 +259,9 @@ impl Inner {
+         } else {
+             self.foreground_changed.notify_one();
+         }
++        if priority == Priority::Blocking {
++            self.blocking_changed.notify_one();
++        }
+         self.all_changed.notify_one();
+     }
+ 
+@@ -299,6 +314,23 @@ impl Inner {
+         true
+     }
+ 
++    fn lower(&self, id: JobId, priority: Priority) -> bool {
++        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(job) = state.jobs.get_mut(&id) else { return false };
++        if priority >= job.priority {
++            return true;
++        }
++        debug_assert_eq!(queue_stall_kind(job.priority), queue_stall_kind(priority));
++        job.priority = priority;
++        job.generation += 1;
++        let (ticket, preload_rank) = (Ticket { id, generation: job.generation }, job.preload_rank);
++        state.push(priority, ticket, preload_rank);
++        drop(state);
++        // (the worker woken for it in its old band may have been one that serves no other)
++        self.wake(priority);
++        true
++    }
++
+     fn cancel(&self, id: JobId) -> bool {
+         let job = self.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.remove(&id);
+         if let Some(job) = job {
+@@ -315,7 +347,8 @@ impl Inner {
+                 0 => Priority::Speculative,
+                 1 => Priority::Preload,
+                 2 => Priority::BoundSoon,
+-                _ => Priority::Foreground,
++                3 => Priority::Foreground,
++                _ => Priority::Blocking,
+             };
+             while let Some(ticket) = state.pop(priority) {
+                 let current = state.jobs.get(&ticket.id).is_some_and(|job| {
+@@ -363,6 +396,8 @@ impl Inner {
+         let changed = self.changed(low, high);
+         loop {
+             if !keep_running() || state.stopped {
++                // (what woke it may have been a new job: another worker looks)
++                changed.notify_one();
+                 return None;
+             }
+             if let Some(job) = self.take_ready(&mut state, low, high) {
+@@ -391,6 +426,7 @@ impl Inner {
+         }
+         self.preload_changed.notify_all();
+         self.foreground_changed.notify_all();
++        self.blocking_changed.notify_all();
+         self.all_changed.notify_all();
+     }
+ }
+@@ -414,6 +450,7 @@ impl BuildQueue {
+                 ranked_preloads: RankedPreloadCounters::new(),
+                 preload_changed: Condvar::new(),
+                 foreground_changed: Condvar::new(),
++                blocking_changed: Condvar::new(),
+                 all_changed: Condvar::new(),
+             }),
+         }
+@@ -471,8 +508,16 @@ impl BuildQueue {
+         Some(JobHandle { id, queue: Arc::downgrade(&self.inner), completion })
+     }
+ 
++    /// A job is ready in this band (not `Preload`).
++    pub(super) fn any_ready(&self, priority: Priority) -> bool {
++        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
++        state.ready[priority.index()].iter().any(|t| {
++            state.jobs.get(&t.id).is_some_and(|job| job.priority == priority && job.generation == t.generation)
++        })
++    }
++
+     pub(super) fn worker(&self) -> Worker {
+-        self.worker_between(Priority::Speculative, Priority::Foreground)
++        self.worker_between(Priority::Speculative, Priority::Blocking)
+     }
+ 
+     pub(super) fn ranked_preload_stats(&self) -> RankedPreloadSnapshot {
+@@ -493,7 +538,7 @@ impl BuildQueue {
+ 
+     /// Run one ready job on this thread, for callers that help drain a batch.
+     pub(super) fn try_run_one(&self) -> bool {
+-        self.try_run_one_between(Priority::Speculative, Priority::Foreground)
++        self.try_run_one_between(Priority::Speculative, Priority::Blocking)
+     }
+ 
+     pub(super) fn try_run_one_between(&self, low: Priority, high: Priority) -> bool {
+@@ -556,6 +601,7 @@ mod tests {
+         assert_eq!(queue_stall_kind(Priority::Preload), crate::stall::StallKind::PipelineQueueSpeculative);
+         assert_eq!(queue_stall_kind(Priority::BoundSoon), crate::stall::StallKind::PipelineQueueDemand);
+         assert_eq!(queue_stall_kind(Priority::Foreground), crate::stall::StallKind::PipelineQueueDemand);
++        assert_eq!(queue_stall_kind(Priority::Blocking), crate::stall::StallKind::PipelineQueueDemand);
+     }
+ 
+     #[test]
+@@ -567,8 +613,64 @@ mod tests {
+         q.submit(Priority::BoundSoon, record(&out, 3)).unwrap();
+         q.submit(Priority::Foreground, record(&out, 4)).unwrap();
+         q.submit(Priority::Preload, record(&out, 5)).unwrap();
++        q.submit(Priority::Blocking, record(&out, 6)).unwrap();
+         while q.try_run_one() {}
+-        assert_eq!(*out.lock().unwrap(), [4, 2, 3, 5, 1]);
++        assert_eq!(*out.lock().unwrap(), [6, 4, 2, 3, 5, 1]);
++    }
++
++    #[test]
++    fn a_lowered_job_goes_behind_the_others_of_its_new_band_and_runs_once() {
++        let q = BuildQueue::new();
++        let out = Arc::new(Mutex::new(Vec::new()));
++        let first = q.submit(Priority::Blocking, record(&out, 1)).unwrap();
++        q.submit(Priority::Foreground, record(&out, 2)).unwrap();
++        q.submit(Priority::Blocking, record(&out, 3)).unwrap();
++        assert!(first.lower(Priority::Foreground));
++        assert!(first.lower(Priority::Blocking), "no promotion, but the job is still there");
++        assert!(q.any_ready(Priority::Blocking));
++        assert!(q.try_run_one());
++        assert!(!q.any_ready(Priority::Blocking), "only the lowered job's old place is left there");
++        while q.try_run_one() {}
++        assert_eq!(*out.lock().unwrap(), [3, 2, 1]);
++        assert!(!first.lower(Priority::BoundSoon), "it has run");
++    }
++
++    /// A worker of the `Blocking` band alone takes nothing else, and never a wake-up meant for
++    /// the others.
++    #[test]
++    fn a_reserved_worker_serves_only_blocking_jobs() {
++        use std::sync::mpsc;
++        use std::time::Duration;
++        let q = BuildQueue::new();
++        let reserved = q.worker_between(Priority::Blocking, Priority::Blocking);
++        let normal = q.worker_between(Priority::BoundSoon, Priority::Blocking);
++        let threads = [
++            std::thread::Builder::new().name("reserved".into()).spawn(move || reserved.run()).unwrap(),
++            std::thread::Builder::new().name("normal".into()).spawn(move || normal.run()).unwrap(),
++        ];
++        let name = || std::thread::current().name().unwrap_or_default().to_owned();
++        for i in 0..200 {
++            let (tx, rx) = mpsc::channel();
++            let priority = if i % 2 == 0 { Priority::Foreground } else { Priority::BoundSoon };
++            q.submit(priority, Box::new(move || tx.send(name()).unwrap())).unwrap();
++            assert_eq!(rx.recv_timeout(Duration::from_secs(10)).expect("the normal worker runs it"), "normal");
++        }
++        // with the normal worker busy, the reserved one takes a job the title stands still for
++        let ((busy_tx, busy_rx), (go_tx, go_rx)) = (mpsc::channel(), mpsc::channel::<()>());
++        q.submit(Priority::Foreground, Box::new(move || {
++            busy_tx.send(()).unwrap();
++            let _ = go_rx.recv();
++        })).unwrap();
++        busy_rx.recv_timeout(Duration::from_secs(10)).unwrap();
++        let (tx, rx) = mpsc::channel();
++        let later = tx.clone();
++        q.submit(Priority::Foreground, Box::new(move || later.send(name()).unwrap())).unwrap();
++        q.submit(Priority::Blocking, Box::new(move || tx.send(name()).unwrap())).unwrap();
++        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).expect("the reserved worker runs it"), "reserved");
++        drop(go_tx);
++        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "normal");
++        q.shutdown();
++        threads.into_iter().for_each(|t| t.join().unwrap());
+     }
+ 
+     #[test]
+diff --git a/crates/xcl/src/hle/d3d12x/pso_async.rs b/crates/xcl/src/hle/d3d12x/pso_async.rs
+index d4846723..a8ce660e 100644
+--- a/crates/xcl/src/hle/d3d12x/pso_async.rs
++++ b/crates/xcl/src/hle/d3d12x/pso_async.rs
+@@ -179,10 +179,15 @@ struct Build {
+     /// One of the title's threads waits, or a recorded submit will wait, for this build. Polled
+     /// by DXC and driver admission.
+     wanted: AtomicBool,
++    /// The title's threads that stand still until it is built (`want`; not a submit that will
++    /// wait for it): their build goes before those that are only wanted.
++    blocked: AtomicUsize,
+     /// Record-time submit demand has completed worker startup, promotion, and scheduling.
+     by_submit: AtomicBool,
+     demand: Mutex<Demand>,
+     queued: Mutex<Option<JobHandle>>,
++    /// the queued helpers with its pieces (`queue_helper`)
++    helpers: Mutex<Vec<JobHandle>>,
+     /// a compute pipeline's console program (`fnv64` of its CS, as in the `[SHADER]` and driver
+     /// compile lines); 0 = not known
+     record: u64,
+@@ -319,8 +324,8 @@ thread_local! {
+     static BUILDING: std::cell::RefCell<Option<Arc<Build>>> = const { std::cell::RefCell::new(None) };
+     /// this is one of the workers reserved for low-priority preload builds
+     static PRELOAD_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+-    /// this thread serves the normal (`BoundSoon` through `Foreground`) worker band
+-    static NORMAL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    /// the workers this thread is one of, if a replacement takes its place while it is held up
++    static POOL: std::cell::Cell<Option<&'static Pool>> = const { std::cell::Cell::new(None) };
+ }
+ 
+ thread_local! {
+@@ -536,9 +541,11 @@ impl Build {
+             orphan: Default::default(),
+             owners: AtomicUsize::new(1),
+             wanted: AtomicBool::new(false),
++            blocked: AtomicUsize::new(0),
+             by_submit: AtomicBool::new(false),
+             demand: Default::default(),
+             queued: Mutex::new(None),
++            helpers: Default::default(),
+             record: 0,
+             lazy: false,
+             used: AtomicBool::new(false),
+@@ -598,18 +605,51 @@ impl Build {
+         }
+     }
+ 
+-    /// One of the title's threads waits or a recorded submit will wait for it: the worker
+-    /// building it goes on now, at a normal priority.
++    /// One of the title's threads waits for it from now on: the worker building it goes on, at a
++    /// normal priority, and before that it goes ahead of the builds nobody stands still for. A
++    /// wait that ends before the build does leaves with `leave`.
+     fn want(&self) {
+         self.add_waiter(&mut self.demand.lock().unwrap());
+-        self.wanted_now();
++        // (before the promotions: `schedule`, `queue_helper` and `leave` look at it under the locks
++        // of what is queued)
++        self.blocked.fetch_add(1, Ordering::AcqRel);
++        self.wanted_now(Priority::Blocking);
++        for helper in self.helpers.lock().unwrap().iter() {
++            let _ = helper.promote(Priority::Blocking);
++        }
+     }
+ 
+     /// What a new waiter starts besides its count (not under the `demand` lock: `promote` takes
+     /// the queue's).
+-    fn wanted_now(&self) {
++    fn wanted_now(&self, priority: Priority) {
+         let _ = start_normal_workers();
+-        self.promote(Priority::Foreground);
++        self.promote(priority);
++    }
++
++    /// A wait (`want`) ran out of its budget. With the last one the build's place ahead of the
++    /// others goes too: it is as any other the title uses.
++    fn leave(&self) {
++        self.blocked.fetch_sub(1, Ordering::AcqRel);
++        let queued = self.queued.lock().unwrap();
++        if !self.blocks() {
++            if let Some(job) = queued.as_ref() {
++                let _ = job.lower(Priority::Foreground);
++            }
++        }
++        drop(queued);
++        let helpers = self.helpers.lock().unwrap();
++        if !self.blocks() {
++            for helper in helpers.iter() {
++                let _ = helper.lower(Priority::BoundSoon);
++            }
++        }
++        drop(helpers);
++        self.unwant();
++    }
++
++    /// One of the title's threads stands still until it is built.
++    fn blocks(&self) -> bool {
++        self.blocked.load(Ordering::Acquire) != 0
+     }
+ 
+     /// (under the `demand` lock)
+@@ -626,7 +666,7 @@ impl Build {
+     /// behind the huge-pipeline gate as an unwanted one (`real::big_compile_turn`): it waits for
+     /// free commit and for the unwanted slots, where a wanted build skips the commit wait and has
+     /// more slots, and many of those at once ran the process out of commit. (A job already
+-    /// promoted to `Foreground` keeps its place in the queue.)
++    /// promoted to `Foreground` keeps its place in the queue; `leave` takes back `Blocking`.)
+     fn unwant(&self) {
+         let mut d = self.demand.lock().unwrap();
+         d.waiters = d.waiters.saturating_sub(1);
+@@ -2945,7 +2985,11 @@ impl<const R: usize> RestorationTicket<R> {
+         }
+         let queued = job.clone();
+         drop(job);
+-        let status = queued.map(|job| job.wait());
++        let status = queued.map(|job| {
++            // (one of the title's threads: ahead of what a submit will wait for)
++            let _ = job.promote(Priority::Blocking);
++            job.wait()
++        });
+         let outcome = self.attempt.outcome.lock().unwrap();
+         match outcome.as_ref() {
+             Some(RestorationOutcome::Succeeded(pin)) => Ok(pin.clone()),
+@@ -4005,6 +4049,14 @@ pub fn ranked_preload_stats() -> RankedPreloadStats {
+ /// and the driver compiles on the calling thread (`xcl shaders` builds on the same)
+ pub const WORKER_STACK: usize = 64 << 20;
+ 
++/// Workers that only build what one of the title's threads stands still for. The other workers
++/// may all be busy with builds that are only wanted: put-off compute programs of hundreds of
++/// pieces kept eleven of them for seven minutes, in which two of a retail title's threads waited
++/// for one graphics pipeline each. (Under Wine one: its pools are kept small.)
++fn blocking_workers(wine: bool) -> usize {
++    if wine { 1 } else { 2 }
++}
++
+ fn start_normal_workers() -> bool {
+     static STARTED: OnceLock<bool> = OnceLock::new();
+     *STARTED.get_or_init(|| {
+@@ -4013,87 +4065,127 @@ fn start_normal_workers() -> bool {
+         let n = crate::gpu::recomp::dxc::compile_threads();
+         let mut started = 0;
+         for k in 0..n {
+-            let worker = q.worker_between(Priority::BoundSoon, Priority::Foreground);
++            let worker = NORMAL.worker(q);
+             if std::thread::Builder::new().name(format!("xcl-pso-{k}")).stack_size(WORKER_STACK).spawn(move || {
+-                NORMAL_WORKER.set(true);
++                POOL.set(Some(&NORMAL));
+                 worker.run();
+             }).is_ok() {
+                 started += 1;
+             }
+         }
++        // (only beside normal ones: these leave all other work alone)
++        for k in 0..if started != 0 { blocking_workers(crate::util::under_wine()) } else { 0 } {
++            let worker = RESERVED.worker(q);
++            let _ = std::thread::Builder::new().name(format!("xcl-pso-now-{k}")).stack_size(WORKER_STACK).spawn(move || {
++                POOL.set(Some(&RESERVED));
++                worker.run();
++            });
++        }
+         started != 0
+     })
+ }
+ 
+-/// Normal workers waiting for a huge driver-compile slot, and bounded replacements serving their
+-/// priority band. Preload workers have their own band and do not need foreground replacements.
+-static PARKED_NORMAL: AtomicUsize = AtomicUsize::new(0);
+-static NORMAL_HELPERS: AtomicUsize = AtomicUsize::new(0);
+-static NORMAL_HELPERS_STARTED: AtomicUsize = AtomicUsize::new(0);
++/// Workers of one priority band: those held up for long, and bounded replacements that serve the
++/// band meanwhile. Preload workers have their own band and do not need foreground replacements.
++struct Pool {
++    /// it serves the band from here up to `Blocking`
++    low: Priority,
++    /// in its replacements' thread names
++    name: &'static str,
++    /// Both under one lock: a helper that retires must not be the one a worker just held up counts on.
++    counts: Mutex<PoolCounts>,
++    started: AtomicUsize,
++}
+ 
+-/// A normal pipeline worker is about to wait for a huge driver-compile slot. A bounded helper
+-/// serves its queue until workers return; calls from title and preload threads do nothing.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct PoolCounts {
++    parked: usize,
++    helpers: usize,
++}
++
++static NORMAL: Pool = Pool::new(Priority::BoundSoon, "h");
++/// The workers of `blocking_workers`. Their replacements, too, leave all other work alone.
++static RESERVED: Pool = Pool::new(Priority::Blocking, "now-h");
++
++/// A normal or reserved pipeline worker is about to wait for a huge driver-compile slot. A bounded
++/// helper serves its queue until workers return; calls from title and preload threads do nothing.
+ pub(super) fn parked_for_big_compile() -> ParkedWorker {
+-    if !NORMAL_WORKER.get() {
+-        return ParkedWorker(false);
+-    }
+-    let parked = PARKED_NORMAL.fetch_add(1, Ordering::AcqRel) + 1;
+-    let most = parked.min(crate::gpu::recomp::dxc::compile_threads());
+-    let mut helpers = NORMAL_HELPERS.load(Ordering::Acquire);
+-    while helpers < most {
+-        match NORMAL_HELPERS.compare_exchange(helpers, helpers + 1, Ordering::AcqRel, Ordering::Acquire) {
+-            Ok(_) => {
+-                spawn_normal_helper(helpers);
+-                break;
+-            }
+-            Err(now) => helpers = now,
+-        }
+-    }
+-    ParkedWorker(true)
++    ParkedWorker(POOL.take().inspect(|pool| pool.park()))
++}
++
++/// A reserved worker is about to build a whole split program, which may take minutes: a
++/// replacement stands ready for the next build a thread waits for. Any other thread: nothing.
++fn parked_for_pieces() -> ParkedWorker {
++    if POOL.get().is_some_and(|pool| std::ptr::eq(pool, &RESERVED)) { parked_for_big_compile() } else { ParkedWorker(None) }
+ }
+ 
+-pub(super) struct ParkedWorker(bool);
++/// While it lives, its thread counts as held up in this pool (once: it is in none meanwhile).
++pub(super) struct ParkedWorker(Option<&'static Pool>);
+ 
+ impl Drop for ParkedWorker {
+     fn drop(&mut self) {
+-        if self.0 {
+-            PARKED_NORMAL.fetch_sub(1, Ordering::AcqRel);
++        if let Some(pool) = self.0 {
++            pool.counts().parked -= 1;
++            POOL.set(Some(pool));
+         }
+     }
+ }
+ 
+-fn spawn_normal_helper(k: usize) {
+-    let worker = queue().worker_between(Priority::BoundSoon, Priority::Foreground);
+-    let n = NORMAL_HELPERS_STARTED.fetch_add(1, Ordering::Relaxed) + 1;
+-    if n.is_power_of_two() {
+-        crate::xlog_info!("D3D12.X: a pipeline worker waits for a huge compile slot – a helper serves its queue meanwhile ({n} helpers so far)");
+-    }
+-    let spawned = std::thread::Builder::new().name(format!("xcl-pso-h{k}")).stack_size(WORKER_STACK).spawn(move || {
+-        NORMAL_WORKER.set(true);
+-        let mut retired = false;
+-        worker.run_while(|| {
+-            retired = retire_normal_helper();
+-            !retired
+-        });
+-        if !retired {
+-            NORMAL_HELPERS.fetch_sub(1, Ordering::AcqRel);
++impl Pool {
++    const fn new(low: Priority, name: &'static str) -> Self {
++        Pool { low, name, counts: Mutex::new(PoolCounts { parked: 0, helpers: 0 }), started: AtomicUsize::new(0) }
++    }
++
++    fn worker(&self, q: &BuildQueue) -> super::build_queue::Worker {
++        q.worker_between(self.low, Priority::Blocking)
++    }
++
++    /// (its holders take no other lock)
++    fn counts(&self) -> std::sync::MutexGuard<'_, PoolCounts> {
++        self.counts.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    fn park(&'static self) {
++        let mut c = self.counts();
++        c.parked += 1;
++        if c.helpers >= c.parked.min(crate::gpu::recomp::dxc::compile_threads()) {
++            return;
+         }
+-    });
+-    if spawned.is_err() {
+-        NORMAL_HELPERS.fetch_sub(1, Ordering::AcqRel);
++        let k = c.helpers;
++        c.helpers += 1;
++        drop(c);
++        self.spawn_helper(k);
+     }
+-}
+ 
+-/// Reserve this helper's retirement once more helpers exist than parked normal workers.
+-fn retire_normal_helper() -> bool {
+-    let mut helpers = NORMAL_HELPERS.load(Ordering::Acquire);
+-    while helpers > PARKED_NORMAL.load(Ordering::Acquire) {
+-        match NORMAL_HELPERS.compare_exchange(helpers, helpers - 1, Ordering::AcqRel, Ordering::Acquire) {
+-            Ok(_) => return true,
+-            Err(now) => helpers = now,
++    fn spawn_helper(&'static self, k: usize) {
++        let worker = self.worker(queue());
++        let n = self.started.fetch_add(1, Ordering::Relaxed) + 1;
++        if n.is_power_of_two() {
++            crate::xlog_info!("D3D12.X: a pipeline worker is held up (a huge compile's slot, a split program) – a helper serves its queue meanwhile ({n} helpers xcl-pso-{}* so far)", self.name);
+         }
++        let spawned = std::thread::Builder::new().name(format!("xcl-pso-{}{k}", self.name)).stack_size(WORKER_STACK).spawn(move || {
++            POOL.set(Some(self));
++            let mut retired = false;
++            worker.run_while(|| {
++                retired = self.retire_helper();
++                !retired
++            });
++            if !retired {
++                self.counts().helpers -= 1;
++            }
++        });
++        if spawned.is_err() {
++            self.counts().helpers -= 1;
++        }
++    }
++
++    /// Reserve this helper's retirement once more helpers exist than parked workers.
++    fn retire_helper(&self) -> bool {
++        let mut c = self.counts();
++        let retires = c.helpers > c.parked;
++        c.helpers -= usize::from(retires);
++        retires
+     }
+-    false
+ }
+ 
+ fn start_preload_workers() -> bool {
+@@ -4241,7 +4333,9 @@ fn schedule(build: &Arc<Build>, priority: Priority, preload: bool, preload_rank:
+     let mut queued = build.queued.lock().unwrap();
+     let mut refused = false;
+     if !build.sent.swap(true, Ordering::AcqRel) {
+-        let priority = if build.wanted.load(Ordering::Acquire) || build.by_submit.load(Ordering::Acquire) {
++        let priority = if build.blocks() {
++            Priority::Blocking
++        } else if build.wanted.load(Ordering::Acquire) || build.by_submit.load(Ordering::Acquire) {
+             Priority::Foreground
+         } else {
+             priority
+@@ -4323,6 +4417,60 @@ pub(super) fn build_scoped<T: Send>(count: usize, width: usize, f: impl Fn(usize
+     results.into_inner().unwrap().into_iter().map(|r| r.expect("every piece is built once")).collect()
+ }
+ 
++/// The pieces of a program nobody has taken yet, and where the built ones go.
++struct Pieces {
++    jobs: Mutex<Vec<(usize, Job)>>,
++    built: mpsc::Sender<(usize, usize)>,
++    /// the pipeline they belong to: the title waiting for it waits for them too
++    parent: Option<Arc<Build>>,
++}
++
++impl Pieces {
++    /// Build one on this thread. False: none was left.
++    fn build_one(&self) -> bool {
++        let job = self.jobs.lock().unwrap().pop();
++        let Some((i, job)) = job else { return false };
++        let _ = self.built.send((i, run_job(job)));
++        true
++    }
++
++    fn any_left(&self) -> bool {
++        !self.jobs.lock().unwrap().is_empty()
++    }
++}
++
++/// A worker's help with `pieces`, until none is left or a build one of the title's threads stands
++/// still for is queued: then this goes back to the queue behind it.
++fn queue_helper(q: &'static BuildQueue, pieces: Arc<Pieces>) {
++    let parent = pieces.parent.clone();
++    let work = Box::new(move || {
++        let before = BUILDING.with(|b| b.replace(pieces.parent.clone()));
++        let restore = RestoreBuilding(before);
++        while pieces.build_one() {
++            // (a reserved worker goes when nobody stands still for this program any more)
++            let reserved = POOL.get().is_some_and(|pool| std::ptr::eq(pool, &RESERVED));
++            let ours = !reserved || pieces.parent.as_ref().is_some_and(|b| b.blocks());
++            if !ours || q.any_ready(Priority::Blocking) {
++                break;
++            }
++        }
++        drop(restore);
++        if pieces.any_left() {
++            queue_helper(q, pieces);
++        }
++    });
++    let Some(parent) = parent else {
++        let _ = q.submit(Priority::BoundSoon, work);
++        return;
++    };
++    // (under the lock: a thread that starts to wait sees the helper here, or is seen)
++    let mut helpers = parent.helpers.lock().unwrap();
++    let priority = if parent.blocks() { Priority::Blocking } else { Priority::BoundSoon };
++    let job = q.submit(priority, work);
++    helpers.retain(|job| job.status() == super::build_queue::JobStatus::Queued);
++    helpers.extend(job);
++}
++
+ /// The caller also drains its batch. Multiple workers can therefore build
+ /// different chains without ever waiting for a free worker to start a piece.
+ /// A preload or backlog worker's build nobody waits for builds its pieces on threads of its own,
+@@ -4340,28 +4488,22 @@ pub(super) fn build_pieces(jobs: Vec<Job>, largest: usize) -> Vec<usize> {
+             job.map_or(0, run_job)
+         });
+     }
+-    let jobs = Arc::new(Mutex::new(jobs.into_iter().enumerate().collect::<Vec<_>>()));
+-    let (send, recv) = mpsc::channel();
+-    let drain = move || loop {
+-        let job = jobs.lock().unwrap().pop();
+-        let Some((i, job)) = job else { return };
+-        let _ = send.send((i, run_job(job)));
+-    };
+-    // the helpers build for this worker's pipeline: the title waiting for it waits for them too
+-    let parent = BUILDING.with(|b| b.borrow().clone());
++    let (built, recv) = mpsc::channel();
++    let pieces = Arc::new(Pieces {
++        jobs: Mutex::new(jobs.into_iter().enumerate().collect()),
++        built,
++        parent: BUILDING.with(|b| b.borrow().clone()),
++    });
+     let width = super::real::piece_builds_at_once(count, largest);
+     if width > 1 {
+         let _ = start_normal_workers();
+     }
++    let _parked = parked_for_pieces();
+     for _ in 1..width {
+-        let (drain, parent) = (drain.clone(), parent.clone());
+-        let _ = queue().submit(Priority::BoundSoon, Box::new(move || {
+-            let before = BUILDING.with(|b| b.replace(parent));
+-            let _restore = RestoreBuilding(before);
+-            drain();
+-        }));
++        queue_helper(queue(), pieces.clone());
+     }
+-    drain();
++    while pieces.build_one() {}
++    drop(pieces);
+     let mut results = vec![0; count];
+     for (i, result) in recv.iter().take(count) { results[i] = result; }
+     results
+@@ -4372,7 +4514,7 @@ pub(super) fn build_pieces(jobs: Vec<Job>, largest: usize) -> Vec<usize> {
+ pub(super) fn build_foreground(job: Job) -> usize {
+     let build = Arc::new(Build::new(job, false));
+     build.want();
+-    schedule(&build, Priority::Foreground, false, None);
++    schedule(&build, Priority::Blocking, false, None);
+     let _held = Held::new();
+     let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
+     let mut done = build.done.lock().unwrap();
+@@ -9914,13 +10056,94 @@ mod used_tests {
+         enqueue_on(&q, &build, Priority::Preload, true);
+ 
+         build.want();
+-        assert!(!q.try_run_one_between(Priority::Speculative, Priority::Preload));
+-        assert!(q.try_run_one_between(Priority::BoundSoon, Priority::Foreground));
++        assert!(!q.try_run_one_between(Priority::Speculative, Priority::Foreground));
++        assert!(q.try_run_one_between(Priority::Blocking, Priority::Blocking));
+         assert!(!q.try_run_one());
+         assert_eq!(runs.load(Ordering::Relaxed), 1);
+         assert_eq!(build.real.swap(0, Ordering::AcqRel), 0xB017_D002);
+     }
+ 
++    /// A build of `out`'s list, queued on `q`.
++    fn queued_on(q: &BuildQueue, out: &Arc<Mutex<Vec<u32>>>, id: u32) -> Arc<Build> {
++        let out = out.clone();
++        let build = Arc::new(Build::new(Box::new(move || {
++            out.lock().unwrap().push(id);
++            0
++        }), true));
++        enqueue_on(q, &build, Priority::BoundSoon, false);
++        build
++    }
++
++    /// What one of the title's threads stands still for goes before what a submit will wait for,
++    /// however much of that came first; a wait that gives up leaves its place.
++    #[test]
++    fn a_build_a_thread_waits_for_goes_before_those_a_submit_needs() {
++        let q = BuildQueue::new();
++        let out = Arc::new(Mutex::new(Vec::new()));
++        let put_off: Vec<_> = (1..=3).map(|id| queued_on(&q, &out, id)).collect();
++        for b in &put_off {
++            // (as `want_ahead`)
++            b.add_waiter(&mut b.demand.lock().unwrap());
++            b.promote(Priority::Foreground);
++        }
++        let (given_up, waited_for) = (queued_on(&q, &out, 4), queued_on(&q, &out, 5));
++        given_up.want();
++        given_up.want();
++        waited_for.want();
++        given_up.leave();
++        assert!(given_up.blocks() && given_up.wanted.load(Ordering::Acquire), "another thread still waits for it");
++        given_up.leave();
++        assert!(!given_up.blocks() && !given_up.wanted.load(Ordering::Acquire));
++        while q.try_run_one() {}
++        assert_eq!(*out.lock().unwrap(), [5, 1, 2, 3, 4]);
++    }
++
++    /// A helper of a split program goes on until a build one of the title's threads waits for is
++    /// queued: that one is next, not behind all pieces. A wait for the program itself brings its
++    /// helper forward, however much is queued before it; one that gives up puts it back.
++    #[test]
++    fn a_helper_gives_way_to_what_a_thread_waits_for() {
++        let q: &'static BuildQueue = Box::leak(Box::new(BuildQueue::new()));
++        let out = Arc::new(Mutex::new(Vec::new()));
++        let parent = Arc::new(Build::new(Box::new(|| 0), true));
++        let waited_for = Arc::new(OnceLock::<Arc<Build>>::new());
++        let (built, results) = mpsc::channel();
++        let job = |id: u32| {
++            let (out, parent, waited_for) = (out.clone(), parent.clone(), waited_for.clone());
++            Box::new(move || {
++                out.lock().unwrap().push(id);
++                match id {
++                    14 => waited_for.get().unwrap().want(),
++                    12 => parent.leave(),
++                    _ => {}
++                }
++                usize::from(BUILDING.with(|b| b.borrow().as_ref().is_some_and(|b| Arc::ptr_eq(b, &parent))))
++            }) as Job
++        };
++        let jobs = (10..15).map(job).enumerate().collect();
++        queue_helper(q, Arc::new(Pieces { jobs: Mutex::new(jobs), built, parent: Some(parent.clone()) }));
++        assert!(waited_for.set(queued_on(q, &out, 1)).is_ok());
++        assert!(q.try_run_one() && q.try_run_one());
++        assert_eq!(*out.lock().unwrap(), [14, 1]);
++        assert!(!q.try_run_one_between(Priority::Foreground, Priority::Blocking));
++        for id in [2, 3] {
++            queued_on(q, &out, id).promote(Priority::Foreground);
++        }
++        parent.want();
++        parent.leave();
++        assert!(!q.any_ready(Priority::Blocking));
++        parent.want();
++        // as a reserved worker: it goes once nobody waits for the program any more
++        POOL.set(Some(&RESERVED));
++        assert!(q.try_run_one_between(Priority::Blocking, Priority::Blocking));
++        assert!(!q.try_run_one_between(Priority::Blocking, Priority::Blocking));
++        POOL.set(None);
++        while q.try_run_one() {}
++        assert_eq!(*out.lock().unwrap(), [14, 1, 13, 12, 2, 3, 11, 10]);
++        assert_eq!(results.iter().collect::<Vec<_>>().len(), 5, "nobody holds the pieces");
++        assert!(BUILDING.with(|b| b.borrow().is_none()));
++    }
++
+     #[test]
+     fn caller_can_steal_a_queued_build_without_running_it_twice() {
+         let q = BuildQueue::new();
+@@ -10369,7 +10592,7 @@ mod used_tests {
+         }
+ 
+         let outside = parked_for_big_compile();
+-        assert!(!outside.0, "a title/test thread must not start a replacement");
++        assert!(outside.0.is_none(), "a title/test thread must not start a replacement");
+         drop(outside);
+ 
+         start_normal_workers();
+@@ -10391,18 +10614,61 @@ mod used_tests {
+         for _ in 0..n {
+             started_rx.recv_timeout(Duration::from_secs(10)).expect("every blocker parked");
+         }
+-        assert!(NORMAL_HELPERS.load(Ordering::Acquire) <= n, "replacement count is bounded by the normal pool");
++        assert!(NORMAL.counts().helpers <= n, "replacement count is bounded by the normal pool");
+         let (ran_tx, ran_rx) = mpsc::channel();
+         queue().submit(Priority::Foreground, Box::new(move || ran_tx.send(()).unwrap())).unwrap();
+         ran_rx.recv_timeout(Duration::from_secs(10)).expect("a replacement served the queue");
+         drop(open);
+ 
+         let deadline = Instant::now() + Duration::from_secs(10);
+-        while (PARKED_NORMAL.load(Ordering::Acquire) != 0 || NORMAL_HELPERS.load(Ordering::Acquire) != 0) && Instant::now() < deadline {
++        while *NORMAL.counts() != (PoolCounts { parked: 0, helpers: 0 }) && Instant::now() < deadline {
++            std::thread::sleep(Duration::from_millis(10));
++        }
++        assert_eq!(*NORMAL.counts(), PoolCounts { parked: 0, helpers: 0 }, "replacement workers retired");
++    }
++
++    /// With every worker busy with what nobody stands still for, and the reserved ones with split
++    /// programs, a build a thread waits for still finds a worker, which takes nothing else.
++    #[test]
++    fn a_busy_reserved_worker_is_replaced_by_one_for_waited_builds_only() {
++        let _sat = WORKER_SATURATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        use std::time::{Duration, Instant};
++        const LONG: Duration = Duration::from_secs(10);
++
++        start_normal_workers();
++        let name = || std::thread::current().name().unwrap_or_default().to_owned();
++        // every normal worker, then every reserved one
++        let (held_tx, held_rx) = mpsc::channel();
++        let mut gates = Vec::new();
++        let mut hold = |priority, parks: bool, count: usize| {
++            for _ in 0..count {
++                let ((go_tx, go_rx), held) = (mpsc::channel::<()>(), held_tx.clone());
++                gates.push(go_tx);
++                queue().submit(priority, Box::new(move || {
++                    let _parked = parks.then(parked_for_pieces);
++                    held.send(std::thread::current().name().unwrap_or_default().to_owned()).unwrap();
++                    let _ = go_rx.recv();
++                })).unwrap();
++            }
++            (0..count).map(|_| held_rx.recv_timeout(LONG).expect("a worker takes it")).collect::<Vec<_>>()
++        };
++        hold(Priority::Foreground, false, crate::gpu::recomp::dxc::compile_threads());
++        let reserved = hold(Priority::Blocking, true, blocking_workers(crate::util::under_wine()));
++        assert!(reserved.iter().all(|n| n.starts_with("xcl-pso-now-")), "{reserved:?}");
++        let (tx, rx) = mpsc::channel();
++        let later = tx.clone();
++        queue().submit(Priority::Foreground, Box::new(move || later.send((1, name())).unwrap())).unwrap();
++        queue().submit(Priority::Blocking, Box::new(move || tx.send((2, name())).unwrap())).unwrap();
++        let (id, by) = rx.recv_timeout(LONG).expect("a replacement takes it");
++        assert!(id == 2 && by.starts_with("xcl-pso-now-"), "{id} by {by}");
++        assert!(rx.recv_timeout(Duration::from_millis(600)).is_err(), "nobody is left for the other one");
++        drop(gates);
++        assert_eq!(rx.recv_timeout(LONG).unwrap().0, 1);
++        let deadline = Instant::now() + LONG;
++        while *RESERVED.counts() != (PoolCounts { parked: 0, helpers: 0 }) && Instant::now() < deadline {
+             std::thread::sleep(Duration::from_millis(10));
+         }
+-        assert_eq!(PARKED_NORMAL.load(Ordering::Acquire), 0);
+-        assert_eq!(NORMAL_HELPERS.load(Ordering::Acquire), 0, "replacement workers retired");
++        assert_eq!(*RESERVED.counts(), PoolCounts { parked: 0, helpers: 0 });
+     }
+ 
+     /// A queued normal worker job whose stand-in was released before a worker starts it is
+@@ -11180,7 +11446,7 @@ fn resolve_wait_pending(p: &Arc<Pending>, pso: usize, budget: Option<std::time::
+     // admission see demand from their first instruction. An already queued build is
+     // promoted by `want`.
+     p.build.want();
+-    schedule(&p.build, Priority::Foreground, false, None);
++    schedule(&p.build, Priority::Blocking, false, None);
+     wait.until_done(None);
+     built_or(p, pso)
+ }
+@@ -11348,7 +11614,7 @@ fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Duration) ->
+     drop(wait);
+     p.late.store(true, Ordering::Release);
+     p.build.late.store(true, Ordering::Release);
+-    p.build.unwant();
++    p.build.leave();
+     p.build.unwant_ahead();
+     if p.compute && p.build.record != 0 && cs_wait_budget().is_some() {
+         if first_late(p.build.record) {
+@@ -12693,7 +12959,7 @@ fn want_ahead(p: &Pending) -> bool {
+         }
+         p.build.add_waiter(&mut d);
+     }
+-    p.build.wanted_now();
++    p.build.wanted_now(Priority::Foreground);
+     true
+ }
+ 

@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 12:00:00 +0100
+Subject: [PATCH] ntdll: Report a row of refused reservations once on PS5.
+
+0983 asks the kernel for the occupant and logs a line for every fixed
+reservation the kernel refuses. A program that searches for free memory near
+an address is refused once per address and size it tries: one start made
+about 520,000 such calls from its main thread, 16 at each 64 KiB step. The
+messages made that step about 1.7 s longer (3.3 s before 0983, 5.0 s with
+it) and pushed the rest of the start out of the rotating session log.
+
+Refusals that follow each other at most one allocation step (64 KiB) apart
+are one row: its first 8 are reported, then each power of two. Such a search
+now leaves about 24 lines. A refusal anywhere else starts a new row and is
+reported as before, so an image that does not get its preferred base is still
+explained, unless its base lies within 64 KiB of the refusal before. Searches
+that jump about are bounded too: after 256 messages only the powers of two of
+the process's count are reported, whatever was refused. Each message says
+which refusal of the process it is and how many there were in a row, so the
+skipped ones can be counted.
+
+The kernel is asked only when the message is printed. The error returned stays
+EEXIST. The counters need no lock: every caller holds virtual_mutex or runs
+while the process starts.
+
+The refused calls themselves stay; only their messages go.
+---
+ dlls/ntdll/unix/virtual.c | 41 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 36 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 70d941a..b4ed64e 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -849,6 +849,31 @@ extern int sceKernelVirtualQuery( const void *addr, int flags, void *info, size_
+ #define PS5_HIGH_BASE        ((void *)0x1000000000)
+ #define PS5_HIGH_RESERVE     ((size_t)16 << 30)
+ #define PS5_HIGH_RESERVE_MAX ((size_t)512 << 30)
++
++/* Whether anon_mmap_tryfixed reports this refused reservation. A program that
++ * searches for free memory near an address is refused once per address and size
++ * it tries, half a million times in one search: such a row of refusals, each at
++ * most one allocation step from the one before, is reported 8 times and then at
++ * each power of two. A refusal elsewhere, as at the fixed base of an image,
++ * starts a new row and so is reported. After 256 messages only the powers of two
++ * of the process's count are, whatever the pattern.
++ * All callers hold virtual_mutex or run while the process starts. */
++static BOOL report_refused_reservation( void *start, unsigned int *total, unsigned int *in_row )
++{
++    static UINT_PTR last;
++    static unsigned int refused, row, reported;
++    const UINT_PTR step = granularity_mask + 1;
++    unsigned int count;
++
++    if ((UINT_PTR)start - last + step > 2 * step) row = 0;
++    last = (UINT_PTR)start;
++    *total = ++refused;
++    *in_row = ++row;
++    count = reported < 256 ? row : refused;
++    if ((count & (count - 1)) && (count > 8 || reported >= 256)) return FALSE;
++    reported++;
++    return TRUE;
++}
+ #endif
+ 
+ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
+@@ -877,17 +902,23 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
+          * is indistinguishable from an exhausted address space. */
+         struct { void *start, *end; int64_t offset; int32_t protection, memory_type;
+                  uint8_t flags; char name[32]; } info;
++        unsigned int total, in_row;
+         int query;
+ 
++        if (!ERR_ON(virtual) || !report_refused_reservation( start, &total, &in_row ))
++        {
++            errno = EEXIST;
++            return MAP_FAILED;
++        }
+         memset( &info, 0, sizeof(info) );
+         query = sceKernelVirtualQuery( start, 1, &info, sizeof(info) );
+         if (query || (!info.protection && !info.flags && (char *)info.end >= (char *)start + size))
+-            ERR( "reservation refused for %p-%p, which no mapping holds (query %d)\n",
+-                 start, (char *)start + size, query );
++            ERR( "reservation refused for %p-%p, which no mapping holds (query %d; refusal %u, %u in a row)\n",
++                 start, (char *)start + size, query, total, in_row );
+         else
+-            ERR( "reservation refused for %p-%p: %p-%p is \"%.31s\", protection %#x, flags %#x\n",
+-                 start, (char *)start + size, info.start, info.end, info.name,
+-                 info.protection, info.flags );
++            ERR( "reservation refused for %p-%p: %p-%p is \"%.31s\", protection %#x, flags %#x "
++                 "(refusal %u, %u in a row)\n", start, (char *)start + size, info.start, info.end,
++                 info.name, info.protection, info.flags, total, in_row );
+         errno = EEXIST;
+         return MAP_FAILED;
+     }
+-- 
+2.48.1.windows.1
+
