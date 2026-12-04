@@ -12,7 +12,7 @@
   <a href="https://github.com/grzegorz2047/TrinityXSX/issues/new/choose">Report a Game / Bug</a>
 </p>
 
-**TrinityXSX (`PPSA83601`)** is an all-in-one **Xbox Series X|S** and **DRM-free PC/GOG** game library and compatibility runtime for jailbroken **PlayStation 5** consoles. It installs as a single self-contained PS5 home-screen app — no separate PC launcher or extra front-end required — powered by open-source [XCL](https://github.com/xcl-dev/xcl), [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), [DXVK](https://github.com/doitsujin/dxvk), [innoextract](https://github.com/dscharrer/innoextract), and the PS5 Wine runtime.
+**TrinityXSX (`PPSA83601`)** is an all-in-one **Xbox Series X|S** and **DRM-free PC/GOG** game library and compatibility runtime for jailbroken **PlayStation 5** consoles. It installs as a single self-contained PS5 home-screen app — no separate PC launcher or extra front-end required — powered by open-source XCL, [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), [DXVK](https://github.com/doitsujin/dxvk), [innoextract](https://github.com/dscharrer/innoextract), and the PS5 Wine runtime.
 
 > **Experimental software:** game compatibility varies between titles. No games, BIOS, keys, or console SDK files are included — supply your own unpacked Xbox Series X|S game folders or DRM-free GOG offline installers.
 
@@ -41,7 +41,7 @@
 
 All external dependencies are pinned in [`pins.env`](pins.env) and tracked automatically by [`tools/sync_upstream.py`](tools/sync_upstream.py):
 
-- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) + `patches/xcl/` — Xbox Series X|S GDK → Windows compatibility layer and TrinityXSX library UI.
+- **XCL** (GPL-2.0-only) + `patches/xcl/` — Xbox Series X|S GDK → Windows compatibility layer and TrinityXSX library UI.
 - **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)** (LGPL-2.1-or-later) + **dxil-spirv** (MIT) + `patches/vkd3d-proton/` — D3D12 → Vulkan translation for PS5 RADV.
 - **[DXVK](https://github.com/doitsujin/dxvk)** (zlib) — `dxgi.dll` / `d3d11.dll`.
 - **[DirectXShaderCompiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler)** (LLVM / MS) — `dxcompiler.dll` / `dxil.dll`.
