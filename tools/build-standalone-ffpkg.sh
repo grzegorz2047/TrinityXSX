@@ -71,6 +71,32 @@ download_checked() {
   }
 }
 
+download_checked_any() {
+  local dest=$1 sha=$2
+  shift 2
+  if [ -f "$dest" ] && echo "$sha  $dest" | sha256sum -c - >/dev/null 2>&1; then
+    return 0
+  fi
+  rm -f "$dest" "$dest.part"
+  local url
+  for url in "$@"; do
+    echo "==> Downloading $(basename "$dest") from $url"
+    if curl -fsSL --retry 2 --retry-delay 3 --connect-timeout 15 --max-time 180 -o "$dest.part" "$url"; then
+      if echo "$sha  $dest.part" | sha256sum -c - >/dev/null 2>&1; then
+        mv "$dest.part" "$dest"
+        return 0
+      fi
+      echo "SHA-256 mismatch from $url, trying next mirror" >&2
+      rm -f "$dest.part"
+    else
+      echo "Download failed from $url, trying next mirror" >&2
+      rm -f "$dest.part"
+    fi
+  done
+  echo "All mirrors failed for $(basename "$dest")" >&2
+  exit 1
+}
+
 fetch_commit() {
   local repo=$1 rev=$2 dir=$3
   if [ ! -d "$dir/.git" ]; then
@@ -143,11 +169,7 @@ fi
 # 4. Patched prospero-win source (HEAD stays at PROSPERO_WIN_REV for build_runner.py verification)
 pw_src="$work/prospero-win"
 fetch_commit "$PROSPERO_WIN_REPO" "$PROSPERO_WIN_REV" "$pw_src"
-echo "==> Applying patches/prospero-win"
-for p in "$root"/patches/prospero-win/*.patch; do
-  echo "    $(basename "$p")"
-  git -C "$pw_src" apply --whitespace=nowarn "$p"
-done
+bash "$root/tools/apply-prospero-win.sh" "$pw_src"
 
 # 5. Cross-compiled opus.dll (BSD-3-Clause, cached in wine_cache)
 runtime_stage="$work/xcl-runtime-stage"
@@ -201,7 +223,17 @@ if [ ! -f "$cached_wine/prx/sce_module/wineserver.prx" ] || [ ! -f "$cached_wine
 
   wine_ps5_work="$work/wine-ps5"
   rm -rf "$wine_ps5_work"
-  bash "$pw_src/tools/build_wine_ps5.sh" \
+  ft_ver=$(sed -n 's/^FREETYPE_VERSION=//p' "$pw_src/tools/build_wine_ps5.sh" | head -n1)
+  ft_sha=$(sed -n 's/^FREETYPE_SHA256=//p' "$pw_src/tools/build_wine_ps5.sh" | head -n1)
+  ft_tar=""
+  if [ -n "$ft_ver" ] && [ -n "$ft_sha" ]; then
+    ft_tar="$wine_cache/freetype-${ft_ver}.tar.xz"
+    download_checked_any "$ft_tar" "$ft_sha" \
+      "https://download-mirror.savannah.gnu.org/releases/freetype/freetype-${ft_ver}.tar.xz" \
+      "https://downloads.sourceforge.net/project/freetype/freetype2/${ft_ver}/freetype-${ft_ver}.tar.xz" \
+      "https://download.savannah.gnu.org/releases/freetype/freetype-${ft_ver}.tar.xz"
+  fi
+  PROSPERO_FREETYPE_TARBALL="$ft_tar" bash "$pw_src/tools/build_wine_ps5.sh" \
     --work "$wine_ps5_work" \
     --source "$wine_src" \
     --host-tools "$host_build" \

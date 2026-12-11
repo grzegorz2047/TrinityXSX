@@ -1,0 +1,39 @@
+Subject: [PATCH] server: inspect PS5 work directories by descriptor
+
+Use a directory descriptor for the two directory checks in server startup.
+Retain the existing directory creation and identity checks.
+
+--- a/server/request.c
++++ b/server/request.c
+@@ -948,17 +948,27 @@
+     if (!do_it_once++) unlink( server_socket_name );
+ }
+ 
++static int stat_server_directory( const char *name, struct stat *st )
++{
++#ifdef __PROSPERO__
++    extern int pw_wine_stat_server_directory( const char *path, struct stat *st );
++    return pw_wine_stat_server_directory( name, st );
++#else
++    return lstat( name, st );
++#endif
++}
++
+ /* create a directory and check its permissions */
+ static void create_dir( const char *name, struct stat *st )
+ {
+-    if (lstat( name, st ) == -1)
++    if (stat_server_directory( name, st ) == -1)
+     {
+         if (errno != ENOENT)
+-            fatal_error( "lstat %s: %s\n", name, strerror( errno ));
++            fatal_error( "inspect directory %s: %s\n", name, strerror( errno ));
+         if (mkdir( name, 0700 ) == -1 && errno != EEXIST)
+             fatal_error( "mkdir %s: %s\n", name, strerror( errno ));
+-        if (lstat( name, st ) == -1)
+-            fatal_error( "lstat %s: %s\n", name, strerror( errno ));
++        if (stat_server_directory( name, st ) == -1)
++            fatal_error( "inspect directory %s: %s\n", name, strerror( errno ));
+     }
+     if (!S_ISDIR(st->st_mode)) fatal_error( "%s is not a directory\n", name );
+ #ifndef __PROSPERO__  /* one user; its file systems do not keep unix owners */

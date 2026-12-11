@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:43:34 +0100
+Subject: [PATCH] D3D12.X: keep Tier-1 Wine lazy and unmapped tiles on 2 MiB
+ zero-block superpages
+
+On Tier-1 tiled-resource hosts under Wine (such as PS5 RADV/vkd3d-proton),
+CreateReservedResource and D3D12_TILE_RANGE_FLAG_NULL unbinds already back
+unbound sparse ranges with a shared driver-managed 2 MiB zero block using
+2 MiB superpages (~0.2 CPU PT / ~0.1 GPU PT per range).
+
+Previously, eagerly binding unpopulated lazy textures and unmapped sparse
+ranges onto a separate zero heap with sub-2 MiB ranges split every 2 MiB
+superpage into full L1 CPU and GPU hardware page tables, exhausting the
+fixed 16,384 per-process page-table pool after ~2,100 lazy textures even
+with over 1 GiB of free video memory.
+
+Default to leaving unbound Tier-1 Wine lazy and unmapped sparse tiles on
+NULL / intact 2 MiB zero-block superpages, skipping zero-heap allocation
+and upfront zero-tile UpdateTileMappings work. Keep the explicit contiguous
+zero-heap path for non-Wine Tier-1 hosts and via XCL_VRAM_TIER1_BIND_ZERO=1.
+---
+ crates/xcl/src/hle/d3d12x/sparse.rs | 38 ++++++++++++++++---
+ crates/xcl/src/hle/d3d12x/vram.rs   | 59 +++++++++++++++++++++++++----
+ 2 files changed, 85 insertions(+), 12 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index 3b611ae3..8db375f7 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -242,6 +242,28 @@ unsafe fn null_tiles_read_zero(dev: &ID3D12Device) -> bool {
+     dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut o as *mut _ as *mut c_void, std::mem::size_of_val(&o) as u32).is_ok() && o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_2.0
+ }
+ 
++/// On Tier-1 tiled-resource hosts under Wine whose `FLAG_NULL` unbinds already map to a shared
++/// 2 MiB driver zero block (preserving 2 MiB superpages instead of splitting L1 page tables onto a
++/// separate zero heap), let `unmap_tiles` emit `D3D12_TILE_RANGE_FLAG_NULL` directly.
++/// Default on under Wine; set `XCL_VRAM_TIER1_BIND_ZERO=1` to force an explicit zero heap.
++fn tier1_null_tiles_safe_for(env: Option<&str>, under_wine: bool) -> bool {
++    match env.map(str::trim) {
++        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => false,
++        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => true,
++        _ => under_wine,
++    }
++}
++
++fn tier1_null_tiles_safe() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        tier1_null_tiles_safe_for(
++            std::env::var("XCL_VRAM_TIER1_BIND_ZERO").ok().as_deref(),
++            crate::util::under_wine(),
++        )
++    })
++}
++
+ /// The parts of `runs` (address, bytes) that lie in tiles `keep` holds for, cut where a tile
+ /// ends; neighbours left together are one run.
+ fn runs_where(runs: &[(usize, usize)], mut keep: impl FnMut(usize) -> bool) -> Vec<(usize, usize)> {
+@@ -4537,12 +4559,13 @@ impl State {
+     }
+ 
+     /// Ensures unmapped/demoted tiles in sparse windows have a safe zero-reading backing.
+-    /// On Tiled Resources Tier 2+ (`null_tiles_read_zero`), `NULL` mappings natively read zero.
+-    /// On Tier 1 (e.g. PS5 RADV), allocate a shared contiguous zeroed `DEFAULT` buffer heap
+-    /// (up to 2 MiB = 32 tiles, falling back to 1 MiB or 64 KiB) once so `unmap_tiles` can bind
+-    /// contiguous runs via `D3D12_TILE_RANGE_FLAG_NONE` without shattering kernel VM map entries.
++    /// On Tiled Resources Tier 2+ (`null_tiles_read_zero`) or Tier-1 Wine hosts whose `FLAG_NULL`
++    /// unbinds already target a shared 2 MiB driver zero block (`tier1_null_tiles_safe`), `NULL`
++    /// mappings keep 2 MiB superpages intact without allocating a separate zero heap.
++    /// On other Tier-1 hosts (or when `XCL_VRAM_TIER1_BIND_ZERO=1`), allocate a shared contiguous
++    /// zeroed `DEFAULT` buffer heap (up to 2 MiB = 32 tiles, falling back to 1 MiB or 64 KiB).
+     unsafe fn ensure_zero_heap(&mut self) -> bool {
+-        if null_tiles_read_zero(&self.dev) || self.poison.is_some() || self.zero_heap.is_some() {
++        if null_tiles_read_zero(&self.dev) || self.poison.is_some() || self.zero_heap.is_some() || tier1_null_tiles_safe() {
+             return true;
+         }
+         if !self.ensure_zero_buf() {
+@@ -14755,5 +14778,10 @@ mod tests {
+         );
+         assert_eq!(offsets, vec![0, 0, 0]);
+         assert_eq!(counts, vec![32, 32, 6]);
++
++        assert!(tier1_null_tiles_safe_for(None, true));
++        assert!(!tier1_null_tiles_safe_for(None, false));
++        assert!(!tier1_null_tiles_safe_for(Some("1"), true));
++        assert!(tier1_null_tiles_safe_for(Some("0"), false));
+     }
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index ef4a8f39..d5ff822f 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -1083,6 +1083,30 @@ fn tier1_pages_enabled() -> bool {
+     *ON.get_or_init(|| parse_tier1_pages(std::env::var("XCL_VRAM_PAGES_TIER1").ok().as_deref()))
+ }
+ 
++/// On Tier-1 tiled-resource hosts under Wine (where `CreateReservedResource` and `FLAG_NULL` back
++/// unbound ranges with a driver-managed 2 MiB shared zero block using 2 MiB superpages), avoid
++/// eagerly binding unpopulated lazy texture regions onto a separate zero heap. Binding sub-2 MiB
++/// regions shatters each 2 MiB superpage into full L1 CPU+GPU hardware page tables, exhausting the
++/// process page-table pool across thousands of unpopulated lazy textures.
++/// Default on under Wine; set `XCL_VRAM_TIER1_BIND_ZERO=1` to force explicit zero-heap binding.
++fn tier1_null_tiles_safe_for(env: Option<&str>, under_wine: bool) -> bool {
++    match env.map(str::trim) {
++        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => false,
++        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => true,
++        _ => under_wine,
++    }
++}
++
++fn tier1_null_tiles_safe() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        tier1_null_tiles_safe_for(
++            std::env::var("XCL_VRAM_TIER1_BIND_ZERO").ok().as_deref(),
++            crate::util::under_wine(),
++        )
++    })
++}
++
+ fn pool_pages_for(env: Option<&str>, under_wine: bool) -> u32 {
+     if let Some(mb) = env.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&mb| mb > 0) {
+         return mb.clamp(4, 256) * 16;
+@@ -1968,11 +1992,13 @@ struct Pages {
+     /// D3D12_TILED_RESOURCES_TIER supported by this device (`>= 1`)
+     tiled_tier: i32,
+     /// Contiguous pre-zeroed heap (`(heap, tile_count)`, up to 4 MiB = 64 tiles) shared by
+-    /// unpopulated mip levels of read-only sampled textures on Tier-1 hosts (where NULL tiles are
+-    /// not guaranteed to read 0). Binding contiguous runs with `D3D12_TILE_RANGE_FLAG_NONE` lets
+-    /// vkd3d-proton and the OS kernel coalesce each texture's unpopulated tiles into ~1-2 VM map
+-    /// entries instead of one non-coalescable 64 KiB entry per tile via `REUSE_SINGLE_TILE`.
++    /// unpopulated mip levels of read-only sampled textures on Tier-1 hosts that require explicit
++    /// zero-tile binding (`!tier1_null_tiles_safe()`). `None` when unbound `NULL` ranges already
++    /// map to a driver-managed 2 MiB zero block (preserving 2 MiB superpages).
+     zero_heap: Option<(ID3D12Heap, u32)>,
++    /// True when Tier-1 lazy read-only sampled textures are enabled (either via intact NULL/zero-block
++    /// superpages or via an explicit `zero_heap`).
++    tier1_lazy_enabled: bool,
+     /// pages (64 KiB each) per backing pool heap
+     pool_pages: u32,
+     /// minimum sampled-texture bytes to use reserved pages unless aliasing an existing page
+@@ -2262,11 +2288,13 @@ impl Pages {
+         let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+         let mut value = 0u64;
+         let under_wine = crate::util::under_wine();
+-        let zero_heap = if tiled_tier < D3D12_TILED_RESOURCES_TIER_2.0 && level_pages() {
++        let null_safe = tiled_tier < D3D12_TILED_RESOURCES_TIER_2.0 && level_pages() && tier1_null_tiles_safe();
++        let zero_heap = if tiled_tier < D3D12_TILED_RESOURCES_TIER_2.0 && level_pages() && !null_safe {
+             alloc_zero_tile_heap(dev, &queue, &fence, &mut value)
+         } else {
+             None
+         };
++        let tier1_lazy_enabled = null_safe || zero_heap.is_some();
+         let pool_pages = resolved_pool_pages();
+         let sampled_min_bytes = sampled_pages_min_bytes_for(
+             std::env::var("XCL_VRAM_SAMPLED_PAGES_MIN_KB").ok().as_deref(),
+@@ -2275,7 +2303,14 @@ impl Pages {
+         );
+         let pool_mb = (pool_pages as usize * PAGE) >> 20;
+         if tiled_tier < D3D12_TILED_RESOURCES_TIER_2.0 {
+-            let sampled_policy = if let (u64::MAX, Some((_, zero_tiles))) = (sampled_min_bytes, zero_heap.as_ref()) {
++            let sampled_policy = if sampled_min_bytes == u64::MAX && null_safe {
++                let cap = resolved_tier1_lazy_max_textures();
++                format!(
++                    "aliasing + >={} KiB 2D/array lazy (cap {}, intact 2 MiB zero-block superpages)",
++                    WINE_TIER1_LAZY_SAMPLED_MIN_BYTES >> 10,
++                    cap,
++                )
++            } else if let (u64::MAX, Some((_, zero_tiles))) = (sampled_min_bytes, zero_heap.as_ref()) {
+                 let cap = resolved_tier1_lazy_max_textures();
+                 let zero_kb = (*zero_tiles as usize * PAGE) >> 10;
+                 format!(
+@@ -2303,6 +2338,7 @@ impl Pages {
+             value,
+             tiled_tier,
+             zero_heap,
++            tier1_lazy_enabled,
+             pool_pages,
+             sampled_min_bytes,
+             last_reclaim: std::time::Instant::now(),
+@@ -2868,7 +2904,7 @@ unsafe fn place_on_pages(
+     let is_reservable = {
+         let mut g = PAGES.lock().unwrap();
+         let pages = g.entry(dev_key).or_insert_with(|| Pages::new(dev)).as_mut()?;
+-        let has_zero = pages.zero_heap.is_some();
++        let has_zero = pages.tier1_lazy_enabled;
+         let (eligible, allow_lazy, why) = pages_eligible_with_zero(desc, pages.tiled_tier, has_zero);
+         effective_lazy = lazy && allow_lazy;
+         let live_lazy = LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) as usize;
+@@ -6633,6 +6669,15 @@ mod tests {
+         assert_eq!(offsets, vec![0]);
+         assert_eq!(counts, vec![22]);
+ 
++        // Tier-1 NULL/zero-block superpage mode defaults on under Wine, off on native Windows,
++        // and honors XCL_VRAM_TIER1_BIND_ZERO overrides.
++        assert!(tier1_null_tiles_safe_for(None, true));
++        assert!(!tier1_null_tiles_safe_for(None, false));
++        assert!(!tier1_null_tiles_safe_for(Some("1"), true));
++        assert!(!tier1_null_tiles_safe_for(Some("true"), true));
++        assert!(tier1_null_tiles_safe_for(Some("0"), false));
++        assert!(tier1_null_tiles_safe_for(Some("off"), false));
++
+         // Whole-resource lazy group for 2D arrays covers all tiles and 0..mips in one group.
+         let whole = Levels::whole(64, 10).unwrap();
+         assert_eq!(whole.groups, vec![(0, 0, 64, false)]);

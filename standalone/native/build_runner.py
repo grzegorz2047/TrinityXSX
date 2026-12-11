@@ -20,9 +20,26 @@ from standalone.stage import TITLE_ID
 TRINITYXSX_NATIVE = Path(__file__).resolve().parent
 
 
-SOURCE_REVISION = "404cac6ebbb236d2486d2796fd28b9bd39f2caa6"
-WINE_REVISION = "490f6d5dcbb2a5047345b8af88d114bbcaad69a8"
-RELEASE_HASH = "b17c5daf19e5053edfbc1ce2588db403ae553592cced39ca92a337bfe1f8eb41"
+def _load_pins() -> dict[str, str]:
+    pins_path = Path(__file__).resolve().parents[2] / "pins.env"
+    pins: dict[str, str] = {}
+    if not pins_path.is_file():
+        return pins
+    for line in pins_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, raw_val = stripped.split("=", 1)
+        pins[key.strip()] = raw_val.split("#", 1)[0].strip()
+    return pins
+
+
+_PINS = _load_pins()
+PROSPERO_WIN_TAG = _PINS.get("PROSPERO_WIN_TAG", "v0.3.0")
+SOURCE_REVISION = _PINS.get("PROSPERO_WIN_REV", "404cac6ebbb236d2486d2796fd28b9bd39f2caa6")
+WINE_REVISION = _PINS.get("WINE_REV", "490f6d5dcbb2a5047345b8af88d114bbcaad69a8")
+RELEASE_HASH = _PINS.get("PROSPERO_WIN_ZIP_SHA256", "b17c5daf19e5053edfbc1ce2588db403ae553592cced39ca92a337bfe1f8eb41")
+WINE_MONO_VERSION_DEFAULT = _PINS.get("WINE_MONO_VERSION", "11.3.0")
 DATA_ROOT = f"/data/homebrew/{TITLE_ID}"
 DOWNLOAD_DATA_MIB = 4096
 CONTENT_VERSION = "01.000.004"
@@ -166,13 +183,13 @@ def extract_wine_mono(archive_path: Path, dest_dir: Path) -> tuple[int, str]:
 def build(
     source: Path, foundation: Path, sdk: Path, llvm: Path, tool: Path, release: Path, output: Path,
     *, wine_build: Path | None = None, lapy_elf: Path | None = None,
-    wine_mono: Path | None = None, wine_mono_version: str = "11.3.0",
+    wine_mono: Path | None = None, wine_mono_version: str = WINE_MONO_VERSION_DEFAULT,
 ) -> None:
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     with release.open("rb") as stream:
         if file_digest(stream, "sha256").hexdigest() != RELEASE_HASH:
-            raise ValueError("Expected the verified prospero-win v0.3.0 release archive")
+            raise ValueError(f"Expected the verified prospero-win {PROSPERO_WIN_TAG} release archive")
     revision = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
     if revision != SOURCE_REVISION:
         raise ValueError(f"Use the prospero-win source at {SOURCE_REVISION}")
@@ -288,25 +305,26 @@ def build(
                 metadata["contentVersion"] = SERVER_DIAGNOSTIC_VERSION if server[2] else REBUILT_SERVER_VERSION
         params.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         with (runner / "SOURCES.txt").open("a", encoding="utf-8") as sources:
-            sources.write("\nTrinityXSX native runner: patches/prospero-win/0001-Use-the-title-sandbox.patch\n")
+            sources.write("\nTrinityXSX native runner: patches/prospero-win/ + standalone/prospero-win-overlay/\n")
             sources.write(f"Writable library root: {DATA_ROOT}\n")
             if server:
                 sources.write(f"TrinityXSX PS5 Wine server: Wine {WINE_REVISION}\n")
-                sources.write("Patch: patches/prospero-win/0002-Inspect-server-directories-by-descriptor.patch\n")
+                sources.write("Patch: patches/prospero-win/0001-Inspect-server-directories-by-descriptor-on-PS5.patch\n")
+                sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{SERVER_PATCH}\n")
                 if server[2]:
-                    sources.write("Patch: patches/prospero-win/0003-Log-Wine-server-startup-errors.patch\n")
+                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{SERVER_DIAGNOSTIC_PATCH}\n")
                 if server[3]:
-                    sources.write("Patch: patches/prospero-win/0004-Skip-config-dir-owner-check-on-PS5.patch\n")
+                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{SERVER_OWNER_PATCH}\n")
                 sources.write(f"wineserver.prx SHA-256: {server[1]}\n")
             if ntdll_mod:
                 if ntdll_mod[2]:
-                    sources.write("Patch: patches/prospero-win/0011-Backport-ntdll-patch-0986-hot-subpage-access.patch\n")
+                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{NTDLL_SUBPAGE_PATCH}\n")
                 sources.write(f"ntdll.prx SHA-256: {ntdll_mod[1]}\n")
             if win32u_mod:
                 if win32u_mod[2]:
-                    sources.write("Patch: patches/prospero-win/0014-Pause-Vulkan-present-in-win32u-while-Touchpad-menu-open.patch\n")
+                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{WIN32U_MENU_PAUSE_PATCH}\n")
                 if win32u_mod[3]:
-                    sources.write("Patch: patches/prospero-win/0023-Add-semi-transparent-in-game-toast-notifications.patch\n")
+                    sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{WIN32U_TOAST_PATCH}\n")
                 sources.write(f"win32u.prx SHA-256: {win32u_mod[1]}\n")
             if mono_info:
                 sources.write(f"Wine Mono {wine_mono_version}: {mono_info[0]} files, SHA-256: {mono_info[1]}\n")
@@ -321,7 +339,7 @@ def main() -> None:
     parser.add_argument("--wine-build", type=Path, help="PS5 Wine build directory containing report.json and prx/")
     parser.add_argument("--lapy-elf", type=Path, help="MIT lapy.elf one-shot helper built for PPSA83601")
     parser.add_argument("--wine-mono", type=Path, help="wine-mono-<ver>-x86.tar.xz archive to bundle in win/wine/share/wine/mono")
-    parser.add_argument("--wine-mono-version", default="11.3.0", help="Wine Mono version directory suffix")
+    parser.add_argument("--wine-mono-version", default=WINE_MONO_VERSION_DEFAULT, help="Wine Mono version directory suffix")
     args = parser.parse_args()
     try:
         build(*(getattr(args, name).resolve() for name in names), wine_build=args.wine_build,

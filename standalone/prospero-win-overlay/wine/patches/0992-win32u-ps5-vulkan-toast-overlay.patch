@@ -1,0 +1,1334 @@
+From 42cc9ebf770a36e1f6358b9f5e8cb19ae53f06be Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:04:02 +0100
+Subject: [PATCH] win32u: Render PS5 in-game toast notifications over Vulkan
+ swapchains.
+
+Hook win32u_vkCreateSwapchainKHR, win32u_vkDestroySwapchainKHR, win32u_vkDestroyDevice, and win32u_vkQueuePresentKHR to composite a lightweight semi-transparent top-right notification pill read from ntdll's pw_wine_toast() onto any presenting Vulkan swapchain (DXVK, vkd3d-proton, Zink, XCL). When no toast is visible, the fast path returns immediately with zero GPU work; if setup fails or a swapchain is unsupported, presentation falls through untouched.
+---
+ dlls/win32u/Makefile.in    |    1 +
+ dlls/win32u/ps5_toast_vk.c | 1186 ++++++++++++++++++++++++++++++++++++
+ dlls/win32u/vulkan.c       |   63 ++
+ 3 files changed, 1250 insertions(+)
+ create mode 100644 dlls/win32u/ps5_toast_vk.c
+
+diff --git a/dlls/win32u/Makefile.in b/dlls/win32u/Makefile.in
+index 2a91f96..a5b96e1 100644
+--- a/dlls/win32u/Makefile.in
++++ b/dlls/win32u/Makefile.in
+@@ -44,6 +44,7 @@ SOURCES = \
+ 	palette.c \
+ 	path.c \
+ 	ps5drv.c \
++	ps5_toast_vk.c \
+ 	pen.c \
+ 	printdrv.c \
+ 	rawinput.c \
+diff --git a/dlls/win32u/ps5_toast_vk.c b/dlls/win32u/ps5_toast_vk.c
+new file mode 100644
+index 0000000..b60aef0
+--- /dev/null
++++ b/dlls/win32u/ps5_toast_vk.c
+@@ -0,0 +1,1186 @@
++/*
++ * PS5 Vulkan in-game toast overlay for win32u
++ *
++ * Copyright 2026 TrinityXSX
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#include "ntstatus.h"
++#include "win32u_private.h"
++#include "wine/debug.h"
++#ifdef SONAME_LIBVULKAN
++#include "wine/vulkan.h"
++#include "wine/vulkan_driver.h"
++#endif
++
++#if defined(WINE_PS5_USER_DRIVER) && defined(SONAME_LIBVULKAN)
++
++WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
++
++#include "../ntdll/pw_title_toast.h"
++#define PW_TOAST_INTERNAL 1
++#define PW_TOAST_NO_BGRX8 1
++#include "pw_toast.h"
++#include "pw_toast_impl.h"
++
++/* Precompiled SPIR-V 1.0 vertex shader (4-vertex triangle strip from gl_VertexIndex).
++ * Push constants: float4 rect (x0, y0, x1, y1 NDC); float4 params (opacity, 0, 0, 0). */
++static const uint32_t toast_vs_spv[307] = {
++    0x07230203u, 0x00010000u, 0x000e0000u, 0x00000032u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
++    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
++    0x0008000fu, 0x00000000u, 0x00000002u, 0x6e69616du, 0x00000000u, 0x00000003u, 0x00000004u, 0x00000005u,
++    0x00030003u, 0x00000005u, 0x00000258u, 0x000a0005u, 0x00000006u, 0x65707974u, 0x7375502eu, 0x6e6f4368u,
++    0x6e617473u, 0x75502e74u, 0x6f436873u, 0x6174736eu, 0x0073746eu, 0x00050006u, 0x00000006u, 0x00000000u,
++    0x74636572u, 0x00000000u, 0x00050006u, 0x00000006u, 0x00000001u, 0x61726170u, 0x0000736du, 0x00030005u,
++    0x00000007u, 0x00006370u, 0x00070005u, 0x00000005u, 0x2e74756fu, 0x2e726176u, 0x43584554u, 0x44524f4fu,
++    0x00000030u, 0x00040005u, 0x00000002u, 0x6e69616du, 0x00000000u, 0x00040047u, 0x00000003u, 0x0000000bu,
++    0x0000002au, 0x00040047u, 0x00000004u, 0x0000000bu, 0x00000000u, 0x00040047u, 0x00000005u, 0x0000001eu,
++    0x00000000u, 0x00050048u, 0x00000006u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000006u,
++    0x00000001u, 0x00000023u, 0x00000010u, 0x00030047u, 0x00000006u, 0x00000002u, 0x00040015u, 0x00000008u,
++    0x00000020u, 0x00000000u, 0x0004002bu, 0x00000008u, 0x00000009u, 0x00000001u, 0x0004002bu, 0x00000008u,
++    0x0000000au, 0x00000000u, 0x00030016u, 0x0000000bu, 0x00000020u, 0x0004002bu, 0x0000000bu, 0x0000000cu,
++    0x3f800000u, 0x0004002bu, 0x0000000bu, 0x0000000du, 0x00000000u, 0x0004002bu, 0x00000008u, 0x0000000eu,
++    0x00000002u, 0x00040015u, 0x0000000fu, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000fu, 0x00000010u,
++    0x00000000u, 0x0004002bu, 0x0000000fu, 0x00000011u, 0x00000002u, 0x0004002bu, 0x0000000fu, 0x00000012u,
++    0x00000001u, 0x0004002bu, 0x0000000fu, 0x00000013u, 0x00000003u, 0x00040017u, 0x00000014u, 0x0000000bu,
++    0x00000004u, 0x0004001eu, 0x00000006u, 0x00000014u, 0x00000014u, 0x00040020u, 0x00000015u, 0x00000009u,
++    0x00000006u, 0x00040020u, 0x00000016u, 0x00000001u, 0x00000008u, 0x00040020u, 0x00000017u, 0x00000003u,
++    0x00000014u, 0x00040017u, 0x00000018u, 0x0000000bu, 0x00000002u, 0x00040020u, 0x00000019u, 0x00000003u,
++    0x00000018u, 0x00020013u, 0x0000001au, 0x00030021u, 0x0000001bu, 0x0000001au, 0x00020014u, 0x0000001cu,
++    0x00040020u, 0x0000001du, 0x00000009u, 0x0000000bu, 0x0004003bu, 0x00000015u, 0x00000007u, 0x00000009u,
++    0x0004003bu, 0x00000016u, 0x00000003u, 0x00000001u, 0x0004003bu, 0x00000017u, 0x00000004u, 0x00000003u,
++    0x0004003bu, 0x00000019u, 0x00000005u, 0x00000003u, 0x00050036u, 0x0000001au, 0x00000002u, 0x00000000u,
++    0x0000001bu, 0x000200f8u, 0x0000001eu, 0x0004003du, 0x00000008u, 0x0000001fu, 0x00000003u, 0x000500c7u,
++    0x00000008u, 0x00000020u, 0x0000001fu, 0x00000009u, 0x000500abu, 0x0000001cu, 0x00000021u, 0x00000020u,
++    0x0000000au, 0x000600a9u, 0x0000000bu, 0x00000022u, 0x00000021u, 0x0000000cu, 0x0000000du, 0x000500c7u,
++    0x00000008u, 0x00000023u, 0x0000001fu, 0x0000000eu, 0x000500abu, 0x0000001cu, 0x00000024u, 0x00000023u,
++    0x0000000au, 0x000600a9u, 0x0000000bu, 0x00000025u, 0x00000024u, 0x0000000cu, 0x0000000du, 0x00050050u,
++    0x00000018u, 0x00000026u, 0x00000022u, 0x00000025u, 0x00060041u, 0x0000001du, 0x00000027u, 0x00000007u,
++    0x00000010u, 0x00000010u, 0x0004003du, 0x0000000bu, 0x00000028u, 0x00000027u, 0x00060041u, 0x0000001du,
++    0x00000029u, 0x00000007u, 0x00000010u, 0x00000011u, 0x0004003du, 0x0000000bu, 0x0000002au, 0x00000029u,
++    0x0008000cu, 0x0000000bu, 0x0000002bu, 0x00000001u, 0x0000002eu, 0x00000028u, 0x0000002au, 0x00000022u,
++    0x00060041u, 0x0000001du, 0x0000002cu, 0x00000007u, 0x00000010u, 0x00000012u, 0x0004003du, 0x0000000bu,
++    0x0000002du, 0x0000002cu, 0x00060041u, 0x0000001du, 0x0000002eu, 0x00000007u, 0x00000010u, 0x00000013u,
++    0x0004003du, 0x0000000bu, 0x0000002fu, 0x0000002eu, 0x0008000cu, 0x0000000bu, 0x00000030u, 0x00000001u,
++    0x0000002eu, 0x0000002du, 0x0000002fu, 0x00000025u, 0x00070050u, 0x00000014u, 0x00000031u, 0x0000002bu,
++    0x00000030u, 0x0000000du, 0x0000000cu, 0x0003003eu, 0x00000004u, 0x00000031u, 0x0003003eu, 0x00000005u,
++    0x00000026u, 0x000100fdu, 0x00010038u,
++};
++
++/* Precompiled SPIR-V 1.0 fragment shader (combined image sampler binding 0,
++ * multiplies sampled alpha by push constant params.x). */
++static const uint32_t toast_fs_spv[257] = {
++    0x07230203u, 0x00010000u, 0x000e0000u, 0x00000022u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
++    0x00000000u, 0x00000001u, 0x0007000fu, 0x00000004u, 0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u,
++    0x00000003u, 0x00030010u, 0x00000001u, 0x00000007u, 0x00030003u, 0x00000005u, 0x00000258u, 0x000a0005u,
++    0x00000004u, 0x65707974u, 0x7375502eu, 0x6e6f4368u, 0x6e617473u, 0x75502e74u, 0x6f436873u, 0x6174736eu,
++    0x0073746eu, 0x00050006u, 0x00000004u, 0x00000000u, 0x74636572u, 0x00000000u, 0x00050006u, 0x00000004u,
++    0x00000001u, 0x61726170u, 0x0000736du, 0x00030005u, 0x00000005u, 0x00006370u, 0x00060005u, 0x00000006u,
++    0x65707974u, 0x2e64322eu, 0x67616d69u, 0x00000065u, 0x00030005u, 0x00000007u, 0x00786574u, 0x00070005u,
++    0x00000002u, 0x762e6e69u, 0x542e7261u, 0x4f435845u, 0x3044524fu, 0x00000000u, 0x00070005u, 0x00000003u,
++    0x2e74756fu, 0x2e726176u, 0x545f5653u, 0x65677261u, 0x00003074u, 0x00040005u, 0x00000001u, 0x6e69616du,
++    0x00000000u, 0x00070005u, 0x00000008u, 0x65707974u, 0x6d61732eu, 0x64656c70u, 0x616d692eu, 0x00006567u,
++    0x00040047u, 0x00000002u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x00000003u, 0x0000001eu, 0x00000000u,
++    0x00040047u, 0x00000007u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000007u, 0x00000021u, 0x00000000u,
++    0x00050048u, 0x00000004u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000004u, 0x00000001u,
++    0x00000023u, 0x00000010u, 0x00030047u, 0x00000004u, 0x00000002u, 0x00040015u, 0x00000009u, 0x00000020u,
++    0x00000001u, 0x0004002bu, 0x00000009u, 0x0000000au, 0x00000001u, 0x0004002bu, 0x00000009u, 0x0000000bu,
++    0x00000000u, 0x00030016u, 0x0000000cu, 0x00000020u, 0x00040017u, 0x0000000du, 0x0000000cu, 0x00000004u,
++    0x0004001eu, 0x00000004u, 0x0000000du, 0x0000000du, 0x00040020u, 0x0000000eu, 0x00000009u, 0x00000004u,
++    0x00090019u, 0x00000006u, 0x0000000cu, 0x00000001u, 0x00000002u, 0x00000000u, 0x00000000u, 0x00000001u,
++    0x00000000u, 0x00040017u, 0x0000000fu, 0x0000000cu, 0x00000002u, 0x00040020u, 0x00000010u, 0x00000001u,
++    0x0000000fu, 0x00040020u, 0x00000011u, 0x00000003u, 0x0000000du, 0x00020013u, 0x00000012u, 0x00030021u,
++    0x00000013u, 0x00000012u, 0x0003001bu, 0x00000008u, 0x00000006u, 0x00040020u, 0x00000014u, 0x00000009u,
++    0x0000000cu, 0x0004003bu, 0x0000000eu, 0x00000005u, 0x00000009u, 0x0004003bu, 0x00000010u, 0x00000002u,
++    0x00000001u, 0x0004003bu, 0x00000011u, 0x00000003u, 0x00000003u, 0x00040020u, 0x00000015u, 0x00000000u,
++    0x00000008u, 0x0004003bu, 0x00000015u, 0x00000007u, 0x00000000u, 0x00050036u, 0x00000012u, 0x00000001u,
++    0x00000000u, 0x00000013u, 0x000200f8u, 0x00000016u, 0x0004003du, 0x0000000fu, 0x00000017u, 0x00000002u,
++    0x0004003du, 0x00000008u, 0x00000018u, 0x00000007u, 0x00060057u, 0x0000000du, 0x00000019u, 0x00000018u,
++    0x00000017u, 0x00000000u, 0x00050051u, 0x0000000cu, 0x0000001au, 0x00000019u, 0x00000003u, 0x00060041u,
++    0x00000014u, 0x0000001bu, 0x00000005u, 0x0000000au, 0x0000000bu, 0x0004003du, 0x0000000cu, 0x0000001cu,
++    0x0000001bu, 0x00050085u, 0x0000000cu, 0x0000001du, 0x0000001au, 0x0000001cu, 0x00050051u, 0x0000000cu,
++    0x0000001eu, 0x00000019u, 0x00000000u, 0x00050051u, 0x0000000cu, 0x0000001fu, 0x00000019u, 0x00000001u,
++    0x00050051u, 0x0000000cu, 0x00000020u, 0x00000019u, 0x00000002u, 0x00070050u, 0x0000000du, 0x00000021u,
++    0x0000001eu, 0x0000001fu, 0x00000020u, 0x0000001du, 0x0003003eu, 0x00000003u, 0x00000021u, 0x000100fdu,
++    0x00010038u,
++};
++
++enum { PS5_TOAST_MAX_IMAGES = 16, PS5_TOAST_RING = 2, PS5_TOAST_MAX_WAITS = 16 };
++
++struct ps5_toast_slot
++{
++    VkCommandBuffer cmd;
++    VkFence fence;
++    VkSemaphore done_sem;
++    uint32_t submitted;
++};
++
++struct ps5_toast_swapchain
++{
++    struct ps5_toast_swapchain *next;
++    struct vulkan_device *device;
++    VkSwapchainKHR host_swapchain;
++    VkFormat format;
++    VkExtent2D extent;
++    VkImageUsageFlags usage;
++    uint32_t array_layers;
++    PFN_vkGetInstanceProcAddr get_instance_proc;
++    PFN_vkGetDeviceProcAddr get_device_proc;
++
++    int state; /* 0 = lazy uninit, 1 = ready, -1 = disabled/failed */
++    uint32_t queue_family;
++    uint32_t image_count;
++    VkImage images[PS5_TOAST_MAX_IMAGES];
++    VkImageView views[PS5_TOAST_MAX_IMAGES];
++    VkFramebuffer framebuffers[PS5_TOAST_MAX_IMAGES];
++
++    VkRenderPass render_pass;
++    VkDescriptorSetLayout desc_layout;
++    VkDescriptorPool desc_pool;
++    VkDescriptorSet desc_set;
++    VkPipelineLayout pipe_layout;
++    VkPipeline pipeline;
++    VkSampler sampler;
++
++    VkImage toast_image;
++    VkDeviceMemory toast_image_mem;
++    VkImageView toast_view;
++
++    VkBuffer staging_buf;
++    VkDeviceMemory staging_mem;
++    uint8_t *staging_ptr;
++    uint32_t staging_non_coherent;
++    uint32_t texture_initialized;
++    uint32_t uploaded_sequence;
++
++    VkCommandPool cmd_pool;
++    struct ps5_toast_slot slots[PS5_TOAST_RING];
++    uint32_t frame_cursor;
++
++    PFN_vkGetSwapchainImagesKHR p_vkGetSwapchainImagesKHR;
++    PFN_vkCreateImageView p_vkCreateImageView;
++    PFN_vkDestroyImageView p_vkDestroyImageView;
++    PFN_vkCreateRenderPass p_vkCreateRenderPass;
++    PFN_vkDestroyRenderPass p_vkDestroyRenderPass;
++    PFN_vkCreateFramebuffer p_vkCreateFramebuffer;
++    PFN_vkDestroyFramebuffer p_vkDestroyFramebuffer;
++    PFN_vkCreateImage p_vkCreateImage;
++    PFN_vkDestroyImage p_vkDestroyImage;
++    PFN_vkGetImageMemoryRequirements p_vkGetImageMemoryRequirements;
++    PFN_vkBindImageMemory p_vkBindImageMemory;
++    PFN_vkCreateBuffer p_vkCreateBuffer;
++    PFN_vkDestroyBuffer p_vkDestroyBuffer;
++    PFN_vkGetBufferMemoryRequirements p_vkGetBufferMemoryRequirements;
++    PFN_vkBindBufferMemory p_vkBindBufferMemory;
++    PFN_vkAllocateMemory p_vkAllocateMemory;
++    PFN_vkFreeMemory p_vkFreeMemory;
++    PFN_vkMapMemory p_vkMapMemory;
++    PFN_vkUnmapMemory p_vkUnmapMemory;
++    PFN_vkFlushMappedMemoryRanges p_vkFlushMappedMemoryRanges;
++    PFN_vkCreateSampler p_vkCreateSampler;
++    PFN_vkDestroySampler p_vkDestroySampler;
++    PFN_vkCreateDescriptorSetLayout p_vkCreateDescriptorSetLayout;
++    PFN_vkDestroyDescriptorSetLayout p_vkDestroyDescriptorSetLayout;
++    PFN_vkCreateDescriptorPool p_vkCreateDescriptorPool;
++    PFN_vkDestroyDescriptorPool p_vkDestroyDescriptorPool;
++    PFN_vkAllocateDescriptorSets p_vkAllocateDescriptorSets;
++    PFN_vkUpdateDescriptorSets p_vkUpdateDescriptorSets;
++    PFN_vkCreatePipelineLayout p_vkCreatePipelineLayout;
++    PFN_vkDestroyPipelineLayout p_vkDestroyPipelineLayout;
++    PFN_vkCreateShaderModule p_vkCreateShaderModule;
++    PFN_vkDestroyShaderModule p_vkDestroyShaderModule;
++    PFN_vkCreateGraphicsPipelines p_vkCreateGraphicsPipelines;
++    PFN_vkDestroyPipeline p_vkDestroyPipeline;
++    PFN_vkCreateCommandPool p_vkCreateCommandPool;
++    PFN_vkDestroyCommandPool p_vkDestroyCommandPool;
++    PFN_vkAllocateCommandBuffers p_vkAllocateCommandBuffers;
++    PFN_vkResetCommandBuffer p_vkResetCommandBuffer;
++    PFN_vkBeginCommandBuffer p_vkBeginCommandBuffer;
++    PFN_vkEndCommandBuffer p_vkEndCommandBuffer;
++    PFN_vkCmdPipelineBarrier p_vkCmdPipelineBarrier;
++    PFN_vkCmdCopyBufferToImage p_vkCmdCopyBufferToImage;
++    PFN_vkCmdBeginRenderPass p_vkCmdBeginRenderPass;
++    PFN_vkCmdSetViewport p_vkCmdSetViewport;
++    PFN_vkCmdSetScissor p_vkCmdSetScissor;
++    PFN_vkCmdBindPipeline p_vkCmdBindPipeline;
++    PFN_vkCmdBindDescriptorSets p_vkCmdBindDescriptorSets;
++    PFN_vkCmdPushConstants p_vkCmdPushConstants;
++    PFN_vkCmdDraw p_vkCmdDraw;
++    PFN_vkCmdEndRenderPass p_vkCmdEndRenderPass;
++    PFN_vkCreateFence p_vkCreateFence;
++    PFN_vkDestroyFence p_vkDestroyFence;
++    PFN_vkWaitForFences p_vkWaitForFences;
++    PFN_vkResetFences p_vkResetFences;
++    PFN_vkCreateSemaphore p_vkCreateSemaphore;
++    PFN_vkDestroySemaphore p_vkDestroySemaphore;
++    PFN_vkQueueSubmit p_vkQueueSubmit;
++};
++
++static pthread_mutex_t ps5_toast_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct ps5_toast_swapchain *ps5_toast_list;
++
++static uint64_t ps5_toast_now_ns(void)
++{
++    struct timespec ts;
++    if (clock_gettime( CLOCK_MONOTONIC, &ts ) != 0) return 0u;
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++static BOOL ps5_toast_is_srgb( VkFormat fmt )
++{
++    return fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R8G8B8A8_SRGB ||
++           fmt == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
++}
++
++static int ps5_toast_find_memory_type( const VkPhysicalDeviceMemoryProperties *props,
++                                       uint32_t type_bits, VkMemoryPropertyFlags required )
++{
++    for (uint32_t i = 0; i < props->memoryTypeCount; i++)
++    {
++        if ((type_bits & (1u << i)) &&
++            (props->memoryTypes[i].propertyFlags & required) == required)
++            return (int)i;
++    }
++    return -1;
++}
++
++static void ps5_toast_destroy_gpu( struct ps5_toast_swapchain *ctx )
++{
++    VkDevice dev = ctx->device ? ctx->device->host.device : VK_NULL_HANDLE;
++    if (!dev) return;
++
++    for (uint32_t i = 0; i < PS5_TOAST_RING; i++)
++    {
++        if (ctx->slots[i].submitted && ctx->slots[i].fence && ctx->p_vkWaitForFences)
++            ctx->p_vkWaitForFences( dev, 1, &ctx->slots[i].fence, VK_TRUE, 1000000000ull );
++        ctx->slots[i].submitted = 0;
++    }
++    for (uint32_t i = 0; i < PS5_TOAST_RING; i++)
++    {
++        if (ctx->slots[i].fence && ctx->p_vkDestroyFence)
++            ctx->p_vkDestroyFence( dev, ctx->slots[i].fence, NULL );
++        if (ctx->slots[i].done_sem && ctx->p_vkDestroySemaphore)
++            ctx->p_vkDestroySemaphore( dev, ctx->slots[i].done_sem, NULL );
++        ctx->slots[i].fence = VK_NULL_HANDLE;
++        ctx->slots[i].done_sem = VK_NULL_HANDLE;
++        ctx->slots[i].cmd = VK_NULL_HANDLE;
++    }
++    if (ctx->cmd_pool && ctx->p_vkDestroyCommandPool)
++    {
++        ctx->p_vkDestroyCommandPool( dev, ctx->cmd_pool, NULL );
++        ctx->cmd_pool = VK_NULL_HANDLE;
++    }
++    for (uint32_t i = 0; i < ctx->image_count; i++)
++    {
++        if (ctx->framebuffers[i] && ctx->p_vkDestroyFramebuffer)
++            ctx->p_vkDestroyFramebuffer( dev, ctx->framebuffers[i], NULL );
++        if (ctx->views[i] && ctx->p_vkDestroyImageView)
++            ctx->p_vkDestroyImageView( dev, ctx->views[i], NULL );
++        ctx->framebuffers[i] = VK_NULL_HANDLE;
++        ctx->views[i] = VK_NULL_HANDLE;
++    }
++    ctx->image_count = 0;
++    if (ctx->pipeline && ctx->p_vkDestroyPipeline)
++    {
++        ctx->p_vkDestroyPipeline( dev, ctx->pipeline, NULL );
++        ctx->pipeline = VK_NULL_HANDLE;
++    }
++    if (ctx->pipe_layout && ctx->p_vkDestroyPipelineLayout)
++    {
++        ctx->p_vkDestroyPipelineLayout( dev, ctx->pipe_layout, NULL );
++        ctx->pipe_layout = VK_NULL_HANDLE;
++    }
++    if (ctx->desc_pool && ctx->p_vkDestroyDescriptorPool)
++    {
++        ctx->p_vkDestroyDescriptorPool( dev, ctx->desc_pool, NULL );
++        ctx->desc_pool = VK_NULL_HANDLE;
++    }
++    if (ctx->desc_layout && ctx->p_vkDestroyDescriptorSetLayout)
++    {
++        ctx->p_vkDestroyDescriptorSetLayout( dev, ctx->desc_layout, NULL );
++        ctx->desc_layout = VK_NULL_HANDLE;
++    }
++    if (ctx->sampler && ctx->p_vkDestroySampler)
++    {
++        ctx->p_vkDestroySampler( dev, ctx->sampler, NULL );
++        ctx->sampler = VK_NULL_HANDLE;
++    }
++    if (ctx->toast_view && ctx->p_vkDestroyImageView)
++    {
++        ctx->p_vkDestroyImageView( dev, ctx->toast_view, NULL );
++        ctx->toast_view = VK_NULL_HANDLE;
++    }
++    if (ctx->toast_image && ctx->p_vkDestroyImage)
++    {
++        ctx->p_vkDestroyImage( dev, ctx->toast_image, NULL );
++        ctx->toast_image = VK_NULL_HANDLE;
++    }
++    if (ctx->toast_image_mem && ctx->p_vkFreeMemory)
++    {
++        ctx->p_vkFreeMemory( dev, ctx->toast_image_mem, NULL );
++        ctx->toast_image_mem = VK_NULL_HANDLE;
++    }
++    if (ctx->staging_ptr && ctx->staging_mem && ctx->p_vkUnmapMemory)
++    {
++        ctx->p_vkUnmapMemory( dev, ctx->staging_mem );
++        ctx->staging_ptr = NULL;
++    }
++    if (ctx->staging_buf && ctx->p_vkDestroyBuffer)
++    {
++        ctx->p_vkDestroyBuffer( dev, ctx->staging_buf, NULL );
++        ctx->staging_buf = VK_NULL_HANDLE;
++    }
++    if (ctx->staging_mem && ctx->p_vkFreeMemory)
++    {
++        ctx->p_vkFreeMemory( dev, ctx->staging_mem, NULL );
++        ctx->staging_mem = VK_NULL_HANDLE;
++    }
++    if (ctx->render_pass && ctx->p_vkDestroyRenderPass)
++    {
++        ctx->p_vkDestroyRenderPass( dev, ctx->render_pass, NULL );
++        ctx->render_pass = VK_NULL_HANDLE;
++    }
++}
++
++static BOOL ps5_toast_resolve_procs( struct ps5_toast_swapchain *ctx )
++{
++    VkDevice dev = ctx->device->host.device;
++#define LOAD_DEV_PROC( name ) \
++    do { \
++        ctx->p_##name = (PFN_##name)ctx->get_device_proc( dev, #name ); \
++        if (!ctx->p_##name) return FALSE; \
++    } while (0)
++
++    LOAD_DEV_PROC( vkGetSwapchainImagesKHR );
++    LOAD_DEV_PROC( vkCreateImageView );
++    LOAD_DEV_PROC( vkDestroyImageView );
++    LOAD_DEV_PROC( vkCreateRenderPass );
++    LOAD_DEV_PROC( vkDestroyRenderPass );
++    LOAD_DEV_PROC( vkCreateFramebuffer );
++    LOAD_DEV_PROC( vkDestroyFramebuffer );
++    LOAD_DEV_PROC( vkCreateImage );
++    LOAD_DEV_PROC( vkDestroyImage );
++    LOAD_DEV_PROC( vkGetImageMemoryRequirements );
++    LOAD_DEV_PROC( vkBindImageMemory );
++    LOAD_DEV_PROC( vkCreateBuffer );
++    LOAD_DEV_PROC( vkDestroyBuffer );
++    LOAD_DEV_PROC( vkGetBufferMemoryRequirements );
++    LOAD_DEV_PROC( vkBindBufferMemory );
++    LOAD_DEV_PROC( vkAllocateMemory );
++    LOAD_DEV_PROC( vkFreeMemory );
++    LOAD_DEV_PROC( vkMapMemory );
++    LOAD_DEV_PROC( vkUnmapMemory );
++    LOAD_DEV_PROC( vkFlushMappedMemoryRanges );
++    LOAD_DEV_PROC( vkCreateSampler );
++    LOAD_DEV_PROC( vkDestroySampler );
++    LOAD_DEV_PROC( vkCreateDescriptorSetLayout );
++    LOAD_DEV_PROC( vkDestroyDescriptorSetLayout );
++    LOAD_DEV_PROC( vkCreateDescriptorPool );
++    LOAD_DEV_PROC( vkDestroyDescriptorPool );
++    LOAD_DEV_PROC( vkAllocateDescriptorSets );
++    LOAD_DEV_PROC( vkUpdateDescriptorSets );
++    LOAD_DEV_PROC( vkCreatePipelineLayout );
++    LOAD_DEV_PROC( vkDestroyPipelineLayout );
++    LOAD_DEV_PROC( vkCreateShaderModule );
++    LOAD_DEV_PROC( vkDestroyShaderModule );
++    LOAD_DEV_PROC( vkCreateGraphicsPipelines );
++    LOAD_DEV_PROC( vkDestroyPipeline );
++    LOAD_DEV_PROC( vkCreateCommandPool );
++    LOAD_DEV_PROC( vkDestroyCommandPool );
++    LOAD_DEV_PROC( vkAllocateCommandBuffers );
++    LOAD_DEV_PROC( vkResetCommandBuffer );
++    LOAD_DEV_PROC( vkBeginCommandBuffer );
++    LOAD_DEV_PROC( vkEndCommandBuffer );
++    LOAD_DEV_PROC( vkCmdPipelineBarrier );
++    LOAD_DEV_PROC( vkCmdCopyBufferToImage );
++    LOAD_DEV_PROC( vkCmdBeginRenderPass );
++    LOAD_DEV_PROC( vkCmdSetViewport );
++    LOAD_DEV_PROC( vkCmdSetScissor );
++    LOAD_DEV_PROC( vkCmdBindPipeline );
++    LOAD_DEV_PROC( vkCmdBindDescriptorSets );
++    LOAD_DEV_PROC( vkCmdPushConstants );
++    LOAD_DEV_PROC( vkCmdDraw );
++    LOAD_DEV_PROC( vkCmdEndRenderPass );
++    LOAD_DEV_PROC( vkCreateFence );
++    LOAD_DEV_PROC( vkDestroyFence );
++    LOAD_DEV_PROC( vkWaitForFences );
++    LOAD_DEV_PROC( vkResetFences );
++    LOAD_DEV_PROC( vkCreateSemaphore );
++    LOAD_DEV_PROC( vkDestroySemaphore );
++    LOAD_DEV_PROC( vkQueueSubmit );
++#undef LOAD_DEV_PROC
++    return TRUE;
++}
++
++static BOOL ps5_toast_init_gpu( struct ps5_toast_swapchain *ctx, const struct vulkan_queue *queue )
++{
++    struct vulkan_physical_device *phys = ctx->device->physical_device;
++    struct vulkan_instance *instance = phys->instance;
++    VkDevice dev = ctx->device->host.device;
++    VkShaderModule vs_mod = VK_NULL_HANDLE, fs_mod = VK_NULL_HANDLE;
++    PFN_vkGetPhysicalDeviceQueueFamilyProperties p_get_qf;
++    VkQueueFamilyProperties qf_props[16];
++    uint32_t qf_count = ARRAY_SIZE(qf_props);
++    VkFormat toast_fmt = ps5_toast_is_srgb( ctx->format ) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
++    VkMemoryRequirements mem_req;
++    int mem_type;
++    VkResult res;
++
++    if (!(ctx->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || ctx->array_layers != 1 ||
++        ctx->extent.width < 64 || ctx->extent.height < 64)
++        return FALSE;
++
++    p_get_qf = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)ctx->get_instance_proc(
++        instance->host.instance, "vkGetPhysicalDeviceQueueFamilyProperties" );
++    if (!p_get_qf) return FALSE;
++    p_get_qf( phys->host.physical_device, &qf_count, qf_props );
++    if (queue->info.queueFamilyIndex >= qf_count ||
++        !(qf_props[queue->info.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT))
++        return FALSE;
++
++    if (!ps5_toast_resolve_procs( ctx )) return FALSE;
++
++    ctx->queue_family = queue->info.queueFamilyIndex;
++
++    /* 1. Query swapchain images. */
++    uint32_t count = 0;
++    if (ctx->p_vkGetSwapchainImagesKHR( dev, ctx->host_swapchain, &count, NULL ) != VK_SUCCESS ||
++        !count || count > PS5_TOAST_MAX_IMAGES)
++        goto fail;
++    if (ctx->p_vkGetSwapchainImagesKHR( dev, ctx->host_swapchain, &count, ctx->images ) != VK_SUCCESS)
++        goto fail;
++    ctx->image_count = count;
++
++    /* 2. Render pass: LOAD existing frame in PRESENT_SRC_KHR, blend overlay, store PRESENT_SRC_KHR. */
++    {
++        VkAttachmentDescription attach = {
++            .format = ctx->format,
++            .samples = VK_SAMPLE_COUNT_1_BIT,
++            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
++            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
++            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
++            .initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++            .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++        };
++        VkAttachmentReference color_ref = {
++            .attachment = 0,
++            .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++        };
++        VkSubpassDescription subpass = {
++            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
++            .colorAttachmentCount = 1,
++            .pColorAttachments = &color_ref,
++        };
++        VkSubpassDependency deps[2] = {
++            {
++                .srcSubpass = VK_SUBPASS_EXTERNAL,
++                .dstSubpass = 0,
++                .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                .srcAccessMask = 0,
++                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++            },
++            {
++                .srcSubpass = 0,
++                .dstSubpass = VK_SUBPASS_EXTERNAL,
++                .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                .dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++                .dstAccessMask = 0,
++            },
++        };
++        VkRenderPassCreateInfo rp_info = {
++            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
++            .attachmentCount = 1,
++            .pAttachments = &attach,
++            .subpassCount = 1,
++            .pSubpasses = &subpass,
++            .dependencyCount = 2,
++            .pDependencies = deps,
++        };
++        if (ctx->p_vkCreateRenderPass( dev, &rp_info, NULL, &ctx->render_pass ) != VK_SUCCESS)
++            goto fail;
++    }
++
++    /* 3. Image views and framebuffers per swapchain image. */
++    for (uint32_t i = 0; i < ctx->image_count; i++)
++    {
++        VkImageViewCreateInfo iv_info = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++            .image = ctx->images[i],
++            .viewType = VK_IMAGE_VIEW_TYPE_2D,
++            .format = ctx->format,
++            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++        };
++        if (ctx->p_vkCreateImageView( dev, &iv_info, NULL, &ctx->views[i] ) != VK_SUCCESS)
++            goto fail;
++        VkFramebufferCreateInfo fb_info = {
++            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
++            .renderPass = ctx->render_pass,
++            .attachmentCount = 1,
++            .pAttachments = &ctx->views[i],
++            .width = ctx->extent.width,
++            .height = ctx->extent.height,
++            .layers = 1,
++        };
++        if (ctx->p_vkCreateFramebuffer( dev, &fb_info, NULL, &ctx->framebuffers[i] ) != VK_SUCCESS)
++            goto fail;
++    }
++
++    /* 4. Host-visible staging buffer for 560x54 RGBA8 pill. */
++    {
++        VkBufferCreateInfo buf_info = {
++            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++            .size = (VkDeviceSize)PW_TOAST_BYTES,
++            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++        };
++        if (ctx->p_vkCreateBuffer( dev, &buf_info, NULL, &ctx->staging_buf ) != VK_SUCCESS)
++            goto fail;
++        ctx->p_vkGetBufferMemoryRequirements( dev, ctx->staging_buf, &mem_req );
++        mem_type = ps5_toast_find_memory_type( &phys->memory_properties, mem_req.memoryTypeBits,
++            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
++        if (mem_type < 0)
++        {
++            mem_type = ps5_toast_find_memory_type( &phys->memory_properties, mem_req.memoryTypeBits,
++                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT );
++            ctx->staging_non_coherent = 1;
++        }
++        if (mem_type < 0) goto fail;
++        VkMemoryAllocateInfo alloc_info = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++            .allocationSize = mem_req.size,
++            .memoryTypeIndex = (uint32_t)mem_type,
++        };
++        if (ctx->p_vkAllocateMemory( dev, &alloc_info, NULL, &ctx->staging_mem ) != VK_SUCCESS)
++            goto fail;
++        if (ctx->p_vkBindBufferMemory( dev, ctx->staging_buf, ctx->staging_mem, 0 ) != VK_SUCCESS)
++            goto fail;
++        void *mapped = NULL;
++        if (ctx->p_vkMapMemory( dev, ctx->staging_mem, 0, (VkDeviceSize)PW_TOAST_BYTES, 0, &mapped ) != VK_SUCCESS ||
++            !mapped)
++            goto fail;
++        ctx->staging_ptr = (uint8_t *)mapped;
++    }
++
++    /* 5. Sampled 560x54 RGBA8 toast texture + view + linear clamp sampler. */
++    {
++        VkImageCreateInfo img_info = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++            .imageType = VK_IMAGE_TYPE_2D,
++            .format = toast_fmt,
++            .extent = { PW_TOAST_WIDTH, PW_TOAST_HEIGHT, 1 },
++            .mipLevels = 1,
++            .arrayLayers = 1,
++            .samples = VK_SAMPLE_COUNT_1_BIT,
++            .tiling = VK_IMAGE_TILING_OPTIMAL,
++            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++        };
++        if (ctx->p_vkCreateImage( dev, &img_info, NULL, &ctx->toast_image ) != VK_SUCCESS)
++            goto fail;
++        ctx->p_vkGetImageMemoryRequirements( dev, ctx->toast_image, &mem_req );
++        mem_type = ps5_toast_find_memory_type( &phys->memory_properties, mem_req.memoryTypeBits,
++            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
++        if (mem_type < 0)
++            mem_type = ps5_toast_find_memory_type( &phys->memory_properties, mem_req.memoryTypeBits, 0 );
++        if (mem_type < 0) goto fail;
++        VkMemoryAllocateInfo alloc_info = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++            .allocationSize = mem_req.size,
++            .memoryTypeIndex = (uint32_t)mem_type,
++        };
++        if (ctx->p_vkAllocateMemory( dev, &alloc_info, NULL, &ctx->toast_image_mem ) != VK_SUCCESS)
++            goto fail;
++        if (ctx->p_vkBindImageMemory( dev, ctx->toast_image, ctx->toast_image_mem, 0 ) != VK_SUCCESS)
++            goto fail;
++
++        VkImageViewCreateInfo iv_info = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++            .image = ctx->toast_image,
++            .viewType = VK_IMAGE_VIEW_TYPE_2D,
++            .format = toast_fmt,
++            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++        };
++        if (ctx->p_vkCreateImageView( dev, &iv_info, NULL, &ctx->toast_view ) != VK_SUCCESS)
++            goto fail;
++
++        VkSamplerCreateInfo samp_info = {
++            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++            .magFilter = VK_FILTER_LINEAR,
++            .minFilter = VK_FILTER_LINEAR,
++            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
++            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++            .maxLod = 1.0f,
++        };
++        if (ctx->p_vkCreateSampler( dev, &samp_info, NULL, &ctx->sampler ) != VK_SUCCESS)
++            goto fail;
++    }
++
++    /* 6. Descriptor set (binding 0 = combined image sampler). */
++    {
++        VkDescriptorSetLayoutBinding binding = {
++            .binding = 0,
++            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++            .descriptorCount = 1,
++            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
++        };
++        VkDescriptorSetLayoutCreateInfo dsl_info = {
++            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++            .bindingCount = 1,
++            .pBindings = &binding,
++        };
++        if (ctx->p_vkCreateDescriptorSetLayout( dev, &dsl_info, NULL, &ctx->desc_layout ) != VK_SUCCESS)
++            goto fail;
++
++        VkDescriptorPoolSize pool_size = {
++            .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++            .descriptorCount = 1,
++        };
++        VkDescriptorPoolCreateInfo pool_info = {
++            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++            .maxSets = 1,
++            .poolSizeCount = 1,
++            .pPoolSizes = &pool_size,
++        };
++        if (ctx->p_vkCreateDescriptorPool( dev, &pool_info, NULL, &ctx->desc_pool ) != VK_SUCCESS)
++            goto fail;
++
++        VkDescriptorSetAllocateInfo alloc_info = {
++            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++            .descriptorPool = ctx->desc_pool,
++            .descriptorSetCount = 1,
++            .pSetLayouts = &ctx->desc_layout,
++        };
++        if (ctx->p_vkAllocateDescriptorSets( dev, &alloc_info, &ctx->desc_set ) != VK_SUCCESS)
++            goto fail;
++
++        VkDescriptorImageInfo desc_img = {
++            .sampler = ctx->sampler,
++            .imageView = ctx->toast_view,
++            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++        };
++        VkWriteDescriptorSet write = {
++            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .dstSet = ctx->desc_set,
++            .dstBinding = 0,
++            .descriptorCount = 1,
++            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++            .pImageInfo = &desc_img,
++        };
++        ctx->p_vkUpdateDescriptorSets( dev, 1, &write, 0, NULL );
++    }
++
++    /* 7. Pipeline layout (32-byte push constants) and alpha-blending graphics pipeline. */
++    {
++        VkPushConstantRange pc_range = {
++            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++            .offset = 0,
++            .size = 32,
++        };
++        VkPipelineLayoutCreateInfo pl_info = {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++            .setLayoutCount = 1,
++            .pSetLayouts = &ctx->desc_layout,
++            .pushConstantRangeCount = 1,
++            .pPushConstantRanges = &pc_range,
++        };
++        if (ctx->p_vkCreatePipelineLayout( dev, &pl_info, NULL, &ctx->pipe_layout ) != VK_SUCCESS)
++            goto fail;
++
++        VkShaderModuleCreateInfo vs_info = {
++            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++            .codeSize = sizeof(toast_vs_spv),
++            .pCode = toast_vs_spv,
++        };
++        VkShaderModuleCreateInfo fs_info = {
++            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++            .codeSize = sizeof(toast_fs_spv),
++            .pCode = toast_fs_spv,
++        };
++        if (ctx->p_vkCreateShaderModule( dev, &vs_info, NULL, &vs_mod ) != VK_SUCCESS ||
++            ctx->p_vkCreateShaderModule( dev, &fs_info, NULL, &fs_mod ) != VK_SUCCESS)
++            goto fail;
++
++        VkPipelineShaderStageCreateInfo stages[2] = {
++            {
++                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++                .stage = VK_SHADER_STAGE_VERTEX_BIT,
++                .module = vs_mod,
++                .pName = "main",
++            },
++            {
++                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++                .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
++                .module = fs_mod,
++                .pName = "main",
++            },
++        };
++        VkPipelineVertexInputStateCreateInfo vi = {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
++        };
++        VkPipelineInputAssemblyStateCreateInfo ia = {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
++            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
++        };
++        VkPipelineViewportStateCreateInfo vp = {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
++            .viewportCount = 1,
++            .scissorCount = 1,
++        };
++        VkPipelineRasterizationStateCreateInfo rs = {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
++            .polygonMode = VK_POLYGON_MODE_FILL,
++            .cullMode = VK_CULL_MODE_NONE,
++            .frontFace = VK_FRONT_FACE_CLOCKWISE,
++            .lineWidth = 1.0f,
++        };
++        VkPipelineMultisampleStateCreateInfo ms = {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
++        };
++        VkPipelineColorBlendAttachmentState cb_attach = {
++            .blendEnable = VK_TRUE,
++            .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
++            .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
++            .colorBlendOp = VK_BLEND_OP_ADD,
++            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
++            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
++            .alphaBlendOp = VK_BLEND_OP_ADD,
++            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
++                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
++        };
++        VkPipelineColorBlendStateCreateInfo cb = {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
++            .attachmentCount = 1,
++            .pAttachments = &cb_attach,
++        };
++        static const VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
++        VkPipelineDynamicStateCreateInfo dyn = {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
++            .dynamicStateCount = 2,
++            .pDynamicStates = dyn_states,
++        };
++        VkGraphicsPipelineCreateInfo gp_info = {
++            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
++            .stageCount = 2,
++            .pStages = stages,
++            .pVertexInputState = &vi,
++            .pInputAssemblyState = &ia,
++            .pViewportState = &vp,
++            .pRasterizationState = &rs,
++            .pMultisampleState = &ms,
++            .pColorBlendState = &cb,
++            .pDynamicState = &dyn,
++            .layout = ctx->pipe_layout,
++            .renderPass = ctx->render_pass,
++            .subpass = 0,
++        };
++        res = ctx->p_vkCreateGraphicsPipelines( dev, VK_NULL_HANDLE, 1, &gp_info, NULL, &ctx->pipeline );
++        ctx->p_vkDestroyShaderModule( dev, vs_mod, NULL );
++        ctx->p_vkDestroyShaderModule( dev, fs_mod, NULL );
++        vs_mod = VK_NULL_HANDLE;
++        fs_mod = VK_NULL_HANDLE;
++        if (res != VK_SUCCESS) goto fail;
++    }
++
++    /* 8. Command pool and 2-slot command buffer / fence / semaphore ring. */
++    {
++        VkCommandPoolCreateInfo cp_info = {
++            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++            .queueFamilyIndex = ctx->queue_family,
++        };
++        if (ctx->p_vkCreateCommandPool( dev, &cp_info, NULL, &ctx->cmd_pool ) != VK_SUCCESS)
++            goto fail;
++
++        VkCommandBuffer cmds[PS5_TOAST_RING] = { 0 };
++        VkCommandBufferAllocateInfo cb_alloc = {
++            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++            .commandPool = ctx->cmd_pool,
++            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++            .commandBufferCount = PS5_TOAST_RING,
++        };
++        if (ctx->p_vkAllocateCommandBuffers( dev, &cb_alloc, cmds ) != VK_SUCCESS)
++            goto fail;
++
++        VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++        VkSemaphoreCreateInfo sem_info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
++        for (uint32_t i = 0; i < PS5_TOAST_RING; i++)
++        {
++            ctx->slots[i].cmd = cmds[i];
++            if (ctx->p_vkCreateFence( dev, &fence_info, NULL, &ctx->slots[i].fence ) != VK_SUCCESS ||
++                ctx->p_vkCreateSemaphore( dev, &sem_info, NULL, &ctx->slots[i].done_sem ) != VK_SUCCESS)
++                goto fail;
++        }
++    }
++
++    ctx->state = 1;
++    TRACE( "PS5 toast overlay ready: %ux%u format=%d images=%u qf=%u\n",
++           ctx->extent.width, ctx->extent.height, ctx->format, ctx->image_count, ctx->queue_family );
++    return TRUE;
++
++fail:
++    if (vs_mod && ctx->p_vkDestroyShaderModule) ctx->p_vkDestroyShaderModule( dev, vs_mod, NULL );
++    if (fs_mod && ctx->p_vkDestroyShaderModule) ctx->p_vkDestroyShaderModule( dev, fs_mod, NULL );
++    ps5_toast_destroy_gpu( ctx );
++    ctx->state = -1;
++    WARN( "PS5 toast overlay disabled for swapchain %p (format=%d %ux%u)\n",
++          ctx, ctx->format, ctx->extent.width, ctx->extent.height );
++    return FALSE;
++}
++
++void *ps5_toast_vk_create( struct vulkan_device *device, VkSwapchainKHR host_swapchain,
++                           const VkSwapchainCreateInfoKHR *create_info,
++                           PFN_vkGetInstanceProcAddr get_instance_proc,
++                           PFN_vkGetDeviceProcAddr get_device_proc )
++{
++    struct ps5_toast_swapchain *ctx;
++
++    if (!device || !host_swapchain || !create_info || !get_instance_proc || !get_device_proc)
++        return NULL;
++    if (!(ctx = calloc( 1, sizeof(*ctx) ))) return NULL;
++    ctx->device = device;
++    ctx->host_swapchain = host_swapchain;
++    ctx->format = create_info->imageFormat;
++    ctx->extent = create_info->imageExtent;
++    ctx->usage = create_info->imageUsage;
++    ctx->array_layers = create_info->imageArrayLayers;
++    ctx->get_instance_proc = get_instance_proc;
++    ctx->get_device_proc = get_device_proc;
++
++    pthread_mutex_lock( &ps5_toast_lock );
++    ctx->next = ps5_toast_list;
++    ps5_toast_list = ctx;
++    pthread_mutex_unlock( &ps5_toast_lock );
++    return ctx;
++}
++
++void ps5_toast_vk_destroy( void *opaque )
++{
++    struct ps5_toast_swapchain *ctx = opaque;
++    struct ps5_toast_swapchain **pp;
++
++    if (!ctx) return;
++    pthread_mutex_lock( &ps5_toast_lock );
++    for (pp = &ps5_toast_list; *pp; pp = &(*pp)->next)
++    {
++        if (*pp == ctx)
++        {
++            *pp = ctx->next;
++            break;
++        }
++    }
++    ps5_toast_destroy_gpu( ctx );
++    pthread_mutex_unlock( &ps5_toast_lock );
++    free( ctx );
++}
++
++void ps5_toast_vk_destroy_device( struct vulkan_device *device )
++{
++    struct ps5_toast_swapchain *ctx;
++
++    if (!device) return;
++    pthread_mutex_lock( &ps5_toast_lock );
++    for (ctx = ps5_toast_list; ctx; ctx = ctx->next)
++    {
++        if (ctx->device == device)
++        {
++            ps5_toast_destroy_gpu( ctx );
++            ctx->device = NULL;
++            ctx->state = -1;
++        }
++    }
++    pthread_mutex_unlock( &ps5_toast_lock );
++}
++
++BOOL ps5_toast_vk_present( void *opaque, const struct vulkan_queue *queue,
++                           const VkPresentInfoKHR *present_info, VkSemaphore *out_wait_sem )
++{
++    static void (*read_toast)( struct pw_title_toast * );
++    static BOOL looked;
++    struct ps5_toast_swapchain *ctx = opaque;
++    struct pw_title_toast toast;
++    uint64_t now, elapsed_ms;
++    uint8_t opacity;
++    uint32_t image_index, slot_idx;
++    struct ps5_toast_slot *slot;
++    VkDevice dev;
++    BOOL need_upload = FALSE;
++    VkPipelineStageFlags wait_stages[PS5_TOAST_MAX_WAITS];
++
++    if (!ctx || !queue || !present_info || !out_wait_sem) return FALSE;
++    if (present_info->swapchainCount != 1 || present_info->waitSemaphoreCount > PS5_TOAST_MAX_WAITS)
++        return FALSE;
++
++    if (!looked)
++    {
++        looked = TRUE;
++        read_toast = dlsym( RTLD_DEFAULT, "pw_wine_toast" );
++    }
++    if (!read_toast) return FALSE;
++
++    /* Fast path: zero GPU work and zero mutex locking when idle. */
++    read_toast( &toast );
++    if (toast.version != PW_TITLE_TOAST_VERSION || !toast.visible || !toast.line1[0])
++        return FALSE;
++
++    now = ps5_toast_now_ns();
++    elapsed_ms = (now > toast.created_ns) ? (now - toast.created_ns) / 1000000ull : 0u;
++    opacity = pw_toast_opacity( elapsed_ms, toast.duration_ms );
++    if (!opacity) return FALSE;
++
++    pthread_mutex_lock( &ps5_toast_lock );
++    if (!ctx->device || ctx->state < 0)
++    {
++        pthread_mutex_unlock( &ps5_toast_lock );
++        return FALSE;
++    }
++    if (ctx->state == 0 && !ps5_toast_init_gpu( ctx, queue ))
++    {
++        pthread_mutex_unlock( &ps5_toast_lock );
++        return FALSE;
++    }
++    if (queue->info.queueFamilyIndex != ctx->queue_family)
++    {
++        pthread_mutex_unlock( &ps5_toast_lock );
++        return FALSE;
++    }
++    image_index = present_info->pImageIndices[0];
++    if (image_index >= ctx->image_count)
++    {
++        pthread_mutex_unlock( &ps5_toast_lock );
++        return FALSE;
++    }
++
++    dev = ctx->device->host.device;
++    slot_idx = ctx->frame_cursor++ % PS5_TOAST_RING;
++    slot = &ctx->slots[slot_idx];
++
++    if (slot->submitted)
++    {
++        if (ctx->p_vkWaitForFences( dev, 1, &slot->fence, VK_TRUE, UINT64_MAX ) != VK_SUCCESS ||
++            ctx->p_vkResetFences( dev, 1, &slot->fence ) != VK_SUCCESS)
++        {
++            pthread_mutex_unlock( &ps5_toast_lock );
++            return FALSE;
++        }
++        slot->submitted = 0;
++    }
++
++    if (!ctx->texture_initialized || toast.sequence != ctx->uploaded_sequence)
++    {
++        /* Ensure the other ring slot is not still copying from staging_buf. */
++        struct ps5_toast_slot *other = &ctx->slots[slot_idx ^ 1u];
++        if (other->submitted)
++        {
++            if (ctx->p_vkWaitForFences( dev, 1, &other->fence, VK_TRUE, UINT64_MAX ) == VK_SUCCESS &&
++                ctx->p_vkResetFences( dev, 1, &other->fence ) == VK_SUCCESS)
++                other->submitted = 0;
++        }
++        if (pw_toast_render_rgba8( ctx->staging_ptr, PW_TOAST_BYTES,
++                                   toast.line1, toast.line2, toast.accent ) != 0)
++        {
++            pthread_mutex_unlock( &ps5_toast_lock );
++            return FALSE;
++        }
++        if (ctx->staging_non_coherent)
++        {
++            VkMappedMemoryRange range = {
++                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
++                .memory = ctx->staging_mem,
++                .offset = 0,
++                .size = VK_WHOLE_SIZE,
++            };
++            ctx->p_vkFlushMappedMemoryRanges( dev, 1, &range );
++        }
++        need_upload = TRUE;
++    }
++
++    if (ctx->p_vkResetCommandBuffer( slot->cmd, 0 ) != VK_SUCCESS)
++    {
++        pthread_mutex_unlock( &ps5_toast_lock );
++        return FALSE;
++    }
++    {
++        VkCommandBufferBeginInfo begin_info = {
++            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++        };
++        if (ctx->p_vkBeginCommandBuffer( slot->cmd, &begin_info ) != VK_SUCCESS)
++        {
++            pthread_mutex_unlock( &ps5_toast_lock );
++            return FALSE;
++        }
++    }
++
++    if (need_upload)
++    {
++        VkImageMemoryBarrier to_dst = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .srcAccessMask = ctx->texture_initialized ? VK_ACCESS_SHADER_READ_BIT : 0,
++            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++            .oldLayout = ctx->texture_initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
++            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = ctx->toast_image,
++            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++        };
++        ctx->p_vkCmdPipelineBarrier( slot->cmd,
++            ctx->texture_initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_dst );
++
++        VkBufferImageCopy region = {
++            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++            .imageExtent = { PW_TOAST_WIDTH, PW_TOAST_HEIGHT, 1 },
++        };
++        ctx->p_vkCmdCopyBufferToImage( slot->cmd, ctx->staging_buf, ctx->toast_image,
++                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region );
++
++        VkImageMemoryBarrier to_read = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
++            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = ctx->toast_image,
++            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++        };
++        ctx->p_vkCmdPipelineBarrier( slot->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
++            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &to_read );
++    }
++
++    {
++        VkRenderPassBeginInfo rp_begin = {
++            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
++            .renderPass = ctx->render_pass,
++            .framebuffer = ctx->framebuffers[image_index],
++            .renderArea = { { 0, 0 }, ctx->extent },
++        };
++        VkViewport viewport = {
++            .x = 0.0f,
++            .y = 0.0f,
++            .width = (float)ctx->extent.width,
++            .height = (float)ctx->extent.height,
++            .minDepth = 0.0f,
++            .maxDepth = 1.0f,
++        };
++        VkRect2D scissor = { { 0, 0 }, ctx->extent };
++        struct { float rect[4]; float params[4]; } pc;
++
++        float sw_w = (float)ctx->extent.width;
++        float sw_h = (float)ctx->extent.height;
++        float scale = sw_h / 1080.0f;
++        float draw_w = (float)PW_TOAST_WIDTH * scale;
++        float draw_h = (float)PW_TOAST_HEIGHT * scale;
++        float max_w = sw_w * 0.65f;
++        if (draw_w > max_w && draw_w > 0.0f)
++        {
++            draw_h = draw_h * (max_w / draw_w);
++            draw_w = max_w;
++        }
++        if (draw_w < 120.0f) draw_w = 120.0f;
++        if (draw_h < 24.0f) draw_h = 24.0f;
++        float margin_x = 36.0f * scale;
++        float margin_y = 28.0f * scale;
++        if (margin_x < 10.0f) margin_x = 10.0f;
++        if (margin_y < 8.0f) margin_y = 8.0f;
++        float px0 = sw_w - margin_x - draw_w;
++        float py0 = margin_y;
++        if (px0 < 0.0f) px0 = 0.0f;
++        float px1 = px0 + draw_w;
++        float py1 = py0 + draw_h;
++
++        pc.rect[0] = (2.0f * px0 / sw_w) - 1.0f;
++        pc.rect[1] = (2.0f * py0 / sw_h) - 1.0f;
++        pc.rect[2] = (2.0f * px1 / sw_w) - 1.0f;
++        pc.rect[3] = (2.0f * py1 / sw_h) - 1.0f;
++        pc.params[0] = (float)opacity / 255.0f;
++        pc.params[1] = 0.0f;
++        pc.params[2] = 0.0f;
++        pc.params[3] = 0.0f;
++
++        ctx->p_vkCmdBeginRenderPass( slot->cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE );
++        ctx->p_vkCmdSetViewport( slot->cmd, 0, 1, &viewport );
++        ctx->p_vkCmdSetScissor( slot->cmd, 0, 1, &scissor );
++        ctx->p_vkCmdBindPipeline( slot->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pipeline );
++        ctx->p_vkCmdBindDescriptorSets( slot->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                                        ctx->pipe_layout, 0, 1, &ctx->desc_set, 0, NULL );
++        ctx->p_vkCmdPushConstants( slot->cmd, ctx->pipe_layout,
++                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++                                   0, sizeof(pc), &pc );
++        ctx->p_vkCmdDraw( slot->cmd, 4, 1, 0, 0 );
++        ctx->p_vkCmdEndRenderPass( slot->cmd );
++    }
++
++    if (ctx->p_vkEndCommandBuffer( slot->cmd ) != VK_SUCCESS)
++    {
++        pthread_mutex_unlock( &ps5_toast_lock );
++        return FALSE;
++    }
++
++    for (uint32_t i = 0; i < present_info->waitSemaphoreCount; i++)
++        wait_stages[i] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++
++    {
++        VkSubmitInfo submit = {
++            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++            .waitSemaphoreCount = present_info->waitSemaphoreCount,
++            .pWaitSemaphores = present_info->waitSemaphoreCount ? present_info->pWaitSemaphores : NULL,
++            .pWaitDstStageMask = present_info->waitSemaphoreCount ? wait_stages : NULL,
++            .commandBufferCount = 1,
++            .pCommandBuffers = &slot->cmd,
++            .signalSemaphoreCount = 1,
++            .pSignalSemaphores = &slot->done_sem,
++        };
++        if (ctx->p_vkQueueSubmit( queue->host.queue, 1, &submit, slot->fence ) != VK_SUCCESS)
++        {
++            pthread_mutex_unlock( &ps5_toast_lock );
++            return FALSE;
++        }
++    }
++
++    slot->submitted = 1;
++    if (need_upload)
++    {
++        ctx->texture_initialized = 1;
++        ctx->uploaded_sequence = toast.sequence;
++    }
++    *out_wait_sem = slot->done_sem;
++    pthread_mutex_unlock( &ps5_toast_lock );
++    return TRUE;
++}
++
++#endif /* WINE_PS5_USER_DRIVER && SONAME_LIBVULKAN */
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 7fadce0..e4ac255 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -155,8 +155,22 @@ struct swapchain
+     struct vulkan_swapchain obj;
+     struct surface *surface;
+     VkExtent2D extents;
++#if defined(WINE_PS5_USER_DRIVER) && defined(SONAME_LIBVULKAN)
++    void *ps5_toast;
++#endif
+ };
+ 
++#if defined(WINE_PS5_USER_DRIVER) && defined(SONAME_LIBVULKAN)
++extern void *ps5_toast_vk_create( struct vulkan_device *device, VkSwapchainKHR host_swapchain,
++                                  const VkSwapchainCreateInfoKHR *create_info,
++                                  PFN_vkGetInstanceProcAddr get_instance_proc,
++                                  PFN_vkGetDeviceProcAddr get_device_proc );
++extern void ps5_toast_vk_destroy( void *opaque );
++extern void ps5_toast_vk_destroy_device( struct vulkan_device *device );
++extern BOOL ps5_toast_vk_present( void *opaque, const struct vulkan_queue *queue,
++                                  const VkPresentInfoKHR *present_info, VkSemaphore *out_wait_sem );
++#endif
++
+ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
+ {
+     struct vulkan_swapchain *obj = vulkan_swapchain_from_handle( handle );
+@@ -828,6 +842,10 @@ static void win32u_vkDestroyDevice( VkDevice client_device, const VkAllocationCa
+ 
+     if (!device) return;
+ 
++#if defined(WINE_PS5_USER_DRIVER) && defined(SONAME_LIBVULKAN)
++    ps5_toast_vk_destroy_device( device );
++#endif
++
+     device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
+     for (i = 0; i < device->queue_count; i++)
+         instance->p_remove_object( instance, &device->queues[i].obj );
+@@ -1869,7 +1887,23 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+ 
+     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
++#if defined(WINE_PS5_USER_DRIVER) && defined(SONAME_LIBVULKAN)
++    {
++        VkImageUsageFlags orig_usage = create_info_host.imageUsage;
++        BOOL added_color = !(orig_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
++                           (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
++        if (added_color) create_info_host.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++        res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain );
++        if (res && added_color)
++        {
++            create_info_host.imageUsage = orig_usage;
++            res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain );
++        }
++    }
++    if (res)
++#else
+     if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
++#endif
+     {
+         free( swapchain );
+         return res;
+@@ -1878,6 +1912,10 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
+     swapchain->surface = surface;
+     swapchain->extents = create_info->imageExtent;
++#if defined(WINE_PS5_USER_DRIVER) && defined(SONAME_LIBVULKAN)
++    swapchain->ps5_toast = ps5_toast_vk_create( device, host_swapchain, &create_info_host,
++                                                p_vkGetInstanceProcAddr, p_vkGetDeviceProcAddr );
++#endif
+     instance->p_insert_object( instance, &swapchain->obj.obj );
+ 
+     *ret = swapchain->obj.client.swapchain;
+@@ -1894,6 +1932,11 @@ static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR
+     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
+     if (!swapchain) return;
+ 
++#if defined(WINE_PS5_USER_DRIVER) && defined(SONAME_LIBVULKAN)
++    ps5_toast_vk_destroy( swapchain->ps5_toast );
++    swapchain->ps5_toast = NULL;
++#endif
++
+     device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+     instance->p_remove_object( instance, &swapchain->obj.obj );
+ 
+@@ -1992,7 +2035,27 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         client_surface_update( surface->client );
+     }
+ 
++#if defined(WINE_PS5_USER_DRIVER) && defined(SONAME_LIBVULKAN)
++    {
++        VkPresentInfoKHR toast_present_info;
++        VkSemaphore toast_wait_sem = VK_NULL_HANDLE;
++        const VkPresentInfoKHR *submit_present = present_info;
++        if (present_info->swapchainCount == 1)
++        {
++            struct swapchain *sc = swapchain_from_handle( client_swapchains[0] );
++            if (ps5_toast_vk_present( sc->ps5_toast, queue, present_info, &toast_wait_sem ))
++            {
++                toast_present_info = *present_info;
++                toast_present_info.waitSemaphoreCount = 1;
++                toast_present_info.pWaitSemaphores = &toast_wait_sem;
++                submit_present = &toast_present_info;
++            }
++        }
++        res = device->p_vkQueuePresentKHR( queue->host.queue, submit_present );
++    }
++#else
+     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
++#endif
+ 
+     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+     {
+-- 
+2.48.1.windows.1
+

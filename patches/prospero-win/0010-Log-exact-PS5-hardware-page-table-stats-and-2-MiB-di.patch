@@ -1,0 +1,70 @@
+From 3dc7d853cf878550292eb4923d753e95792a3073 Mon Sep 17 00:00:00 2001
+From: Grzegorz <grzegorz2047@gmail.com>
+Date: Mon, 30 Nov 2026 07:34:46 +0100
+Subject: [PATCH] Log exact PS5 hardware page-table stats and 2 MiB
+ direct-memory headroom
+
+Extend log_page_tables() in native/wine64_main.c to also query the PS5
+kernel's exact CPU/GPU page-table pools via sceKernelGetPageTableStats,
+the largest contiguous 2 MiB direct-memory block via
+sceKernelAvailableDirectMemorySize, and the direct/RADV mapping counts.
+---
+ native/wine64_main.c | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 327c925..e1bf28a 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -296,6 +296,9 @@ int32_t sceKernelLoadStartModule(const char *path, size_t argc, const void *argv
+                                  uint32_t flags, const void *option, int *result);
+ int sceKernelGetModuleInfo(int32_t handle, void *info);
+ int sceKernelAvailableFlexibleMemorySize(size_t *bytes);
++size_t sceKernelGetDirectMemorySize(void);
++int sceKernelAvailableDirectMemorySize(int64_t start, int64_t end, size_t alignment, int64_t *address, size_t *bytes);
++int sceKernelGetPageTableStats(int *cpu_total, int *cpu_free, int *gpu_total, int *gpu_free);
+ 
+ /* libkernel's description of one mapping of the title's own address space
+  * (the layout every PS4 and PS5 SDK documents). */
+@@ -382,7 +385,13 @@ static void log_page_tables(void)
+     PwPageTables tables;
+     PwVirtualQueryInfo info;
+     uintptr_t address = 0;
+-    unsigned steps = 0;
++    unsigned steps = 0, direct_maps = 0, radv_maps = 0;
++    int cpu_total = 0, cpu_free = 0, gpu_total = 0, gpu_free = 0;
++    int hw_rc = sceKernelGetPageTableStats(&cpu_total, &cpu_free, &gpu_total, &gpu_free);
++    size_t dmem_pool = sceKernelGetDirectMemorySize();
++    int64_t avail_addr = 0;
++    size_t avail_2m = 0;
++    int avail_rc = dmem_pool ? sceKernelAvailableDirectMemorySize(0, (int64_t)dmem_pool, 0x200000, &avail_addr, &avail_2m) : -1;
+     const uint64_t t0 = now_ns();
+ 
+     pw_page_tables_init(&tables);
+@@ -390,13 +399,20 @@ static void log_page_tables(void)
+         memset(&info, 0, sizeof(info));
+         if (sceKernelVirtualQuery((const void *)address, 1, &info, sizeof(info)) || info.end <= address) break;
+         address = info.end;
++        if (info.flags & PW_PAGE_TABLE_FLAG_DIRECT) direct_maps++;
++        if (info.start >= (uintptr_t)0x4000000000ULL && info.start < (uintptr_t)0x8000000000ULL) radv_maps++;
+         pw_page_tables_add(&tables, info.start, info.end, info.offset, info.protection, info.flags);
+     }
+     pw_page_tables_finish(&tables);
+-    PS5LOG_LOG("PW_WINE64 page_tables cpu_blocks=%llu cpu_split=%llu gpu_blocks=%llu gpu_split=%llu "
+-               "mappings=%u walk_us=%llu",
++    PS5LOG_LOG("PW_WINE64 page_tables hw_rc=%d hw_cpu_free=%d/%d hw_gpu_free=%d/%d "
++               "dmem_pool=%lluM dmem_avail2m=%lluM(rc=%d) "
++               "cpu_blocks=%llu cpu_split=%llu gpu_blocks=%llu gpu_split=%llu "
++               "mappings=%u direct=%u radv=%u walk_us=%llu",
++               hw_rc, cpu_free, cpu_total, gpu_free, gpu_total,
++               (unsigned long long)(dmem_pool >> 20), (unsigned long long)(avail_2m >> 20), avail_rc,
+                (unsigned long long)tables.cpu.blocks, (unsigned long long)tables.cpu.split,
+-               (unsigned long long)tables.gpu.blocks, (unsigned long long)tables.gpu.split, steps,
++               (unsigned long long)tables.gpu.blocks, (unsigned long long)tables.gpu.split,
++               steps, direct_maps, radv_maps,
+                (unsigned long long)((now_ns() - t0) / 1000u));
+ }
+ 
+-- 
+2.48.1.windows.1
+

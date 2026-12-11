@@ -1,0 +1,561 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:20:16 +0100
+Subject: [PATCH] D3D12.X: coalesce Tier-1 zero-tile mappings with contiguous
+ zero heaps
+
+On Tier-1 tiled-resource hosts (where NULL tile mappings are not guaranteed
+to read zero), binding unpopulated lazy texture levels and demoted sparse
+window tiles via D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE onto a 64 KiB zero
+heap prevented vkd3d-proton from compacting adjacent tiles and prevented the
+OS kernel from coalescing adjacent fixed direct-memory mappings (each 64 KiB
+tile mapped to physical offset 0 became its own kernel VM map entry). Across
+~2,100 streamed lazy textures (~35,000 unpopulated tiles), that alone burned
+tens of thousands of kernel VM map entries and triggered E_OUTOFMEMORY on
+CreateReservedResource and subsequent VkDeviceMemory allocations even with
+~1 GiB of free VRAM.
+
+Replace the 64 KiB single-tile zero heaps with contiguous multi-tile zero
+heaps (4 MiB / 64 tiles in vram::Pages and 2 MiB / 32 tiles in sparse, with
+graceful fallback down to 64 KiB) and bind unpopulated/demoted runs in
+contiguous D3D12_TILE_RANGE_FLAG_NONE chunks (offset 0, count <= heap_tiles)
+so vkd3d-proton emits whole-subresource / multi-tile binds and the kernel
+coalesces them into ~1-2 VM map entries per texture. With the per-texture
+VM-map footprint reduced by an order of magnitude, raise the default Tier-1
+Wine lazy texture cap from 3584 to 8192 (7/8 threshold at 7168) while
+retaining the runtime OOM backoff ceiling.
+---
+ crates/xcl/src/hle/d3d12x/sparse.rs | 164 ++++++++++++++++++++-----
+ crates/xcl/src/hle/d3d12x/vram.rs   | 181 +++++++++++++++++++++-------
+ 2 files changed, 272 insertions(+), 73 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index 922e0bed..3b611ae3 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -198,6 +198,43 @@ fn strict_tile_range(va: usize, bytes: usize) -> Option<(usize, usize)> {
+     (first < end).then_some((first, end))
+ }
+ 
++/// Append `UpdateTileMappings` range entries for a contiguous unmapped run of `run` tiles:
++/// - `is_poison`: `REUSE_SINGLE_TILE` onto tile 0 of the poison heap.
++/// - `zero_tiles > 1`: contiguous `FLAG_NONE` chunks (offset 0, count <= `zero_tiles`) so the
++///   Vulkan layer and kernel coalesce each unmapped run instead of creating one VM map entry per
++///   64 KiB tile.
++/// - `zero_tiles == 1`: `REUSE_SINGLE_TILE` fallback onto tile 0.
++/// - `zero_tiles == 0` (Tier 2+): `FLAG_NULL` without heap offsets.
++fn push_unmap_tile_ranges(
++    run: u32,
++    zero_tiles: u32,
++    is_poison: bool,
++    flags: &mut Vec<D3D12_TILE_RANGE_FLAGS>,
++    offsets: &mut Vec<u32>,
++    counts: &mut Vec<u32>,
++) {
++    if run == 0 {
++        return;
++    }
++    if is_poison || zero_tiles == 1 {
++        flags.push(D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE);
++        offsets.push(0);
++        counts.push(run);
++    } else if zero_tiles > 1 {
++        let mut rem = run;
++        while rem > 0 {
++            let take = rem.min(zero_tiles);
++            flags.push(D3D12_TILE_RANGE_FLAG_NONE);
++            offsets.push(0);
++            counts.push(take);
++            rem -= take;
++        }
++    } else {
++        flags.push(D3D12_TILE_RANGE_FLAG_NULL);
++        counts.push(run);
++    }
++}
++
+ /// Whether a tile of a reserved buffer with no video memory reads zeros and takes writes that go
+ /// nowhere on `dev` (tiled resources tier 2). On tier 1 a touch of one is undefined.
+ unsafe fn null_tiles_read_zero(dev: &ID3D12Device) -> bool {
+@@ -2570,9 +2607,12 @@ struct State {
+     uploads_ordered: bool,
+     /// dedicated 1 MiB pre-zeroed buffer for tile/hole clears (zero staging bandwidth)
+     zero_buf: Option<ID3D12Resource>,
+-    /// Tier-1 shared 64 KiB pre-zeroed `DEFAULT` buffer heap used via `REUSE_SINGLE_TILE` when
+-    /// unmapping or demoting tiles on devices where `NULL` tile mappings do not read zeros.
+-    zero_heap: Option<ID3D12Heap>,
++    /// Tier-1 shared contiguous pre-zeroed `DEFAULT` buffer heap (`(heap, tile_count)`, up to
++    /// 2 MiB = 32 tiles) used with contiguous `D3D12_TILE_RANGE_FLAG_NONE` chunks when unmapping
++    /// or demoting tiles on devices where `NULL` tile mappings do not read zeros. Using contiguous
++    /// runs instead of `REUSE_SINGLE_TILE` lets vkd3d-proton and the kernel coalesce unmapped runs
++    /// into one VM map entry per 2 MiB instead of one per 64 KiB tile.
++    zero_heap: Option<(ID3D12Heap, u32)>,
+     /// Number of currently live `LAZY` entries created by `demote_texture_tiles_for`.
+     demoted_lazy: usize,
+     /// ring of async upload command allocators + lists
+@@ -4006,10 +4046,17 @@ impl State {
+         let mut coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = Vec::with_capacity(xs.len());
+         let mut regions: Vec<D3D12_TILE_REGION_SIZE> = Vec::with_capacity(xs.len());
+         let mut flags: Vec<D3D12_TILE_RANGE_FLAGS> = Vec::with_capacity(xs.len());
++        let mut offsets: Vec<u32> = Vec::with_capacity(xs.len());
+         let mut counts: Vec<u32> = Vec::with_capacity(xs.len());
+         // (`XCL_VIEW_POISON`: onto the poison tile; otherwise on Tier-1 devices onto the shared
+-        // zero tile so unmapped/demoted tiles safely read zeros via REUSE_SINGLE_TILE)
+-        let fallback = self.poison.as_ref().map(|p| &p.heap).or(self.zero_heap.as_ref());
++        // contiguous zero heap in `FLAG_NONE` chunks so adjacent tiles coalesce in the kernel VM map)
++        let (fallback, zero_tiles, is_poison) = if let Some(p) = self.poison.as_ref() {
++            (Some(&p.heap), 0u32, true)
++        } else if let Some((h, t)) = self.zero_heap.as_ref() {
++            (Some(h), *t, false)
++        } else {
++            (None, 0u32, false)
++        };
+         let mut i = 0;
+         while i < xs.len() {
+             let x0 = xs[i];
+@@ -4019,11 +4066,9 @@ impl State {
+             }
+             coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: x0, ..Default::default() });
+             regions.push(D3D12_TILE_REGION_SIZE { NumTiles: run, UseBox: false.into(), ..Default::default() });
+-            flags.push(if fallback.is_some() { D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE } else { D3D12_TILE_RANGE_FLAG_NULL });
+-            counts.push(run);
++            push_unmap_tile_ranges(run, zero_tiles, is_poison, &mut flags, &mut offsets, &mut counts);
+             i += run as usize;
+         }
+-        let offsets = vec![0u32; if fallback.is_some() { counts.len() } else { 0 }];
+         count_tile_calls(res_base, true, 1, tiles.len());
+         self.queue.UpdateTileMappings(
+             res,
+@@ -4493,8 +4538,9 @@ impl State {
+ 
+     /// Ensures unmapped/demoted tiles in sparse windows have a safe zero-reading backing.
+     /// On Tiled Resources Tier 2+ (`null_tiles_read_zero`), `NULL` mappings natively read zero.
+-    /// On Tier 1 (e.g. PS5 RADV), allocate a single shared 64 KiB zeroed `DEFAULT` buffer heap
+-    /// once so `unmap_tiles` can bind demoted tiles to it via `REUSE_SINGLE_TILE`.
++    /// On Tier 1 (e.g. PS5 RADV), allocate a shared contiguous zeroed `DEFAULT` buffer heap
++    /// (up to 2 MiB = 32 tiles, falling back to 1 MiB or 64 KiB) once so `unmap_tiles` can bind
++    /// contiguous runs via `D3D12_TILE_RANGE_FLAG_NONE` without shattering kernel VM map entries.
+     unsafe fn ensure_zero_heap(&mut self) -> bool {
+         if null_tiles_read_zero(&self.dev) || self.poison.is_some() || self.zero_heap.is_some() {
+             return true;
+@@ -4503,18 +4549,31 @@ impl State {
+             return false;
+         }
+         let zero_buf = self.zero_buf.as_ref().unwrap().clone();
+-        let made = (|| -> windows::core::Result<ID3D12Heap> {
+-            let desc = D3D12_HEAP_DESC {
+-                SizeInBytes: TILE as u64,
+-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+-                Alignment: 0,
+-                Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+-            };
+-            let mut heap: Option<ID3D12Heap> = None;
+-            super::title_textures::own_work(|| self.dev.CreateHeap(&desc, &mut heap))?;
+-            let heap = heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+-            let _ = heap.SetName(windows::core::w!("xcl sparse zero tile"));
+-            let mut d = buffer_desc(TILE as u64);
++        let made = (|| -> windows::core::Result<(ID3D12Heap, u32)> {
++            let mut chosen: Option<(ID3D12Heap, u32)> = None;
++            let mut last_err = windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
++            for tiles in [32u32, 16, 1] {
++                let desc = D3D12_HEAP_DESC {
++                    SizeInBytes: tiles as u64 * TILE as u64,
++                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                    Alignment: 0,
++                    Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
++                };
++                let mut heap: Option<ID3D12Heap> = None;
++                match super::title_textures::own_work(|| self.dev.CreateHeap(&desc, &mut heap)) {
++                    Ok(()) => {
++                        if let Some(h) = heap {
++                            chosen = Some((h, tiles));
++                            break;
++                        }
++                    }
++                    Err(e) => last_err = e,
++                }
++            }
++            let (heap, tiles) = chosen.ok_or(last_err)?;
++            let total_bytes = tiles as u64 * TILE as u64;
++            let _ = heap.SetName(windows::core::w!("xcl sparse zero heap"));
++            let mut d = buffer_desc(total_bytes);
+             d.Flags = D3D12_RESOURCE_FLAG_NONE;
+             let mut dst: Option<ID3D12Resource> = None;
+             super::title_textures::own_work(|| {
+@@ -4524,7 +4583,12 @@ impl State {
+             let alloc: ID3D12CommandAllocator = self.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+             let list: ID3D12GraphicsCommandList =
+                 self.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
+-            list.CopyBufferRegion(&dst, 0, &zero_buf, 0, TILE as u64);
++            let mut done = 0u64;
++            while done < total_bytes {
++                let chunk = (total_bytes - done).min(ZERO_BUF as u64);
++                list.CopyBufferRegion(&dst, done, &zero_buf, 0, chunk);
++                done += chunk;
++            }
+             list.Close()?;
+             let cmd: ID3D12CommandList = list.cast()?;
+             super::title_textures::own_work(|| {
+@@ -4534,18 +4598,21 @@ impl State {
+             if !self.wait_for(self.value) {
+                 return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+             }
+-            Ok(heap)
++            Ok((heap, tiles))
+         })();
+         match made {
+-            Ok(heap) => {
+-                self.zero_heap = Some(heap);
+-                crate::xlog_info!("sparse windows: allocated shared 64 KiB zero tile for Tier-1 texture demotion");
++            Ok((heap, tiles)) => {
++                self.zero_heap = Some((heap, tiles));
++                crate::xlog_info!(
++                    "sparse windows: allocated shared {} KiB contiguous zero heap ({tiles} tiles) for Tier-1 texture demotion",
++                    (tiles as usize * TILE) >> 10
++                );
+                 true
+             }
+             Err(e) => {
+                 static WARNED: AtomicBool = AtomicBool::new(false);
+                 if !WARNED.swap(true, Ordering::Relaxed) {
+-                    crate::xlog_warn!("sparse windows: failed to allocate shared 64 KiB zero tile ({e})");
++                    crate::xlog_warn!("sparse windows: failed to allocate shared zero heap ({e})");
+                 }
+                 false
+             }
+@@ -14648,4 +14715,45 @@ mod tests {
+         assert!(alias_remove_holder(&mut aliased, va1, tile));
+         assert!(!aliased.contains_key(&tile));
+     }
++
++    #[test]
++    fn push_unmap_tile_ranges_coalesces_contiguous_zero_heap_chunks() {
++        let (mut flags, mut offsets, mut counts) = (Vec::new(), Vec::new(), Vec::new());
++
++        // Poison always uses REUSE_SINGLE_TILE regardless of run length.
++        push_unmap_tile_ranges(40, 0, true, &mut flags, &mut offsets, &mut counts);
++        assert_eq!(flags, vec![D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE]);
++        assert_eq!(offsets, vec![0]);
++        assert_eq!(counts, vec![40]);
++
++        // Tier 2+ NULL unmap.
++        flags.clear();
++        offsets.clear();
++        counts.clear();
++        push_unmap_tile_ranges(40, 0, false, &mut flags, &mut offsets, &mut counts);
++        assert_eq!(flags, vec![D3D12_TILE_RANGE_FLAG_NULL]);
++        assert!(offsets.is_empty());
++        assert_eq!(counts, vec![40]);
++
++        // Tier-1 single-tile fallback uses REUSE_SINGLE_TILE.
++        flags.clear();
++        offsets.clear();
++        counts.clear();
++        push_unmap_tile_ranges(40, 1, false, &mut flags, &mut offsets, &mut counts);
++        assert_eq!(flags, vec![D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE]);
++        assert_eq!(offsets, vec![0]);
++        assert_eq!(counts, vec![40]);
++
++        // Tier-1 32-tile (2 MiB) contiguous zero heap splits 70 tiles into 32 + 32 + 6 FLAG_NONE chunks.
++        flags.clear();
++        offsets.clear();
++        counts.clear();
++        push_unmap_tile_ranges(70, 32, false, &mut flags, &mut offsets, &mut counts);
++        assert_eq!(
++            flags,
++            vec![D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE]
++        );
++        assert_eq!(offsets, vec![0, 0, 0]);
++        assert_eq!(counts, vec![32, 32, 6]);
++    }
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index f12f8f26..ef4a8f39 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -1055,8 +1055,10 @@ const WINE_TIER1_LAZY_SAMPLED_MIN_BYTES: u64 = 128 * 1024;
+ const WINE_TIER1_LAZY_HIGH_MIN_BYTES: u64 = 512 * 1024;
+ /// Default hard cap on concurrently live Tier-1 lazy reserved textures under Wine to preserve
+ /// kernel VM map entry headroom for GPU targets, driver buddy chunks, and streaming buffers
+-/// (override with `XCL_VRAM_TIER1_LAZY_MAX`; `0` disables the cap).
+-const WINE_TIER1_LAZY_MAX_TEXTURES: usize = 3584;
++/// (override with `XCL_VRAM_TIER1_LAZY_MAX`; `0` disables the cap). With the contiguous multi-tile
++/// zero heap, each unpopulated lazy texture consumes ~2 kernel VM map entries instead of one per
++/// 64 KiB tile, leaving ample headroom for deep open-world streaming.
++const WINE_TIER1_LAZY_MAX_TEXTURES: usize = 8192;
+ /// Runtime OOM backoff ceiling tightened if `CreateReservedResource` ever returns `E_OUTOFMEMORY`
+ /// for a sampled texture on Tier 1.
+ static TIER1_LAZY_OOM_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+@@ -1965,9 +1967,12 @@ struct Pages {
+     value: u64,
+     /// D3D12_TILED_RESOURCES_TIER supported by this device (`>= 1`)
+     tiled_tier: i32,
+-    /// Single zeroed 64 KiB heap tile shared via `REUSE_SINGLE_TILE` by unpopulated mip levels of
+-    /// read-only sampled textures on Tier-1 hosts (where NULL tiles are not guaranteed to read 0).
+-    zero_heap: Option<ID3D12Heap>,
++    /// Contiguous pre-zeroed heap (`(heap, tile_count)`, up to 4 MiB = 64 tiles) shared by
++    /// unpopulated mip levels of read-only sampled textures on Tier-1 hosts (where NULL tiles are
++    /// not guaranteed to read 0). Binding contiguous runs with `D3D12_TILE_RANGE_FLAG_NONE` lets
++    /// vkd3d-proton and the OS kernel coalesce each texture's unpopulated tiles into ~1-2 VM map
++    /// entries instead of one non-coalescable 64 KiB entry per tile via `REUSE_SINGLE_TILE`.
++    zero_heap: Option<(ID3D12Heap, u32)>,
+     /// pages (64 KiB each) per backing pool heap
+     pool_pages: u32,
+     /// minimum sampled-texture bytes to use reserved pages unless aliasing an existing page
+@@ -2115,29 +2120,81 @@ fn reserve_page_wait(waited: &mut HashMap<usize, u64>, queue: usize, value: u64)
+     true
+ }
+ 
+-/// Allocate one 64 KiB default heap and explicitly zero it on the GPU so Tier-1 read-only sampled
+-/// textures can safely bind unpopulated mip-level tiles to tile 0 via `REUSE_SINGLE_TILE`.
++/// Preferred tile counts for the Tier-1 shared contiguous zero heap (4 MiB down to 64 KiB).
++/// A 4 MiB (64-tile) heap covers up to a 2048x2048 BC7 mip 0 in a single contiguous range so
++/// vkd3d-proton emits whole-subresource binds and the kernel coalesces adjacent tile mappings.
++const ZERO_HEAP_TILES_CHOICES: [u32; 4] = [64, 32, 16, 1];
++/// Transient staging upload buffer cap used once at device init to clear the zero heap.
++const ZERO_UPLOAD_BYTES: usize = 1 << 20;
++
++/// Populate `flags`, `offsets`, and `counts` for mapping `n` unpopulated tiles onto a shared zero
++/// heap containing `zero_tiles` contiguous zeroed 64 KiB tiles. When `zero_tiles > 1`, emits
++/// contiguous `D3D12_TILE_RANGE_FLAG_NONE` chunks (offset 0, count <= `zero_tiles`) so the Vulkan
++/// layer and kernel can coalesce each chunk into one VM map entry; when `zero_tiles <= 1`, falls
++/// back to a single `REUSE_SINGLE_TILE` range.
++fn fill_zero_tile_ranges(
++    n: u32,
++    zero_tiles: u32,
++    flags: &mut Vec<D3D12_TILE_RANGE_FLAGS>,
++    offsets: &mut Vec<u32>,
++    counts: &mut Vec<u32>,
++) {
++    flags.clear();
++    offsets.clear();
++    counts.clear();
++    if n == 0 {
++        return;
++    }
++    if zero_tiles <= 1 {
++        flags.push(D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE);
++        offsets.push(0);
++        counts.push(n);
++        return;
++    }
++    let mut rem = n;
++    while rem > 0 {
++        let take = rem.min(zero_tiles);
++        flags.push(D3D12_TILE_RANGE_FLAG_NONE);
++        offsets.push(0);
++        counts.push(take);
++        rem -= take;
++    }
++}
++
++/// Allocate a contiguous default heap (up to 4 MiB = 64 tiles, falling back gracefully to smaller
++/// sizes down to 64 KiB) and explicitly zero it on the GPU so Tier-1 read-only sampled textures
++/// can bind unpopulated mip-level tiles in contiguous coalescable runs.
+ unsafe fn alloc_zero_tile_heap(
+     dev: &ID3D12Device,
+     queue: &ID3D12CommandQueue,
+     fence: &ID3D12Fence,
+     value: &mut u64,
+-) -> Option<ID3D12Heap> {
++) -> Option<(ID3D12Heap, u32)> {
+     if !tier2(dev) {
+         return None;
+     }
+-    let heap_desc = D3D12_HEAP_DESC {
+-        SizeInBytes: PAGE as u64,
+-        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+-        Alignment: 0,
+-        Flags: D3D12_HEAP_FLAG_NONE,
+-    };
+-    let mut heap: Option<ID3D12Heap> = None;
+-    super::title_textures::own_work(|| dev.CreateHeap(&heap_desc, &mut heap)).ok()?;
+-    let heap = heap?;
+-    let buf_desc = D3D12_RESOURCE_DESC {
++    let mut chosen: Option<(ID3D12Heap, u32)> = None;
++    for tiles in ZERO_HEAP_TILES_CHOICES {
++        let heap_desc = D3D12_HEAP_DESC {
++            SizeInBytes: tiles as u64 * PAGE as u64,
++            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++            Alignment: 0,
++            Flags: D3D12_HEAP_FLAG_NONE,
++        };
++        let mut heap: Option<ID3D12Heap> = None;
++        if super::title_textures::own_work(|| dev.CreateHeap(&heap_desc, &mut heap)).is_ok() {
++            if let Some(h) = heap {
++                chosen = Some((h, tiles));
++                break;
++            }
++        }
++    }
++    let (heap, tiles) = chosen?;
++    let total_bytes = tiles as u64 * PAGE as u64;
++    let upload_bytes = (total_bytes as usize).min(ZERO_UPLOAD_BYTES);
++    let dst_desc = D3D12_RESOURCE_DESC {
+         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+-        Width: PAGE as u64,
++        Width: total_bytes,
+         Height: 1,
+         DepthOrArraySize: 1,
+         MipLevels: 1,
+@@ -2147,16 +2204,17 @@ unsafe fn alloc_zero_tile_heap(
+     };
+     let mut dst: Option<ID3D12Resource> = None;
+     super::title_textures::own_work(|| {
+-        dev.CreatePlacedResource(&heap, 0, &buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut dst)
++        dev.CreatePlacedResource(&heap, 0, &dst_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut dst)
+     })
+     .ok()?;
+     let dst = dst?;
++    let src_desc = D3D12_RESOURCE_DESC { Width: upload_bytes as u64, ..dst_desc };
+     let mut src: Option<ID3D12Resource> = None;
+     super::title_textures::own_work(|| {
+         dev.CreateCommittedResource(
+             &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+             D3D12_HEAP_FLAG_NONE,
+-            &buf_desc,
++            &src_desc,
+             D3D12_RESOURCE_STATE_GENERIC_READ,
+             None,
+             &mut src,
+@@ -2166,18 +2224,23 @@ unsafe fn alloc_zero_tile_heap(
+     let src = src?;
+     let mut mapped: *mut c_void = std::ptr::null_mut();
+     src.Map(0, None, Some(&mut mapped)).ok()?;
+-    std::ptr::write_bytes(mapped as *mut u8, 0, PAGE);
++    std::ptr::write_bytes(mapped as *mut u8, 0, upload_bytes);
+     src.Unmap(0, None);
+     let alloc: ID3D12CommandAllocator = super::title_textures::own_work(|| dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)).ok()?;
+     let list: ID3D12GraphicsCommandList = super::title_textures::own_work(|| dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)).ok()?;
+-    list.CopyBufferRegion(&dst, 0, &src, 0, PAGE as u64);
++    let mut done = 0u64;
++    while done < total_bytes {
++        let chunk = (total_bytes - done).min(upload_bytes as u64);
++        list.CopyBufferRegion(&dst, done, &src, 0, chunk);
++        done += chunk;
++    }
+     list.Close().ok()?;
+     let cmd: ID3D12CommandList = list.cast().ok()?;
+     super::real::native_queue_execute(queue, &cmd);
+     *value += 1;
+     super::real::native_queue_signal(queue, fence, *value).ok()?;
+     crate::gpu::fence::wait(fence, *value, dev, None, 5_000).ok()?;
+-    Some(heap)
++    Some((heap, tiles))
+ }
+ 
+ impl Pages {
+@@ -2212,12 +2275,14 @@ impl Pages {
+         );
+         let pool_mb = (pool_pages as usize * PAGE) >> 20;
+         if tiled_tier < D3D12_TILED_RESOURCES_TIER_2.0 {
+-            let sampled_policy = if sampled_min_bytes == u64::MAX && zero_heap.is_some() {
++            let sampled_policy = if let (u64::MAX, Some((_, zero_tiles))) = (sampled_min_bytes, zero_heap.as_ref()) {
+                 let cap = resolved_tier1_lazy_max_textures();
++                let zero_kb = (*zero_tiles as usize * PAGE) >> 10;
+                 format!(
+-                    "aliasing + >={} KiB 2D/array lazy (cap {}, shared 64 KiB zero tile)",
++                    "aliasing + >={} KiB 2D/array lazy (cap {}, shared {} KiB contiguous zero heap)",
+                     WINE_TIER1_LAZY_SAMPLED_MIN_BYTES >> 10,
+                     cap,
++                    zero_kb,
+                 )
+             } else if sampled_min_bytes == u64::MAX {
+                 "aliasing only".to_string()
+@@ -2387,30 +2452,30 @@ impl Pages {
+         let _ = super::real::native_queue_signal(&self.queue, &self.fence, self.value);
+     }
+ 
+-    /// Map `n` tiles of `res` starting at subresource `sub` to tile 0 of the shared read-only
+-    /// 64 KiB zero heap (`REUSE_SINGLE_TILE`), falling back to `unmap_range` on Tier 2+.
++    /// Map `n` tiles of `res` starting at subresource `sub` to the shared read-only zero heap
++    /// (contiguous `D3D12_TILE_RANGE_FLAG_NONE` chunks up to `zero_tiles`, or `REUSE_SINGLE_TILE`
++    /// if the zero heap fell back to 1 tile), falling back to `unmap_range` on Tier 2+.
+     unsafe fn map_zero_range(&mut self, res: &ID3D12Resource, sub: u32, n: u32) {
+         if n == 0 {
+             return;
+         }
+-        let Some(zero_heap) = self.zero_heap.as_ref() else {
++        let Some((zero_heap, zero_tiles)) = self.zero_heap.as_ref().map(|(h, t)| (h.clone(), *t)) else {
+             self.unmap_range(res, sub, n);
+             return;
+         };
+         let coord = D3D12_TILED_RESOURCE_COORDINATE { Subresource: sub, ..Default::default() };
+         let region = D3D12_TILE_REGION_SIZE { NumTiles: n, UseBox: false.into(), ..Default::default() };
+-        let flag = D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE;
+-        let offset = 0u32;
++        fill_zero_tile_ranges(n, zero_tiles, &mut self.scratch_flags, &mut self.scratch_offsets, &mut self.scratch_counts);
+         self.queue.UpdateTileMappings(
+             res,
+             1,
+             Some(&coord),
+             Some(&region),
+-            zero_heap,
+-            1,
+-            Some(&flag),
+-            Some(&offset),
+-            Some(&n),
++            &zero_heap,
++            self.scratch_flags.len() as u32,
++            Some(self.scratch_flags.as_ptr()),
++            Some(self.scratch_offsets.as_ptr()),
++            Some(self.scratch_counts.as_ptr()),
+             D3D12_TILE_MAPPING_FLAG_NONE,
+         );
+         self.value += 1;
+@@ -6528,20 +6593,46 @@ mod tests {
+ 
+         // Tier 1 Wine lazy threshold uses a two-tier VM-map cap: >=128 KiB below 7/8 cap,
+         // >=512 KiB up to cap, and aliasing-only (`u64::MAX`) at/above cap; explicit env override wins.
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 0, 3584), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 3135, 3584), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 3136, 3584), WINE_TIER1_LAZY_HIGH_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 3583, 3584), WINE_TIER1_LAZY_HIGH_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 3584, 3584), u64::MAX);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 5000, 0), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, false, true, 0, 3584), u64::MAX);
+-        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, false, 0, 3584), u64::MAX);
+-        assert_eq!(sampled_pages_min_bytes_effective(256 * 1024, true, true, 4000, 3584), 256 * 1024);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 0, 8192), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 7167, 8192), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 7168, 8192), WINE_TIER1_LAZY_HIGH_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 8191, 8192), WINE_TIER1_LAZY_HIGH_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 8192, 8192), u64::MAX);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, true, 9000, 0), WINE_TIER1_LAZY_SAMPLED_MIN_BYTES);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, false, true, 0, 8192), u64::MAX);
++        assert_eq!(sampled_pages_min_bytes_effective(u64::MAX, true, false, 0, 8192), u64::MAX);
++        assert_eq!(sampled_pages_min_bytes_effective(256 * 1024, true, true, 9000, 8192), 256 * 1024);
+         assert_eq!(tier1_lazy_max_textures_for(None, true), WINE_TIER1_LAZY_MAX_TEXTURES);
+         assert_eq!(tier1_lazy_max_textures_for(None, false), 0);
+         assert_eq!(tier1_lazy_max_textures_for(Some("0"), true), 0);
+         assert_eq!(tier1_lazy_max_textures_for(Some("900"), false), 900);
+ 
++        // Contiguous zero-heap range builder emits FLAG_NONE chunks when zero_tiles > 1 and
++        // falls back to REUSE_SINGLE_TILE only for a 1-tile zero heap.
++        let (mut flags, mut offsets, mut counts) = (Vec::new(), Vec::new(), Vec::new());
++        fill_zero_tile_ranges(0, 64, &mut flags, &mut offsets, &mut counts);
++        assert!(flags.is_empty() && offsets.is_empty() && counts.is_empty());
++
++        fill_zero_tile_ranges(22, 64, &mut flags, &mut offsets, &mut counts);
++        assert_eq!(flags, vec![D3D12_TILE_RANGE_FLAG_NONE]);
++        assert_eq!(offsets, vec![0]);
++        assert_eq!(counts, vec![22]);
++
++        fill_zero_tile_ranges(86, 64, &mut flags, &mut offsets, &mut counts);
++        assert_eq!(flags, vec![D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE]);
++        assert_eq!(offsets, vec![0, 0]);
++        assert_eq!(counts, vec![64, 22]);
++
++        fill_zero_tile_ranges(128, 64, &mut flags, &mut offsets, &mut counts);
++        assert_eq!(flags, vec![D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE]);
++        assert_eq!(offsets, vec![0, 0]);
++        assert_eq!(counts, vec![64, 64]);
++
++        fill_zero_tile_ranges(22, 1, &mut flags, &mut offsets, &mut counts);
++        assert_eq!(flags, vec![D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE]);
++        assert_eq!(offsets, vec![0]);
++        assert_eq!(counts, vec![22]);
++
+         // Whole-resource lazy group for 2D arrays covers all tiles and 0..mips in one group.
+         let whole = Levels::whole(64, 10).unwrap();
+         assert_eq!(whole.groups, vec![(0, 0, 64, false)]);

@@ -1,0 +1,1342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 13:40:32 +0100
+Subject: [PATCH] D3D12.X: defer below-threshold sampled textures directly to
+ committed (opt-in)
+
+When `XCL_VRAM_DEFERRED_LAZY=1` is enabled, lowering the Tier-1 lazy
+reserved-pages threshold below 256 KiB saves VRAM on zeroed small
+textures, but each materialized small texture consumes a full 2 MiB
+reserved VA block and hardware CPU page table entry.
+
+Add a separate opt-in minimum size threshold
+`XCL_VRAM_DEFERRED_SMALL_MIN_KB` (default off / 0, requires
+`XCL_VRAM_DEFERRED_LAZY=1`):
+- In `place_on_pages_reason`, keep the existing `BelowThreshold`
+  classification intact (without lowering the reserved-pages threshold).
+  For read-only single-sampled 2D textures skipped solely as
+  `BelowThreshold` with no clear value, no page aliasing
+  (`!aliases_existing_pages`), and `console_bytes >= small_min`, place a
+  4x4 placeholder on the shared zero heap with `prefer_committed = true`
+  (falling back to `Err(BelowThreshold)` if placeholder placement fails,
+  never falling through to `CreateReservedResource`). A texture
+  `small_tex` would put on 4 KiB units (`small_tex::would_place`, its
+  gates) stays on that path: committed on its own it would take 64 KiB
+  or more.
+- In `materialize_deferred`, when `prefer_committed` is true, skip
+  `CreateReservedResource` and `PAGES` completely and materialize
+  directly via `native_create_committed_resource`, so small textures
+  remain buddy-suballocated and never increment `LEVEL_STATS[0]` or push
+  against the 8192 lazy-texture cap / 7/8 elevated threshold.
+- A small deferred texture is not a texture on the title's pages, so it
+  stays out of `PLACED_TEXTURES` as well as `placements`. In
+  `PLACED_TEXTURES` it made `title_textures` treat it as placed: a format
+  alias over exactly the same memory shadowed the other one, which then
+  got no uploads (sampled zeros or stale texels) until the newer one was
+  released, where two committed textures both stay in step. Aliasing
+  barriers also kept its pointer (and materialized it) instead of the
+  wildcard used for committed textures. Its views stay tracked until it
+  materializes with `XCL_TEXTURE_BUDGET_EVICT` too (`tracks_srvs_of`).
+- Telemetry: small vs large deferred counts, bytes and materialization
+  reasons are reported separately in `deferred_lazy_summary()`
+  (`small->committed: live N deferred (X MB saved) + M committed (Y MB)
+  (...; committed by: ...)`) without inflating the large `~x2M VA saved`
+  estimate or the large `materialized by:` counts. `title_textures`
+  holds a small one with no committed bytes of its own, and
+  `memory_report` adds the committed resources of the materialized ones
+  to "tracked committed sampled textures" (they are not in the committed
+  histogram).
+- Add unit, WARP SRV-rewrite, and real-GPU upload+readback tests
+  verifying below-threshold rejection when off, placeholder deferral,
+  direct committed materialization (`materialized_reserved == false`),
+  unchanged `LEVEL_STATS[0]`, SRV rewrites, exact uploaded texels, that a
+  same-range format alias does not shadow the other, the `small_tex`
+  exclusion, view tracking under budget eviction and the split counters.
+---
+ crates/xcl/src/hle/d3d12x/memory_report.rs  |   3 +
+ crates/xcl/src/hle/d3d12x/real.rs           | 167 ++++++
+ crates/xcl/src/hle/d3d12x/small_tex.rs      |  12 +
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 198 ++++++-
+ crates/xcl/src/hle/d3d12x/vram.rs           | 607 +++++++++++++++-----
+ 5 files changed, 856 insertions(+), 131 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/memory_report.rs b/crates/xcl/src/hle/d3d12x/memory_report.rs
+index dfe8ac7f..1bb5272d 100644
+--- a/crates/xcl/src/hle/d3d12x/memory_report.rs
++++ b/crates/xcl/src/hle/d3d12x/memory_report.rs
+@@ -152,6 +152,9 @@ pub fn snapshot() -> Snapshot {
+     let arenas = super::vram::arena_bytes_for(device);
+     let (pools, mapped, retired, sparse_commit) = super::sparse::memory_bytes_for(device);
+     let (_, committed_textures) = super::title_textures::committed_bytes_for(device);
++    // (and the small deferred ones that got their committed resource: `title_textures` holds
++    // them with no bytes of their own)
++    let committed_textures = committed_textures.saturating_add(super::vram::deferred_small_committed_bytes_for(device));
+     let (local, non_local) = video_memory(raw);
+     let uma = crate::gpu::uma::existing().map_or(0, |u| u64::try_from(u.size()).unwrap_or(u64::MAX));
+     let (uma_non_local, uma_local) = super::real::uma_dxgi_bytes_for(device);
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 5624315d..0cb3d665 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -13592,6 +13592,173 @@ mod descriptor_heap_tests {
+             drop(target);
+         }
+     }
++
++    #[test]
++    fn deferred_small_below_threshold_stays_on_placeholder_and_materializes_committed_with_srv_rewrites() {
++        const CHILD: &str = "XCL_TEST_DEFERRED_SMALL_COMMITTED_CHILD";
++        if std::env::var_os(CHILD).is_none() {
++            let output = std::process::Command::new(std::env::current_exe().unwrap())
++                .args([
++                    "--exact",
++                    "hle::d3d12x::real::descriptor_heap_tests::deferred_small_below_threshold_stays_on_placeholder_and_materializes_committed_with_srv_rewrites",
++                    "--nocapture",
++                ])
++                .env(CHILD, "1")
++                .env("XCL_TEXTURE_LEVEL_PAGES", "1")
++                .env("XCL_VRAM_DEFERRED_LAZY", "1")
++                .env("XCL_VRAM_SAMPLED_PAGES_MIN_KB", "512")
++                .env("XCL_VRAM_DEFERRED_SMALL_MIN_KB", "64")
++                .output()
++                .unwrap();
++            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
++            return;
++        }
++        use super::super::console_heap::{in_global, names_of, slot, start, GONE, SLOT};
++        let Some(dev) = warp_device() else { return crate::gpu::recomp::runner::skip_test("no WARP device") };
++        if crate::gpu::uma::get().is_none() {
++            return crate::gpu::recomp::runner::skip_test("no UMA");
++        }
++        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
++        unsafe {
++            if dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut opts as *mut _ as *mut c_void, std::mem::size_of_val(&opts) as u32).is_err()
++                || opts.ResourceHeapTier.0 < 2
++                || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
++            {
++                return crate::gpu::recomp::runner::skip_test("WARP tiled tier < 2");
++            }
++        }
++        let heap_iid = &ID3D12DescriptorHeap::IID as *const windows::core::GUID as *const GUID;
++        let res_iid = &ID3D12Resource::IID as *const windows::core::GUID as *const GUID;
++        unsafe {
++            let desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                Width: 256,
++                Height: 128,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
++                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++                Flags: D3D12_RESOURCE_FLAG_NONE,
++                ..Default::default()
++            };
++            let console_bytes = Some(128 * 1024);
++
++            // Baseline OFF: below-threshold 128 KiB texture is rejected with BelowThreshold.
++            super::super::vram::DEFERRED_SMALL_MIN_BYTES_FOR_TEST.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
++            let mut raw_off = std::ptr::null_mut();
++            let err = super::super::vram::place_pages_with_reason(
++                dev.as_raw(),
++                0x5100_0000,
++                &desc,
++                D3D12_RESOURCE_STATE_COMMON.0 as u32,
++                std::ptr::null(),
++                console_bytes,
++                res_iid,
++                &mut raw_off,
++            );
++            assert_eq!(err, Err(super::super::title_textures::CommittedReason::BelowThreshold));
++            assert!(raw_off.is_null());
++
++            // Opt-in ON (`XCL_VRAM_DEFERRED_SMALL_MIN_KB=64`): same 128 KiB texture stays on the
++            // 4x4 placeholder without touching `LEVEL_STATS[0]` or `placements`.
++            super::super::vram::DEFERRED_SMALL_MIN_BYTES_FOR_TEST.store(0, std::sync::atomic::Ordering::SeqCst);
++            let lazy_before = super::super::vram::lazy_level_live_count();
++
++            let heap = |flags: D3D12_DESCRIPTOR_HEAP_FLAGS| {
++                let d = [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32, 4, flags.0 as u32, 0];
++                let mut p = std::ptr::null_mut();
++                let hr = dev_create_descriptor_heap_x(dev.as_raw(), &d, heap_iid, &mut p);
++                assert!(hr >= 0 && !p.is_null(), "{hr:#x}");
++                ID3D12DescriptorHeap::from_raw(p)
++            };
++            let (cpu_only, visible) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE));
++            assert!(in_global(cpu_only.as_raw() as usize) && in_global(visible.as_raw() as usize));
++            let (a, b) = (start(cpu_only.as_raw() as usize).unwrap(), start(visible.as_raw() as usize).unwrap());
++            let c = b + SLOT as u64;
++
++            let mut raw = std::ptr::null_mut();
++            let hr = super::super::vram::place_pages_with_reason(
++                dev.as_raw(),
++                0x5100_0000,
++                &desc,
++                D3D12_RESOURCE_STATE_COMMON.0 as u32,
++                std::ptr::null(),
++                console_bytes,
++                res_iid,
++                &mut raw,
++            )
++            .expect("small below-threshold texture must be deferred when opt-in is enabled");
++            assert!(hr >= 0 && !raw.is_null(), "{hr:#x}");
++            let placeholder = ID3D12Resource::from_raw(raw);
++            let key = placeholder.as_raw() as usize;
++            assert!(super::super::vram::is_deferred(key));
++            assert!(super::super::vram::materialized_resource(key).is_none());
++            assert_eq!(super::super::vram::lazy_level_live_count(), lazy_before, "small deferred must not bump LEVEL_STATS[0]");
++            assert!(!super::super::placements::is_live(key), "small deferred->committed does not enter placements");
++            // No texture on the title's pages: an aliasing barrier names it with the wildcard,
++            // as any committed texture, and `title_textures` keeps format aliases of it in step.
++            assert!(super::super::vram::is_small_deferred(key));
++            assert!(!super::super::vram::is_placed_texture(key), "a small deferred texture must not count as placed");
++            let got_desc = placeholder.GetDesc();
++            assert_eq!((got_desc.Width, got_desc.Height, got_desc.MipLevels), (256, 128, 1));
++
++            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
++                Format: desc.Format,
++                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
++                },
++            };
++            dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, a);
++            dev_copy_descriptors_simple_x(dev.as_raw(), 1, b, a, XBOX_EXTRA_CBV_SRV_UAV);
++
++            let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
++            let bytes = |at: u64| std::slice::from_raw_parts(at as *const u8, inc).to_vec();
++            let (sa, sb, sc) = (slot(a).unwrap(), slot(b).unwrap(), slot(c).unwrap());
++            let placeholder_view = bytes(sa.pc_srv);
++            assert_eq!(bytes(sa.shared_srv), placeholder_view);
++            assert_eq!(bytes(sb.shared_srv), placeholder_view);
++
++            // Materialize directly as committed: must skip CreateReservedResource and keep
++            // LEVEL_STATS[0] unchanged while rewriting all tracked SRVs.
++            let real_res = super::super::vram::materialize_deferred(key, false, super::super::vram::MaterializeWhy::Upload).expect("materialize committed");
++            let real_key = real_res.as_raw() as usize;
++            assert_ne!(real_key, key);
++            assert_eq!(super::super::vram::materialized_is_reserved(key), Some(false), "small texture must materialize directly as committed");
++            assert!(!super::super::vram::has_lazy_levels(key) && !super::super::vram::has_lazy_levels(real_key));
++            assert_eq!(super::super::vram::lazy_level_live_count(), lazy_before, "committed materialization must not bump LEVEL_STATS[0]");
++            super::super::vram::flush_deferred_srv_rewrites();
++
++            let real_view_a = bytes(sa.pc_srv);
++            assert_ne!(real_view_a, placeholder_view, "slot a SRV must rewrite to committed resource");
++            assert_eq!(bytes(sa.shared_srv), real_view_a);
++            assert_eq!(bytes(sb.pc_srv), real_view_a, "copied slot b must rewrite to committed resource");
++            assert_eq!(bytes(sb.shared_srv), real_view_a);
++
++            dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, c);
++            assert_eq!(bytes(sc.pc_srv), real_view_a);
++            assert_eq!(bytes(sc.shared_srv), real_view_a);
++
++            let summary = super::super::vram::deferred_lazy_summary().expect("deferred summary");
++            assert!(summary.contains("small->committed: live 0 deferred"), "{summary}");
++            assert!(summary.contains("+ 1 committed ("), "{summary}");
++            assert!(summary.contains("committed by: upload 1,"), "small materializations are counted with the small ones: {summary}");
++            assert!(summary.contains("; materialized by: upload 0,"), "and not with the large ones: {summary}");
++            assert!(
++                super::super::vram::deferred_small_committed_bytes_for(dev.as_raw() as usize) >= 128 * 1024,
++                "memory_report counts the committed resource of a materialized small texture"
++            );
++            assert!(summary.contains("srv-rewrite flushes 1"), "{summary}");
++
++            drop(real_res);
++            resource_ending(key);
++            assert_eq!((names_of(&sa).0, names_of(&sb).0, names_of(&sc).0), (GONE, GONE, GONE));
++            drop(placeholder);
++            assert!(!super::super::vram::is_deferred(key));
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/xcl/src/hle/d3d12x/small_tex.rs b/crates/xcl/src/hle/d3d12x/small_tex.rs
+index 16376e42..ba1f1f0d 100644
+--- a/crates/xcl/src/hle/d3d12x/small_tex.rs
++++ b/crates/xcl/src/hle/d3d12x/small_tex.rs
+@@ -95,6 +95,18 @@ pub(super) unsafe fn units_for(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -
+         .then(|| info.SizeInBytes.div_ceil(UNIT) as usize)
+ }
+ 
++/// Whether `place` would put `desc` on 4 KiB units for device `this`: its gates, without taking
++/// units (it can still fail to make a heap).
++pub(super) unsafe fn would_place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC) -> bool {
++    if !enabled() || !super::late_release::enabled() {
++        return false;
++    }
++    if POOL.lock().unwrap().as_ref().is_some_and(|pool| pool.dev != this as usize) {
++        return false;
++    }
++    ID3D12Device::from_raw_borrowed(&this).is_some_and(|dev| units_for(dev, desc).is_some())
++}
++
+ /// A sampled texture `desc` on a 4 KiB placement in a heap of XCL's own (device `this`), made as
+ /// `CreatePlacedResource` (adopted as any resource); None when it is not placed so (the caller makes
+ /// it committed).
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index da5c4455..9e6fa4cc 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -941,7 +941,9 @@ pub(super) unsafe fn register_with_reason(
+     }
+     let in_gpu_view = crate::hle::kernelx::mirrors::source(va).is_some();
+     let placed = super::vram::is_placed_texture(res as usize);
+-    let committed_backed = placed || super::small_tex::is_placed(res as usize);
++    // (a small deferred texture is no placed one, but has no committed bytes of its own here
++    // either: `memory_report` counts its committed resource once it has one)
++    let committed_backed = placed || super::small_tex::is_placed(res as usize) || super::vram::is_small_deferred(res as usize);
+     let committed_bytes = committed_allocation_bytes(device, res, committed_backed, va);
+     let e = Entry {
+         device: device as usize,
+@@ -8306,4 +8308,198 @@ pub(super) mod tests {
+             VirtualFree(mem as *mut c_void, 0, MEM_RELEASE);
+         }
+     }
++
++    /// Real GPU, `XCL_VRAM_DEFERRED_LAZY=1` + `XCL_VRAM_DEFERRED_SMALL_MIN_KB=64` with a 512 KiB
++    /// reserved threshold: a small below-threshold 2D texture (256x128 RGBA8, ~128 KiB) stays on
++    /// its 4x4 placeholder while zeroed, never increments `LEVEL_STATS[0]`, materializes directly
++    /// as a committed resource on first non-zero texels, and uploads those texels accurately.
++    #[test]
++    fn deferred_small_texture_stays_on_placeholder_while_zero_and_materializes_committed_on_upload() {
++        const CHILD: &str = "XCL_TEST_DEFERRED_SMALL_UPLOAD_CHILD";
++        if std::env::var_os(CHILD).is_none() {
++            let output = std::process::Command::new(std::env::current_exe().unwrap())
++                .args([
++                    "--exact",
++                    "hle::d3d12x::title_textures::tests::deferred_small_texture_stays_on_placeholder_while_zero_and_materializes_committed_on_upload",
++                    "--nocapture",
++                ])
++                .env(CHILD, "1")
++                .env("XCL_TEXTURE_LEVEL_PAGES", "1")
++                .env("XCL_VRAM_DEFERRED_LAZY", "1")
++                .env("XCL_VRAM_SAMPLED_PAGES_MIN_KB", "512")
++                .env("XCL_VRAM_DEFERRED_SMALL_MIN_KB", "64")
++                .output()
++                .unwrap();
++            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
++            return;
++        }
++        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
++        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
++        use windows::Win32::Graphics::Dxgi::*;
++        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
++        const NAME: &str = "deferred_small_texture_stays_on_placeholder_while_zero_and_materializes_committed_on_upload";
++
++        unsafe {
++            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
++            let Ok(adapter) = factory.EnumAdapters1(0) else { return println!("SKIPPED {NAME}: no adapter") };
++            if adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) {
++                return println!("SKIPPED {NAME}: software adapter");
++            }
++            let mut dev: Option<ID3D12Device> = None;
++            let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut dev);
++            let Some(dev) = dev else { return println!("SKIPPED {NAME}: no D3D12 device") };
++            let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
++            if dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut opts as *mut _ as *mut c_void, std::mem::size_of_val(&opts) as u32).is_err()
++                || opts.ResourceHeapTier.0 < 2
++                || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
++            {
++                return println!("SKIPPED {NAME}: tiled tier < 2");
++            }
++            super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
++            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
++            let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
++
++            // 256x128 RGBA8, 1 mip, 64 KiB tiled blocks (128 KiB: >= 64 KiB small min, < 512 KiB lazy min).
++            let d = console_desc(3, 256, 128, 1, 1, 28, 0x109);
++            let tex = xg::Texture::new(&d).unwrap();
++            let surface = tex.texels().unwrap();
++            let size = tex.size() as usize;
++            assert!(size >= 64 * 1024 && size < 512 * 1024, "test texture size {size} must sit between 64 KiB and 512 KiB");
++            let mem = VirtualAlloc(std::ptr::null(), size.next_multiple_of(0x1_0000), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
++            assert!(mem != 0);
++
++            let lazy_before = super::super::vram::lazy_level_live_count();
++            let mut raw = std::ptr::null_mut();
++            let hr = super::super::device_x::create_placed_resource_x(
++                dev.as_raw(),
++                mem as u64,
++                d.as_ptr(),
++                D3D12_RESOURCE_STATE_COMMON.0 as u32,
++                std::ptr::null(),
++                riid,
++                &mut raw,
++            );
++            assert!(hr >= 0 && !raw.is_null(), "CreatePlacedResourceX failed: {hr:#x}");
++            let res = ID3D12Resource::from_raw(raw);
++            let key = res.as_raw() as usize;
++
++            assert!(super::super::vram::is_deferred(key), "small texture must start deferred on placeholder");
++            assert!(super::super::vram::materialized_resource(key).is_none());
++            assert_eq!(super::super::vram::lazy_level_live_count(), lazy_before);
++            let rd = res.GetDesc();
++            assert_eq!((rd.Width, rd.Height, rd.MipLevels), (256, 128, 1));
++
++            // A format alias over exactly the same memory (an sRGB view of the same texels) is
++            // small and deferred too. Neither is a texture on the title's pages, so both stay in
++            // step with the memory: registering the second must not shadow the first.
++            let d_srgb = console_desc(3, 256, 128, 1, 1, 29, 0x109);
++            let mut raw_srgb = std::ptr::null_mut();
++            let hr = super::super::device_x::create_placed_resource_x(
++                dev.as_raw(),
++                mem as u64,
++                d_srgb.as_ptr(),
++                D3D12_RESOURCE_STATE_COMMON.0 as u32,
++                std::ptr::null(),
++                riid,
++                &mut raw_srgb,
++            );
++            assert!(hr >= 0 && !raw_srgb.is_null(), "CreatePlacedResourceX (sRGB alias) failed: {hr:#x}");
++            let alias = ID3D12Resource::from_raw(raw_srgb);
++            let alias_key = alias.as_raw() as usize;
++            assert!(super::super::vram::is_small_deferred(alias_key), "the alias must be a small deferred texture too");
++            {
++                let t = TEXTURES.lock().unwrap();
++                assert!(t.by_res.contains_key(&key) && !t.shadowed.contains_key(&key), "the first alias must stay in step with the memory");
++                assert!(t.by_res.contains_key(&alias_key), "the second alias must be in step with the memory");
++            }
++            drop(alias);
++            assert!(TEXTURES.lock().unwrap().by_res.contains_key(&key));
++
++            // 1. All-zero upload keeps the small texture on its placeholder.
++            let due_zero = Due {
++                res: res.clone(),
++                device: dev.as_raw() as usize,
++                src: mem,
++                tex: Arc::new(xg::Texture::new(&d).unwrap()),
++                states: vec![D3D12_RESOURCE_STATE_COMMON],
++                whole: true,
++                again: texture_upload::Change::None,
++                known: Default::default(),
++                target: false,
++                pages: None,
++                generation: 1,
++                fallback_upload_diag: None,
++            };
++            upload_all(vec![due_zero], &[], 0x1000, Some(&queue));
++            assert!(super::super::vram::materialized_resource(key).is_none(), "all-zero small upload must stay deferred");
++
++            // 2. Non-zero write materializes directly as a committed resource and uploads accurately.
++            let level0 = &surface.chain.levels[0];
++            let pat: Vec<u8> = (0..level0.width * level0.height * surface.bpe as usize).map(|k| 1 + ((k * 29) % 251) as u8).collect();
++            let slice = std::slice::from_raw_parts_mut(mem as *mut u8, size);
++            surface.chain.tile_level(&mut slice[..surface.chain.slice_bytes], 0, 0, &pat);
++
++            let due_nonzero = Due {
++                res: res.clone(),
++                device: dev.as_raw() as usize,
++                src: mem,
++                tex: Arc::new(xg::Texture::new(&d).unwrap()),
++                states: vec![D3D12_RESOURCE_STATE_COMMON],
++                whole: true,
++                again: texture_upload::Change::None,
++                known: Default::default(),
++                target: false,
++                pages: None,
++                generation: 1,
++                fallback_upload_diag: None,
++            };
++            upload_all(vec![due_nonzero], &[], 0x1000, Some(&queue));
++            let real_res = super::super::vram::materialized_resource(key).expect("non-zero upload must materialize small texture");
++            assert_ne!(real_res.as_raw() as usize, key);
++            assert_eq!(super::super::vram::materialized_is_reserved(key), Some(false), "small texture must materialize directly as committed");
++            assert!(!super::super::vram::has_lazy_levels(key), "committed small texture must not enter lazy Pages");
++            assert_eq!(super::super::vram::lazy_level_live_count(), lazy_before, "LEVEL_STATS[0] must remain unchanged");
++
++            let real_desc = real_res.GetDesc();
++            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
++            let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
++            dev.GetCopyableFootprints(&real_desc, 0, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
++            let mut rb: Option<ID3D12Resource> = None;
++            let buf_desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                Width: total,
++                Height: 1,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                ..Default::default()
++            };
++            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
++            let rb = rb.unwrap();
++            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
++            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
++            let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
++            let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&real_res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
++            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
++            list.Close().unwrap();
++            own_work(|| {
++                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
++                texture::wait(&dev, &queue).unwrap();
++            });
++            let mut p = std::ptr::null_mut();
++            rb.Map(0, None, Some(&mut p)).unwrap();
++            let mut got = Vec::with_capacity(rows as usize * row_bytes as usize);
++            for y in 0..rows as usize {
++                got.extend_from_slice(std::slice::from_raw_parts((p as *const u8).add(y * fp.Footprint.RowPitch as usize), row_bytes as usize));
++            }
++            rb.Unmap(0, None);
++            assert_eq!(got, pat, "materialized small committed texture must contain uploaded texels");
++
++            drop(real_res);
++            drop(res);
++            assert!(!super::super::vram::is_deferred(key));
++            VirtualFree(mem as *mut c_void, 0, MEM_RELEASE);
++        }
++    }
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 91f641a3..7d9cd4a1 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -190,6 +190,45 @@ pub(super) fn deferred_lazy_enabled() -> bool {
+     })
+ }
+ 
++/// Parse `XCL_VRAM_DEFERRED_SMALL_MIN_KB` (in KiB; unset or `0` disables).
++/// Opt-in minimum size for deferring non-aliasing below-threshold read-only sampled 2D textures
++/// onto the shared 4x4 zero placeholder and materializing them directly as committed resources.
++fn deferred_small_min_bytes_for(env: Option<&str>) -> Option<u64> {
++    let kb = env.and_then(|v| v.trim().parse::<u64>().ok())?;
++    (kb > 0).then(|| kb.saturating_mul(1024))
++}
++
++/// Effective minimum console size (bytes) for the opt-in small deferred→committed path, or `None`
++/// when disabled. Requires `XCL_VRAM_DEFERRED_LAZY=1` so SRV tracking and deferred rewrites are
++/// active.
++pub(super) fn deferred_small_min_bytes() -> Option<u64> {
++    if !deferred_lazy_enabled() {
++        return None;
++    }
++    #[cfg(test)]
++    {
++        let v = DEFERRED_SMALL_MIN_BYTES_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed);
++        if v == u64::MAX {
++            return None;
++        }
++        if v > 0 {
++            return Some(v);
++        }
++    }
++    static VAL: OnceLock<Option<u64>> = OnceLock::new();
++    *VAL.get_or_init(|| {
++        let min = deferred_small_min_bytes_for(std::env::var("XCL_VRAM_DEFERRED_SMALL_MIN_KB").ok().as_deref());
++        if let Some(bytes) = min {
++            crate::xlog_info!(
++                "D3D12.X: XCL_VRAM_DEFERRED_SMALL_MIN_KB={} - deferring non-aliasing below-threshold sampled textures (>= {} KiB) onto shared zero placeholder and materializing directly as committed",
++                bytes >> 10,
++                bytes >> 10,
++            );
++        }
++        min
++    })
++}
++
+ #[inline]
+ pub(super) fn srv_tracking_enabled() -> bool {
+     budget_evict_enabled() || deferred_lazy_enabled()
+@@ -199,6 +238,10 @@ pub(super) fn srv_tracking_enabled() -> bool {
+ static SRV_TRACKING_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ #[cfg(test)]
+ pub(super) static DEFERRED_LAZY_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// Test override for `XCL_VRAM_DEFERRED_SMALL_MIN_KB`: `0` = read env, `u64::MAX` = force off,
++/// `> 0` = force minimum size in bytes.
++#[cfg(test)]
++pub(super) static DEFERRED_SMALL_MIN_BYTES_FOR_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub(super) struct SharedViewEpoch(u64);
+@@ -484,6 +527,12 @@ pub(super) fn lock_tracked_srv_lifetime() -> Option<TrackedSrvLifetimeGuard> {
+     srv_tracking_enabled().then(|| TRACKED_SRV_LIFETIMES.lock().unwrap())
+ }
+ 
++/// Whether views of `resource` are tracked: those of placed textures for `XCL_TEXTURE_BUDGET_EVICT`,
++/// and those of deferred textures (a small one is not a placed one) until they materialize.
++fn tracks_srvs_of(resource: usize) -> bool {
++    (budget_evict_enabled() && is_placed_texture(resource)) || is_unmaterialized_deferred(resource)
++}
++
+ /// Record the descriptor currently in `slot`. `None` clears an SRV overwritten by another view.
+ pub(super) fn track_srv(
+     device: usize,
+@@ -498,12 +547,7 @@ pub(super) fn track_srv(
+     let texture_view = desc.is_none_or(|v| {
+         v.ViewDimension != D3D12_SRV_DIMENSION_BUFFER && v.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+     });
+-    let track_resource = if budget_evict_enabled() {
+-        is_placed_texture(resource)
+-    } else {
+-        is_unmaterialized_deferred(resource)
+-    };
+-    let entry = (resource != 0 && texture_view && track_resource).then_some(TrackedSrv {
++    let entry = (resource != 0 && texture_view && tracks_srvs_of(resource)).then_some(TrackedSrv {
+         generation: 0,
+         device,
+         resource,
+@@ -885,13 +929,20 @@ struct DeferredEntry {
+     initial_state: u32,
+     console_bytes: Option<u64>,
+     placeholder_array: u16,
+-    /// Unadopted real reserved (or fallback committed) `ID3D12Resource`, once materialized.
++    /// True for small below-threshold textures (`XCL_VRAM_DEFERRED_SMALL_MIN_KB`) that skip
++    /// `CreateReservedResource` and materialize directly as `CreateCommittedResource`.
++    prefer_committed: bool,
++    /// Estimated console bytes held off VRAM while unmaterialized (used for small→committed telemetry).
++    deferred_bytes: u64,
++    /// PC committed bytes allocated on materialization (for `prefer_committed` telemetry).
++    committed_bytes: u64,
++    /// Unadopted real reserved (or committed) `ID3D12Resource`, once materialized.
+     materialized: Option<ID3D12Resource>,
+     /// True when `materialized` is registered in `PAGES::targets` (reserved resource) rather
+-    /// than a committed fallback.
++    /// than a committed resource.
+     materialized_reserved: bool,
+     /// Texel metadata while still deferred; transferred to `PAGES::targets` on reserved
+-    /// materialization (or retained here for a committed fallback).
++    /// materialization (or retained here for a committed resource).
+     texels: Option<TexelMeta>,
+     /// `TOUCH_*` bitmask observed while still deferred.
+     touch_mask: u8,
+@@ -902,9 +953,15 @@ unsafe impl Send for DeferredEntry {}
+ static DEFERRED: Mutex<Option<std::collections::HashMap<usize, DeferredEntry>>> = Mutex::new(None);
+ /// Live entry count in `DEFERRED` (both unmaterialized and materialized) for O(1) fast paths.
+ static DEFERRED_LIVE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++/// Large (reserved-target) deferred stats:
+ /// `[0]` live unmaterialized, `[1]` live materialized, `[2]` created total,
+-/// `[3]` materialized total, `[4]` SRV slots rewritten total, `[5]` destroyed while deferred.
++/// `[3]` materialized total, `[4]` SRV slots rewritten total (all deferred), `[5]` destroyed while deferred.
+ static DEFERRED_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
++/// Small (committed-target, `XCL_VRAM_DEFERRED_SMALL_MIN_KB`) deferred stats:
++/// `[0]` live unmaterialized, `[1]` live committed, `[2]` created total,
++/// `[3]` materialized (committed) total, `[4]` destroyed while deferred,
++/// `[5]` live unmaterialized console bytes saved, `[6]` live committed PC bytes.
++static DEFERRED_SMALL_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+ 
+ /// What made a deferred placeholder get its real resource (`materialize_deferred`).
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+@@ -933,8 +990,9 @@ impl MaterializeWhy {
+     const NAMES: [&'static str; 8] = ["upload", "barrier", "barrier-read-only", "copy", "view", "descriptor-copy", "cpu-write", "gpu-write"];
+ }
+ 
+-/// Materializations by `MaterializeWhy` (only the call that created the real resource counts).
+-static MATERIALIZE_WHY: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
++/// Materializations by `MaterializeWhy` (only the call that created the real resource counts):
++/// `[0]` large (reserved-target) deferred textures, `[1]` small ones (`prefer_committed`).
++static MATERIALIZE_WHY: [[std::sync::atomic::AtomicU64; 8]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 2];
+ /// `flush_deferred_srv_rewrites` waits: `[0]` flushes that ran, `[1]` total wait in µs,
+ /// `[2]` longest wait in µs, `[3]` timed out (re-queued for the next submission).
+ static REWRITE_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+@@ -964,6 +1022,31 @@ fn is_unmaterialized_deferred(resource: usize) -> bool {
+     DEFERRED.lock().unwrap().as_ref().is_some_and(|m| m.get(&resource).is_some_and(|e| e.materialized.is_none()))
+ }
+ 
++/// Whether `resource` is a small deferred texture (`XCL_VRAM_DEFERRED_SMALL_MIN_KB`), deferred or
++/// already committed. Its memory is never the title's shared pages: it is not in
++/// `PLACED_TEXTURES`, and `title_textures` keeps it like a committed texture of no size of its
++/// own while deferred (its committed bytes are `deferred_small_committed_bytes_for`'s).
++pub(super) fn is_small_deferred(resource: usize) -> bool {
++    if resource == 0 || !any_deferred() {
++        return false;
++    }
++    DEFERRED.lock().unwrap().as_ref().is_some_and(|m| m.get(&resource).is_some_and(|e| e.prefer_committed))
++}
++
++/// Committed bytes of the live small deferred textures of `device` that got their real resource
++/// (for `memory_report`'s "tracked committed sampled textures").
++pub(super) fn deferred_small_committed_bytes_for(device: usize) -> u64 {
++    if !any_deferred() {
++        return 0;
++    }
++    DEFERRED.lock().unwrap().as_ref().map_or(0, |m| {
++        m.values()
++            .filter(|e| e.dev_key == device && e.prefer_committed && e.materialized.is_some())
++            .map(|e| e.committed_bytes)
++            .sum()
++    })
++}
++
+ /// Transition states that write the texture: all its levels get pages when it materializes.
+ pub(super) const DEFERRED_WRITE_STATES: u32 = (D3D12_RESOURCE_STATE_RENDER_TARGET.0
+     | D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0
+@@ -1001,6 +1084,58 @@ pub(super) fn materialized_resource(resource: usize) -> Option<ID3D12Resource> {
+     DEFERRED.lock().unwrap().as_ref()?.get(&resource)?.materialized.clone()
+ }
+ 
++/// Whether a deferred entry has materialized as a reserved resource (`Some(true)`), as a committed
++/// resource (`Some(false)`), or is not yet materialized / not deferred (`None`): for tests.
++#[cfg(test)]
++pub(super) fn materialized_is_reserved(resource: usize) -> Option<bool> {
++    if resource == 0 || !any_deferred() {
++        return None;
++    }
++    DEFERRED
++        .lock()
++        .unwrap()
++        .as_ref()?
++        .get(&resource)
++        .filter(|e| e.materialized.is_some())
++        .map(|e| e.materialized_reserved)
++}
++
++/// Current live lazy-level reserved texture count (`LEVEL_STATS[0]`): for tests.
++#[cfg(test)]
++pub(super) fn lazy_level_live_count() -> u64 {
++    LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Whether a below-threshold sampled texture is eligible for the opt-in small deferred→committed
++/// path (`XCL_VRAM_DEFERRED_SMALL_MIN_KB`): only read-only single-sampled 2D textures without
++/// target flags, clear value, or page aliasing whose console size is at least `small_min`, and
++/// not one `small_tex` would put on 4 KiB units (`fits_small_tex`, asked last: it asks the
++/// driver): committed on its own it would take 64 KiB or more.
++#[allow(clippy::too_many_arguments)]
++fn deferred_small_eligible(
++    reason: super::title_textures::CommittedReason,
++    small_min: Option<u64>,
++    desc: &D3D12_RESOURCE_DESC,
++    console_bytes: Option<u64>,
++    effective_lazy: bool,
++    has_clear: bool,
++    aliases: bool,
++    fits_small_tex: impl FnOnce() -> bool,
++) -> bool {
++    if reason != super::title_textures::CommittedReason::BelowThreshold {
++        return false;
++    }
++    let Some(min_bytes) = small_min.filter(|&m| m > 0) else {
++        return false;
++    };
++    effective_lazy
++        && !has_clear
++        && !aliases
++        && console_bytes.is_some_and(|b| b >= min_bytes)
++        && deferred_placeholder_desc(desc).is_some()
++        && !fits_small_tex()
++}
++
+ /// Build the 4x4 1-mip placeholder `D3D12_RESOURCE_DESC` for a read-only single-sampled 2D texture
+ /// (`array = 6` when the real texture has >= 6 slices so cube/cube-array SRVs stay valid, else `1`).
+ fn deferred_placeholder_desc(real_desc: &D3D12_RESOURCE_DESC) -> Option<D3D12_RESOURCE_DESC> {
+@@ -1174,99 +1309,106 @@ pub(super) unsafe fn materialize_deferred(placeholder_raw: usize, map_all: bool,
+     if placeholder_raw == 0 || !any_deferred() {
+         return None;
+     }
+-    let (dev_key, va, desc, initial_state, console_bytes) = {
++    let (dev_key, va, desc, initial_state, console_bytes, prefer_committed, deferred_bytes) = {
+         let g = DEFERRED.lock().unwrap();
+         let entry = g.as_ref()?.get(&placeholder_raw)?;
+         if let Some(real_res) = &entry.materialized {
+             let cloned = real_res.clone();
++            let was_reserved = entry.materialized_reserved;
+             drop(g);
+-            if map_all {
++            if map_all && was_reserved {
+                 map_levels(&cloned, None);
+             }
+             return Some(cloned);
+         }
+-        (entry.dev_key, entry.va, entry.desc, entry.initial_state, entry.console_bytes)
++        (entry.dev_key, entry.va, entry.desc, entry.initial_state, entry.console_bytes, entry.prefer_committed, entry.deferred_bytes)
+     };
+     let d_ptr = dev_key as *mut c_void;
+     let dev = ID3D12Device::from_raw_borrowed(&d_ptr)?;
+-    let tiled = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..desc };
+ 
+-    // 1. Try unadopted `CreateReservedResource` + lazy `Pages` registration.
++    // 1. For large deferred textures (`!prefer_committed`), try unadopted `CreateReservedResource`
++    //    + lazy `Pages` registration. Small below-threshold textures skip reserved creation
++    //    completely and materialize directly as `CreateCommittedResource` so they stay buddy-packed
++    //    and never consume a 2 MiB VA block or increment `LEVEL_STATS[0]`.
+     let mut created_reserved: Option<(ID3D12Resource, u32)> = None;
+-    let mut res_attempt = super::real::native_create_reserved_resource(dev, &tiled, initial_state);
+-    if res_attempt == Err(windows::Win32::Foundation::E_OUTOFMEMORY.0) {
+-        reclaim_under_pressure(dev, dev_key);
+-        res_attempt = super::real::native_create_reserved_resource(dev, &tiled, initial_state);
+-    }
+-    if let Ok(real_res) = res_attempt {
+-        let mips = if desc.MipLevels > 0 { desc.MipLevels as u32 } else { real_res.GetDesc().MipLevels.max(1) as u32 };
+-        let mut total = 0u32;
+-        let levels = if desc.DepthOrArraySize > 1 {
+-            dev.GetResourceTiling(&real_res, Some(&mut total), None, None, None, 0, std::ptr::null_mut());
+-            Levels::whole(total, mips).filter(|_| owned_pages(va, console_bytes, total as usize).is_some())
+-        } else {
+-            let (lv, n) = level_tiling(dev, &real_res, mips);
+-            total = n;
+-            lv.filter(|_| total > 0 && owned_pages(va, console_bytes, total as usize).is_some())
+-        };
+-        let real_raw = real_res.as_raw() as usize;
+-        let try_bind = |levels: Option<Levels>| -> bool {
+-            let mut g = PAGES.lock().unwrap();
+-            let Some(Some(pages)) = g.get_mut(&dev_key) else { return false };
+-            if levels.is_some() {
+-                if pages.zero_heap.is_some() {
+-                    pages.map_zero_range(&real_res, 0, total);
+-                }
+-                LEVEL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-                LEVEL_STATS[1].fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
+-                pages.targets.insert(
+-                    real_raw,
+-                    Target {
+-                        va,
+-                        console_bytes,
+-                        total,
+-                        mapped: true,
+-                        used: Vec::new(),
+-                        used_extra: Vec::new(),
+-                        levels,
+-                        texels: None,
+-                        recycle: None,
+-                        touch_mask: 0,
+-                    },
+-                );
+-                true
+-            } else if let Some((used, used_extra)) = pages.bind(dev, &real_res, va, console_bytes, total) {
+-                pages.targets.insert(
+-                    real_raw,
+-                    Target {
+-                        va,
+-                        console_bytes,
+-                        total,
+-                        mapped: true,
+-                        used,
+-                        used_extra,
+-                        levels: None,
+-                        texels: None,
+-                        recycle: None,
+-                        touch_mask: 0,
+-                    },
+-                );
+-                true
+-            } else {
+-                false
+-            }
+-        };
+-        let mut bound = try_bind(levels);
+-        if !bound {
++    if !prefer_committed {
++        let tiled = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..desc };
++        let mut res_attempt = super::real::native_create_reserved_resource(dev, &tiled, initial_state);
++        if res_attempt == Err(windows::Win32::Foundation::E_OUTOFMEMORY.0) {
+             reclaim_under_pressure(dev, dev_key);
+-            bound = try_bind(None);
++            res_attempt = super::real::native_create_reserved_resource(dev, &tiled, initial_state);
+         }
+-        if bound {
+-            created_reserved = Some((real_res, total));
++        if let Ok(real_res) = res_attempt {
++            let mips = if desc.MipLevels > 0 { desc.MipLevels as u32 } else { real_res.GetDesc().MipLevels.max(1) as u32 };
++            let mut total = 0u32;
++            let levels = if desc.DepthOrArraySize > 1 {
++                dev.GetResourceTiling(&real_res, Some(&mut total), None, None, None, 0, std::ptr::null_mut());
++                Levels::whole(total, mips).filter(|_| owned_pages(va, console_bytes, total as usize).is_some())
++            } else {
++                let (lv, n) = level_tiling(dev, &real_res, mips);
++                total = n;
++                lv.filter(|_| total > 0 && owned_pages(va, console_bytes, total as usize).is_some())
++            };
++            let real_raw = real_res.as_raw() as usize;
++            let try_bind = |levels: Option<Levels>| -> bool {
++                let mut g = PAGES.lock().unwrap();
++                let Some(Some(pages)) = g.get_mut(&dev_key) else { return false };
++                if levels.is_some() {
++                    if pages.zero_heap.is_some() {
++                        pages.map_zero_range(&real_res, 0, total);
++                    }
++                    LEVEL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    LEVEL_STATS[1].fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
++                    pages.targets.insert(
++                        real_raw,
++                        Target {
++                            va,
++                            console_bytes,
++                            total,
++                            mapped: true,
++                            used: Vec::new(),
++                            used_extra: Vec::new(),
++                            levels,
++                            texels: None,
++                            recycle: None,
++                            touch_mask: 0,
++                        },
++                    );
++                    true
++                } else if let Some((used, used_extra)) = pages.bind(dev, &real_res, va, console_bytes, total) {
++                    pages.targets.insert(
++                        real_raw,
++                        Target {
++                            va,
++                            console_bytes,
++                            total,
++                            mapped: true,
++                            used,
++                            used_extra,
++                            levels: None,
++                            texels: None,
++                            recycle: None,
++                            touch_mask: 0,
++                        },
++                    );
++                    true
++                } else {
++                    false
++                }
++            };
++            let mut bound = try_bind(levels);
++            if !bound {
++                reclaim_under_pressure(dev, dev_key);
++                bound = try_bind(None);
++            }
++            if bound {
++                created_reserved = Some((real_res, total));
++            }
+         }
+     }
+ 
+-    // 2. Fallback to unadopted `CreateCommittedResource` if reserved creation or binding failed.
++    // 2. Direct committed materialization (`prefer_committed`), or fallback when reserved creation
++    //    or binding failed.
+     let (candidate_res, reserved_total) = match created_reserved {
+         Some((r, total)) => (r, Some(total)),
+         None => {
+@@ -1293,6 +1435,12 @@ pub(super) unsafe fn materialize_deferred(placeholder_raw: usize, map_all: bool,
+ 
+     let candidate_raw = candidate_res.as_raw() as usize;
+     let is_reserved = reserved_total.is_some();
++    let pc_committed_bytes = if prefer_committed {
++        let info = dev.GetResourceAllocationInfo(0, &[desc]).SizeInBytes;
++        if info != 0 && info != u64::MAX { info } else { deferred_bytes }
++    } else {
++        0
++    };
+ 
+     // 3. Publish `materialized` under `TRACKED_SRV_WRITES` so concurrent `CreateShaderResourceView`
+     //    calls either observe `Materialized` directly or are recorded in `TRACKED_SRVS` before we
+@@ -1318,7 +1466,7 @@ pub(super) unsafe fn materialize_deferred(placeholder_raw: usize, map_all: bool,
+             let meta = if is_reserved {
+                 Some((entry.texels.take(), entry.touch_mask))
+             } else {
+-                // Committed fallback: mark resident texels immediately if telemetry is active.
++                // Committed resource: mark resident texels immediately if telemetry is active.
+                 if let Some(tm) = entry.texels.as_mut() {
+                     let delta = tm.total_texels.saturating_sub(tm.resident_texels);
+                     if delta > 0 {
+@@ -1328,10 +1476,19 @@ pub(super) unsafe fn materialize_deferred(placeholder_raw: usize, map_all: bool,
+                 }
+                 None
+             };
+-            DEFERRED_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+-            DEFERRED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-            DEFERRED_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-            MATERIALIZE_WHY[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            if entry.prefer_committed {
++                entry.committed_bytes = pc_committed_bytes;
++                DEFERRED_SMALL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
++                DEFERRED_SMALL_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                DEFERRED_SMALL_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                DEFERRED_SMALL_STATS[5].fetch_sub(entry.deferred_bytes, std::sync::atomic::Ordering::Relaxed);
++                DEFERRED_SMALL_STATS[6].fetch_add(pc_committed_bytes, std::sync::atomic::Ordering::Relaxed);
++            } else {
++                DEFERRED_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
++                DEFERRED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                DEFERRED_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            }
++            MATERIALIZE_WHY[entry.prefer_committed as usize][why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             let has_srvs = TRACKED_SRVS
+                 .lock()
+                 .unwrap()
+@@ -1555,10 +1712,17 @@ pub(super) fn forget_deferred(resource: usize) -> Option<ID3D12Resource> {
+     }
+     // (as `forget_for_recycle`, which skips it now that it left `PLACED_TEXTURES`; the caller
+     // or `late_release` says when it is `gone`)
+-    super::placements::released(resource);
++    if !entry.prefer_committed {
++        super::placements::released(resource);
++    }
+     match entry.materialized {
+         Some(real_res) => {
+-            DEFERRED_STATS[1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
++            if entry.prefer_committed {
++                DEFERRED_SMALL_STATS[1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
++                DEFERRED_SMALL_STATS[6].fetch_sub(entry.committed_bytes, std::sync::atomic::Ordering::Relaxed);
++            } else {
++                DEFERRED_STATS[1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
++            }
+             let real_raw = real_res.as_raw() as usize;
+             if entry.materialized_reserved {
+                 let _ = forget_pages(real_raw, false);
+@@ -1568,19 +1732,28 @@ pub(super) fn forget_deferred(resource: usize) -> Option<ID3D12Resource> {
+             Some(real_res)
+         }
+         None => {
+-            DEFERRED_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+-            DEFERRED_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            if entry.prefer_committed {
++                DEFERRED_SMALL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
++                DEFERRED_SMALL_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                DEFERRED_SMALL_STATS[5].fetch_sub(entry.deferred_bytes, std::sync::atomic::Ordering::Relaxed);
++            } else {
++                DEFERRED_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
++                DEFERRED_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            }
+             record_texel_remove(&entry.texels);
+             None
+         }
+     }
+ }
+ 
+-/// Periodic `XCL_ACTIVITY=1` telemetry line for deferred lazy sampled textures.
++/// Periodic `XCL_ACTIVITY=1` telemetry line for deferred lazy sampled textures (large reserved-target
++/// and optional small committed-target reported separately).
+ pub fn deferred_lazy_summary() -> Option<String> {
+     let s = |i: usize| DEFERRED_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
++    let sm = |i: usize| DEFERRED_SMALL_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+     let created = s(2);
+-    if created == 0 {
++    let small_created = sm(2);
++    if created == 0 && small_created == 0 {
+         return None;
+     }
+     let saved_2m: u64 = DEFERRED
+@@ -1589,20 +1762,38 @@ pub fn deferred_lazy_summary() -> Option<String> {
+         .as_ref()
+         .map(|m| {
+             m.values()
+-                .filter(|e| e.materialized.is_none())
++                .filter(|e| !e.prefer_committed && e.materialized.is_none())
+                 .map(|e| estimated_2m_blocks(&e.desc, e.console_bytes))
+                 .sum()
+         })
+         .unwrap_or(0);
+-    let why = MaterializeWhy::NAMES
+-        .iter()
+-        .zip(&MATERIALIZE_WHY)
+-        .map(|(name, n)| format!("{name} {}", n.load(std::sync::atomic::Ordering::Relaxed)))
+-        .collect::<Vec<_>>()
+-        .join(", ");
++    let why_of = |kind: usize| {
++        MaterializeWhy::NAMES
++            .iter()
++            .zip(&MATERIALIZE_WHY[kind])
++            .map(|(name, n)| format!("{name} {}", n.load(std::sync::atomic::Ordering::Relaxed)))
++            .collect::<Vec<_>>()
++            .join(", ")
++    };
++    let why = why_of(0);
+     let w = |i: usize| REWRITE_WAITS[i].load(std::sync::atomic::Ordering::Relaxed);
++    let small_part = if small_created > 0 {
++        format!(
++            "; small->committed: live {} deferred ({} MB saved) + {} committed ({} MB) (total: {} created, {} committed, {} destroyed-deferred; committed by: {})",
++            sm(0),
++            sm(5) >> 20,
++            sm(1),
++            sm(6) >> 20,
++            small_created,
++            sm(3),
++            sm(4),
++            why_of(1),
++        )
++    } else {
++        String::new()
++    };
+     Some(format!(
+-        "deferred lazy textures: live {} deferred (~{}x2M VA saved) + {} materialized; total: {} created, {} materialized, {} srv-rewritten, {} destroyed-deferred; materialized by: {why}; srv-rewrite flushes {} ({} ms waited, max {} ms, {} timed out)",
++        "deferred lazy textures: live {} deferred (~{}x2M VA saved) + {} materialized; total: {} created, {} materialized, {} srv-rewritten, {} destroyed-deferred{small_part}; materialized by: {why}; srv-rewrite flushes {} ({} ms waited, max {} ms, {} timed out)",
+         s(0),
+         saved_2m,
+         s(1),
+@@ -4030,7 +4221,7 @@ unsafe fn place_on_pages_reason(
+     let recycle_key = (!require_aligned && clear.is_null() && tiled.Flags.0 == 0 && reserved_pool_enabled())
+         .then(|| ReservedKey::from_desc(&tiled, state));
+     let mut pooled = None;
+-    let mut defer_candidate: Option<(Option<(ID3D12Heap, u64)>, D3D12_RESOURCE_DESC)> = None;
++    let mut defer_candidate: Option<(Option<(ID3D12Heap, u64)>, D3D12_RESOURCE_DESC, bool)> = None;
+     let effective_lazy;
+     let mut reject_reason: Option<&'static str> = None;
+     let mut fail_kind = CommittedReason::NotReservable;
+@@ -4066,14 +4257,41 @@ unsafe fn place_on_pages_reason(
+             };
+             false
+         } else if !require_aligned && !sampled_pages_eligible(va, console_bytes, min_bytes, &pages.pages) {
+-            return Err(classify_skipped_pages_reason(
++            let reason = classify_skipped_pages_reason(
+                 desc,
+                 effective_lazy,
+                 has_zero,
+                 live_lazy,
+                 hard_cap,
+                 pages.sampled_min_bytes,
+-            ));
++            );
++            // Opt-in small deferred→committed path (`XCL_VRAM_DEFERRED_SMALL_MIN_KB`):
++            // non-aliasing below-threshold sampled 2D textures stay on the 4x4 zero placeholder
++            // while zeroed and materialize directly as committed (skipping CreateReservedResource).
++            let can_defer_small = deferred_lazy_enabled()
++                && deferred_small_eligible(
++                    reason,
++                    deferred_small_min_bytes(),
++                    desc,
++                    console_bytes,
++                    effective_lazy,
++                    !clear.is_null(),
++                    false,
++                    // (one `small_tex` takes on 4 KiB units stays the caller's)
++                    || super::small_tex::would_place(this, desc),
++                );
++            if can_defer_small {
++                debug_assert!(!aliases_existing_pages(va, console_bytes, &pages.pages));
++                if let Some(dummy) = deferred_placeholder_desc(desc) {
++                    let cached = pages.placeholder_heap.as_ref().map(|(h, b)| (h.clone(), *b));
++                    defer_candidate = Some((cached, dummy, true));
++                    true
++                } else {
++                    return Err(reason);
++                }
++            } else {
++                return Err(reason);
++            }
+         } else {
+             let ok = *pages.reservable_cache.entry((tiled.Format.0, tiled.SampleDesc.Count)).or_insert_with(|| reservable(dev, &tiled));
+             if ok {
+@@ -4085,7 +4303,7 @@ unsafe fn place_on_pages_reason(
+                 if can_defer {
+                     if let Some(dummy) = deferred_placeholder_desc(desc) {
+                         let cached = pages.placeholder_heap.as_ref().map(|(h, b)| (h.clone(), *b));
+-                        defer_candidate = Some((cached, dummy));
++                        defer_candidate = Some((cached, dummy, false));
+                     }
+                 }
+                 if defer_candidate.is_none() {
+@@ -4106,10 +4324,10 @@ unsafe fn place_on_pages_reason(
+         }
+         return Err(fail_kind);
+     }
+-    // `XCL_VRAM_DEFERRED_LAZY=1`: place a tiny 4x4 placeholder on the shared zero heap instead
+-    // of calling `CreateReservedResource` until this texture first receives non-zero texels or a
+-    // non-SRV GPU operation.
+-    if let Some((cached_heap, dummy_desc)) = defer_candidate {
++    // `XCL_VRAM_DEFERRED_LAZY=1` (and optional `XCL_VRAM_DEFERRED_SMALL_MIN_KB`): place a tiny 4x4
++    // placeholder on the shared zero heap instead of creating the backing resource until this
++    // texture first receives non-zero texels or a non-SRV GPU operation.
++    if let Some((cached_heap, dummy_desc, prefer_committed)) = defer_candidate {
+         let heap_info = match cached_heap {
+             Some(info) => Some(info),
+             None => ensure_placeholder_heap(dev, dev_key),
+@@ -4143,6 +4361,7 @@ unsafe fn place_on_pages_reason(
+                     let placeholder_raw = *ppv as usize;
+                     let texels = super::memory_report::enabled().then(|| TexelMeta::from_desc(desc, false));
+                     record_texel_insert(&texels);
++                    let deferred_bytes = console_bytes.or_else(|| least_texture_bytes(desc)).unwrap_or(0);
+                     DEFERRED.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(
+                         placeholder_raw,
+                         DeferredEntry {
+@@ -4152,6 +4371,9 @@ unsafe fn place_on_pages_reason(
+                             initial_state: state,
+                             console_bytes,
+                             placeholder_array: dummy_desc.DepthOrArraySize,
++                            prefer_committed,
++                            deferred_bytes,
++                            committed_bytes: 0,
+                             materialized: None,
+                             materialized_reserved: false,
+                             texels,
+@@ -4159,27 +4381,44 @@ unsafe fn place_on_pages_reason(
+                         },
+                     );
+                     DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-                    DEFERRED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-                    DEFERRED_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-                    PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(placeholder_raw);
+-                    // In `placements` now, in placement order, by the title's object: older
+-                    // targets it supersedes leave the shared pages as for a reserved texture, and
+-                    // newer ones over its pages stay newer when it materializes later.
+-                    let (first, own) = owned_pages(va, console_bytes, usize::MAX).unwrap_or((va, 0));
+-                    for r in super::placements::placed(
+-                        placeholder_raw,
+-                        va,
+-                        (first, first + own * PAGE),
+-                        super::placements::Backing::Pages(dev_key),
+-                        super::placements::Kind::Sampled,
+-                        desc,
+-                    ) {
+-                        super::late_release::hold_unmap(r);
++                    if prefer_committed {
++                        DEFERRED_SMALL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        DEFERRED_SMALL_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        DEFERRED_SMALL_STATS[5].fetch_add(deferred_bytes, std::sync::atomic::Ordering::Relaxed);
++                    } else {
++                        DEFERRED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        DEFERRED_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    }
++                    // A small one is no texture on the title's pages: it becomes a committed resource
++                    // of its own, so it stays out of `PLACED_TEXTURES` (`title_textures` keeps
++                    // same-range format aliases of it both in step, an aliasing barrier names it
++                    // with the wildcard as any committed texture) and out of `placements`.
++                    if !prefer_committed {
++                        PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(placeholder_raw);
++                        // In `placements` now, in placement order, by the title's object: older
++                        // targets it supersedes leave the shared pages as for a reserved texture,
++                        // and newer ones over its pages stay newer when it materializes later.
++                        let (first, own) = owned_pages(va, console_bytes, usize::MAX).unwrap_or((va, 0));
++                        for r in super::placements::placed(
++                            placeholder_raw,
++                            va,
++                            (first, first + own * PAGE),
++                            super::placements::Backing::Pages(dev_key),
++                            super::placements::Kind::Sampled,
++                            desc,
++                        ) {
++                            super::late_release::hold_unmap(r);
++                        }
+                     }
+                     return Ok(hr);
+                 }
+             }
+         }
++        // Small below-threshold textures must never fall through to `CreateReservedResource` if
++        // placeholder placement fails: let the caller fall back to eager `CreateCommittedResource`.
++        if prefer_committed {
++            return Err(CommittedReason::BelowThreshold);
++        }
+     }
+     let (hr, cached_total) = if let Some((pooled_raw, cached_total)) = pooled {
+         type QiFn = unsafe extern "system" fn(*mut c_void, *const windows_sys::core::GUID, *mut *mut c_void) -> HRESULT;
+@@ -5428,7 +5667,8 @@ pub(super) fn mapped_level_tiles(resource: usize) -> Option<u64> {
+ /// `TOUCH_SRV` bit used by `lazy sampled breakdown` is gated on `XCL_TILE_TELEMETRY=1`
+ /// alongside `note_touch`.
+ pub(super) fn note_srv(resource: usize, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) {
+-    if !super::memory_report::enabled() || resource == 0 || !is_placed_texture(resource) {
++    // (a small deferred texture is no placed one: its views count all the same)
++    if !super::memory_report::enabled() || resource == 0 || !(is_placed_texture(resource) || is_small_deferred(resource)) {
+         return;
+     }
+     let record_touch = super::memory_report::tile_telemetry_enabled();
+@@ -8614,6 +8854,9 @@ mod tests {
+                 initial_state: 0,
+                 console_bytes: Some(1 << 20),
+                 placeholder_array: 1,
++                prefer_committed: false,
++                deferred_bytes: 1 << 20,
++                committed_bytes: 0,
+                 materialized: None,
+                 materialized_reserved: false,
+                 texels: None,
+@@ -8686,6 +8929,9 @@ mod tests {
+                 initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                 console_bytes: Some(1 << 20),
+                 placeholder_array: 1,
++                prefer_committed: false,
++                deferred_bytes: 1 << 20,
++                committed_bytes: 0,
+                 materialized: None,
+                 materialized_reserved: false,
+                 texels: None,
+@@ -8742,4 +8988,105 @@ mod tests {
+         assert!(untracked_deferred_copies(&copies).is_empty(), "nothing deferred: nothing to rebind");
+         assert!(!is_deferred(deferred_res));
+     }
++
++    #[test]
++    fn deferred_small_threshold_eligibility_and_telemetry() {
++        use super::super::title_textures::CommittedReason;
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_SAMPLE_DESC};
++
++        let _lock = VRAM_TEST_LOCK.lock().unwrap();
++        assert_eq!(deferred_small_min_bytes_for(None), None);
++        assert_eq!(deferred_small_min_bytes_for(Some("")), None);
++        assert_eq!(deferred_small_min_bytes_for(Some("0")), None);
++        assert_eq!(deferred_small_min_bytes_for(Some("bogus")), None);
++        assert_eq!(deferred_small_min_bytes_for(Some("64")), Some(64 * 1024));
++        assert_eq!(deferred_small_min_bytes_for(Some(" 128 ")), Some(128 * 1024));
++
++        let tex2d = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 512,
++            Height: 512,
++            DepthOrArraySize: 1,
++            MipLevels: 9,
++            Format: DXGI_FORMAT_BC1_UNORM,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++            Flags: D3D12_RESOURCE_FLAG_NONE,
++            ..Default::default()
++        };
++        let min_64k = Some(64 * 1024);
++        // Eligible: BelowThreshold, >= small_min, read-only sampled 2D, no clear, no aliasing.
++        assert!(deferred_small_eligible(CommittedReason::BelowThreshold, min_64k, &tex2d, Some(128 * 1024), true, false, false, || false));
++        // Opt-in disabled or size below small_min.
++        assert!(!deferred_small_eligible(CommittedReason::BelowThreshold, None, &tex2d, Some(128 * 1024), true, false, false, || false));
++        assert!(!deferred_small_eligible(CommittedReason::BelowThreshold, min_64k, &tex2d, Some(32 * 1024), true, false, false, || false));
++        // Aliasing, clear value, non-lazy, or non-BelowThreshold reasons must be rejected.
++        assert!(!deferred_small_eligible(CommittedReason::BelowThreshold, min_64k, &tex2d, Some(128 * 1024), true, false, true, || false));
++        assert!(!deferred_small_eligible(CommittedReason::BelowThreshold, min_64k, &tex2d, Some(128 * 1024), true, true, false, || false));
++        assert!(!deferred_small_eligible(CommittedReason::BelowThreshold, min_64k, &tex2d, Some(128 * 1024), false, false, false, || false));
++        assert!(!deferred_small_eligible(CommittedReason::LazyCap, min_64k, &tex2d, Some(128 * 1024), true, false, false, || false));
++        assert!(!deferred_small_eligible(CommittedReason::NoZeroHeap, min_64k, &tex2d, Some(128 * 1024), true, false, false, || false));
++        assert!(!deferred_small_eligible(CommittedReason::TargetFlags, min_64k, &tex2d, Some(128 * 1024), true, false, false, || false));
++        // Target-flagged, MSAA, or 3D textures must be rejected.
++        let rt = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..tex2d };
++        let uav = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..tex2d };
++        let msaa = D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..tex2d };
++        let tex3d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..tex2d };
++        assert!(!deferred_small_eligible(CommittedReason::BelowThreshold, min_64k, &rt, Some(128 * 1024), true, false, false, || false));
++        assert!(!deferred_small_eligible(CommittedReason::BelowThreshold, min_64k, &uav, Some(128 * 1024), true, false, false, || false));
++        assert!(!deferred_small_eligible(CommittedReason::BelowThreshold, min_64k, &msaa, Some(128 * 1024), true, false, false, || false));
++        assert!(!deferred_small_eligible(CommittedReason::BelowThreshold, min_64k, &tex3d, Some(128 * 1024), true, false, false, || false));
++        // One `small_tex` puts on 4 KiB units stays the caller's: committed on its own it would
++        // take 64 KiB or more.
++        assert!(!deferred_small_eligible(CommittedReason::BelowThreshold, min_64k, &tex2d, Some(128 * 1024), true, false, false, || true));
++        // (asked last: no driver call for a texture the cheaper checks turn away)
++        assert!(!deferred_small_eligible(CommittedReason::LazyCap, min_64k, &tex2d, Some(128 * 1024), true, false, false, || unreachable!()));
++
++        // Verify separate small vs large telemetry accounting and saved_2m exclusion.
++        let small_key = 0xD000_4000usize;
++        let small_bytes = 256 * 1024u64;
++        DEFERRED.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(
++            small_key,
++            DeferredEntry {
++                dev_key: 0x1,
++                va: 0x4200_0000,
++                desc: tex2d,
++                initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
++                console_bytes: Some(small_bytes),
++                placeholder_array: 1,
++                prefer_committed: true,
++                deferred_bytes: small_bytes,
++                committed_bytes: 0,
++                materialized: None,
++                materialized_reserved: false,
++                texels: None,
++                touch_mask: 0,
++            },
++        );
++        DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        DEFERRED_SMALL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        DEFERRED_SMALL_STATS[2].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        DEFERRED_SMALL_STATS[5].fetch_add(small_bytes, std::sync::atomic::Ordering::SeqCst);
++
++        // A small deferred texture is no texture on the title's pages (`title_textures` keeps
++        // same-range format aliases of it both in step, an aliasing barrier names it with the
++        // wildcard), but its views are tracked until it materializes, with
++        // `XCL_TEXTURE_BUDGET_EVICT` too.
++        assert!(is_small_deferred(small_key));
++        assert!(!is_placed_texture(small_key));
++        SRV_TRACKING_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
++        assert!(budget_evict_enabled());
++        assert!(tracks_srvs_of(small_key), "views of a small deferred texture must be tracked under budget eviction");
++        SRV_TRACKING_FOR_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
++        assert!(tracks_srvs_of(small_key));
++        assert_eq!(deferred_small_committed_bytes_for(0x1), 0, "a deferred small texture has no committed bytes yet");
++
++        let summary = deferred_lazy_summary().expect("deferred summary with small entry");
++        assert!(summary.contains("small->committed: live 1 deferred"), "{summary}");
++        assert!(summary.contains("(~0x2M VA saved)"), "small->committed must not inflate large 2M VA saved: {summary}");
++        assert!(forget_deferred(small_key).is_none());
++        assert!(!is_deferred(small_key));
++        assert_eq!(DEFERRED_SMALL_STATS[0].load(std::sync::atomic::Ordering::SeqCst), 0);
++        assert_eq!(DEFERRED_SMALL_STATS[5].load(std::sync::atomic::Ordering::SeqCst), 0);
++    }
+ }

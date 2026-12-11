@@ -514,6 +514,17 @@ class StandaloneTests(unittest.TestCase):
         self.assertIn('app_native_tool="$foundation/build/host/ps5-native-tool"', ffpkg_sh)
         self.assertIn('"$app_native_tool"', ffpkg_sh)
 
+    def test_build_runner_reads_pinned_revisions_from_pins_env(self):
+        from standalone.native import build_runner
+        from tools.sync_upstream import read_pins
+
+        pins = read_pins()
+        self.assertEqual(build_runner.PROSPERO_WIN_TAG, pins["PROSPERO_WIN_TAG"])
+        self.assertEqual(build_runner.SOURCE_REVISION, pins["PROSPERO_WIN_REV"])
+        self.assertEqual(build_runner.WINE_REVISION, pins["WINE_REV"])
+        self.assertEqual(build_runner.RELEASE_HASH, pins["PROSPERO_WIN_ZIP_SHA256"])
+        self.assertEqual(build_runner.WINE_MONO_VERSION_DEFAULT, pins["WINE_MONO_VERSION"])
+
 
 if __name__ == "__main__":
     unittest.main()

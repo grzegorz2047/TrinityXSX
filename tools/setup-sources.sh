@@ -24,12 +24,12 @@ if [ -z "$only" ] || [ "$only" = xcl ]; then
     git -C "$dest/xcl" am -q "$root"/patches/xcl/*.patch
     git -C "$dest/xcl" log --oneline -n "$(ls "$root"/patches/xcl/*.patch | wc -l)"
   fi
-  # An xcl/ made before the library moved to library/ (patch 0032) still has its own
+  # An xcl/ made before the library moved to library/ still has its own
   # crates/xcl/src/library*.rs and would build those, ignoring library/. Refuse it loudly.
   if [ -e "$dest/xcl/crates/xcl/src/lib.rs" ] &&
      ! grep -q '#\[path = "../../../../library/library.rs"\]' "$dest/xcl/crates/xcl/src/lib.rs"; then
     cat >&2 <<EOF2
-error: $dest/xcl predates the library/ move (no patch 0032): it would build its own
+error: $dest/xcl predates the library/ move: it would build its own
        crates/xcl/src/library*.rs and ignore $root/library/. Nothing was changed. To update it:
          1. keep any XCL-side work (git -C "$dest/xcl" format-patch / stash) and copy library
             edits from xcl/crates/xcl/src/library*.rs into $root/library/;

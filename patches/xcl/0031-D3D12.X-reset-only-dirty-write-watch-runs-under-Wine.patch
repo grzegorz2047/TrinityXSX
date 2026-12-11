@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:37:59 +0100
+Subject: [PATCH] D3D12.X: reset only dirty write-watch runs under Wine
+
+In Wine's NtGetWriteWatch(WRITE_WATCH_FLAG_RESET, base, size, ...), Wine
+unconditionally runs set_page_vprot_bits and mprotect_range across the entire
+queried span even when zero or only a few pages were dirtied, turning
+multi-GiB write-watch scans into 9-18 ms virtual_mutex stalls per
+ExecuteCommandLists.
+
+Under Wine (overridable via XCL_WINE_SPLIT_RESET_WATCH=0|1), query with
+GetWriteWatch(0, ...) and call ResetWriteWatch only on the coalesced
+contiguous runs of reported dirty pages. Because XCL reads and uploads those
+pages strictly after ResetWriteWatch re-arms them, tracking stays lossless
+while avoiding clean-page mprotect_range walks and virtual_mutex stalls.
+---
+ crates/xcl/src/hle/d3d12x/title_textures.rs | 119 +++++++++++++++++++-
+ 1 file changed, 117 insertions(+), 2 deletions(-)
+
+diff --git a/crates/xcl/src/hle/d3d12x/title_textures.rs b/crates/xcl/src/hle/d3d12x/title_textures.rs
+index 11ccbe78..77f26dec 100644
+--- a/crates/xcl/src/hle/d3d12x/title_textures.rs
++++ b/crates/xcl/src/hle/d3d12x/title_textures.rs
+@@ -1409,22 +1409,74 @@ struct WatchMeasurement {
+     elapsed_ns: u64,
+ }
+ 
+-unsafe fn take_written(
++fn split_reset_write_watch_for(env: Option<&str>, under_wine: bool) -> bool {
++    match env.map(str::trim).filter(|s| !s.is_empty()) {
++        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
++        Some(_) => true,
++        None => under_wine,
++    }
++}
++
++/// Under Wine, `NtGetWriteWatch(WRITE_WATCH_FLAG_RESET, base, size, ...)` always runs
++/// `set_page_vprot_bits` + `mprotect_range` across the entire queried range even when zero or a
++/// handful of pages are dirty, turning multi-GiB write-watch looks into 9-18 ms `virtual_mutex`
++/// stalls. Querying with flags `0` and calling `ResetWriteWatch` only on contiguous runs of
++/// reported dirty pages avoids touching clean pages while keeping tracking lossless because XCL
++/// copies/uploads reported pages strictly after `ResetWriteWatch` re-arms them.
++fn split_reset_write_watch() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        split_reset_write_watch_for(
++            std::env::var("XCL_WINE_SPLIT_RESET_WATCH").ok().as_deref(),
++            crate::util::under_wine(),
++        )
++    })
++}
++
++/// Coalesce reported dirty page addresses into minimal contiguous `(start, bytes)` runs for
++/// `ResetWriteWatch`.
++fn coalesce_page_runs(pages: &[*mut c_void], page_bytes: usize) -> Vec<(usize, usize)> {
++    if pages.is_empty() || page_bytes == 0 {
++        return Vec::new();
++    }
++    let mut runs: Vec<(usize, usize)> = Vec::new();
++    for &p in pages {
++        let addr = p as usize;
++        match runs.last_mut() {
++            Some((start, len)) if start.saturating_add(*len) == addr => {
++                *len = len.saturating_add(page_bytes);
++            }
++            Some((start, len)) if addr >= *start && addr < start.saturating_add(*len) => {}
++            _ => runs.push((addr, page_bytes)),
++        }
++    }
++    runs
++}
++
++unsafe fn take_written_with_reset_mode(
+     base: usize,
+     size: usize,
+     buf: &mut [*mut c_void],
+     dirty: &mut Vec<usize>,
+     page: &mut u32,
+     mut measurement: Option<&mut WatchMeasurement>,
++    split_reset: bool,
+ ) -> bool {
+     let Some(end) = base.checked_add(size) else { return false };
+     let mut at = base;
+     // (`XCL_LOOK_STATS=2`: each call timed, for the look split)
+     let split = super::look_stats::deep();
++    let watch_flags = if split_reset { 0 } else { WRITE_WATCH_FLAG_RESET };
+     while at < end {
+         let mut n = buf.len();
+         let t = (split || measurement.is_some()).then(std::time::Instant::now);
+-        let failed = GetWriteWatch(WRITE_WATCH_FLAG_RESET, at as *const c_void, end - at, buf.as_mut_ptr(), &mut n, page) != 0;
++        let failed = GetWriteWatch(watch_flags, at as *const c_void, end - at, buf.as_mut_ptr(), &mut n, page) != 0;
++        if !failed && split_reset && n > 0 {
++            let page_bytes = (*page as usize).max(0x1000);
++            for (run_start, run_len) in coalesce_page_runs(&buf[..n], page_bytes) {
++                let _ = ResetWriteWatch(run_start as *const c_void, run_len);
++            }
++        }
+         if let Some(t) = t {
+             let took = t.elapsed();
+             if split {
+@@ -1448,6 +1500,17 @@ unsafe fn take_written(
+     true
+ }
+ 
++unsafe fn take_written(
++    base: usize,
++    size: usize,
++    buf: &mut [*mut c_void],
++    dirty: &mut Vec<usize>,
++    page: &mut u32,
++    measurement: Option<&mut WatchMeasurement>,
++) -> bool {
++    take_written_with_reset_mode(base, size, buf, dirty, page, measurement, split_reset_write_watch())
++}
++
+ fn note_watch_measurement(ranges: &[(usize, usize)], measurement: &WatchMeasurement) {
+     static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+     let (wanted_bytes, excess_bytes) = *WATCH_PLAN.lock().unwrap();
+@@ -7389,4 +7452,56 @@ pub(super) mod tests {
+         assert!(hot_looks_for(Some("1"), false));
+         assert!(hot_looks_for(Some("1"), true));
+     }
++
++    #[test]
++    fn split_reset_write_watch_policy_and_run_coalescing() {
++        assert!(!split_reset_write_watch_for(None, false));
++        assert!(split_reset_write_watch_for(None, true));
++        assert!(!split_reset_write_watch_for(Some("0"), true));
++        assert!(!split_reset_write_watch_for(Some("off"), true));
++        assert!(split_reset_write_watch_for(Some("1"), false));
++
++        let p = |a: usize| a as *mut c_void;
++        assert!(coalesce_page_runs(&[], 0x1000).is_empty());
++        assert_eq!(
++            coalesce_page_runs(&[p(0x10000), p(0x11000), p(0x11000), p(0x12000), p(0x15000)], 0x1000),
++            vec![(0x10000, 0x3000), (0x15000, 0x1000)]
++        );
++    }
++
++    #[test]
++    fn split_reset_write_watch_resets_dirty_runs_and_catches_next_writes() {
++        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
++        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
++        unsafe {
++            let len = 8 * 0x1000;
++            let base = VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
++            assert_ne!(base, 0);
++            let _ = ResetWriteWatch(base as *const c_void, len);
++
++            std::ptr::write_volatile((base + 0x0000) as *mut u8, 1);
++            std::ptr::write_volatile((base + 0x1000) as *mut u8, 2);
++            std::ptr::write_volatile((base + 0x5000) as *mut u8, 3);
++
++            let mut buf = vec![std::ptr::null_mut(); 16];
++            let mut dirty = Vec::new();
++            let mut page = 0u32;
++            assert!(take_written_with_reset_mode(base, len, &mut buf, &mut dirty, &mut page, None, true));
++            assert_eq!(dirty, vec![base, base + 0x1000, base + 0x5000]);
++
++            // Immediately re-querying must find zero dirty pages (only dirty runs were reset).
++            dirty.clear();
++            assert!(take_written_with_reset_mode(base, len, &mut buf, &mut dirty, &mut page, None, true));
++            assert!(dirty.is_empty());
++
++            // Subsequent write to a previously untouched page AND a previously reset page must both report.
++            std::ptr::write_volatile((base + 0x1000) as *mut u8, 4);
++            std::ptr::write_volatile((base + 0x3000) as *mut u8, 5);
++            dirty.clear();
++            assert!(take_written_with_reset_mode(base, len, &mut buf, &mut dirty, &mut page, None, true));
++            assert_eq!(dirty, vec![base + 0x1000, base + 0x3000]);
++
++            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
++        }
++    }
+ }

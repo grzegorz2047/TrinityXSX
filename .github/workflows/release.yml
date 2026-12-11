@@ -33,12 +33,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Host tests (release guard, standalone & compatibility)
+      - name: Host tests (release guard, standalone, sync tooling & compatibility)
         run: |
           python3 -m unittest tools.test_release_guard -v
+          python3 -m unittest tools.test_innoextract_patch -v
+          python3 -m unittest tools.test_sync_upstream -v
           python3 -m unittest standalone.test_standalone -v
           python3 tools/compat.py --check
           bash -n tools/build-standalone-ffpkg.sh
+          bash -n tools/apply-prospero-win.sh
 
       - name: Validate version from release/X.Y.Z branch & repo metadata
         id: meta
@@ -52,17 +55,16 @@ jobs:
           echo "content_version=$CONTENT_VERSION" >> "$GITHUB_OUTPUT"
           echo "Prepared draft release v$VERSION (contentVersion=$CONTENT_VERSION) from $GITHUB_SHA ($GITHUB_REF_NAME)"
 
-      - name: Verify patches/prospero-win apply cleanly
+      - name: Verify patches/prospero-win and overlay apply cleanly
         run: |
           set -euo pipefail
           . ./pins.env
+          python3 tools/netinput-sender/make_page_c.py --check standalone/prospero-win-overlay/src/pw_webinput_page.c
           tmp=$(mktemp -d)
           git init -q "$tmp/pw"
           git -C "$tmp/pw" fetch -q --depth 1 "$PROSPERO_WIN_REPO" "$PROSPERO_WIN_REV"
           git -C "$tmp/pw" checkout -q FETCH_HEAD
-          for p in patches/prospero-win/*.patch; do
-            git -C "$tmp/pw" apply --whitespace=nowarn "$PWD/$p"
-          done
+          bash tools/apply-prospero-win.sh "$tmp/pw"
           python3 tools/netinput-sender/make_page_c.py --check "$tmp/pw/src/pw_webinput_page.c"
           (cd "$tmp/pw" && for t in "tests/test_pw_netinput.c src/pw_netinput.c" \
                "tests/test_pw_webinput.c src/pw_webinput.c src/pw_webinput_page.c src/pw_netinput.c" \
@@ -70,11 +72,16 @@ jobs:
                "tests/test_pw_app_profile.c src/pw_app_profile.c" \
                "tests/test_pw_game_profile.c src/pw_game_profile.c src/pw_app_profile.c" \
                "-D_DEFAULT_SOURCE tests/test_pw_wine_library.c native/pw_wine_library.c src/pw_game_profile.c src/pw_app_profile.c src/pw_profile_catalog.c" \
+               "tests/test_pw_wine_launch.c src/pw_wine_launch.c" \
                "tests/test_pw_game_menu.c src/pw_game_menu.c" \
                "tests/test_pw_spinner.c src/pw_spinner.c" \
                "tests/test_pw_launcher_render.c src/pw_launcher_render.c" \
-               "tests/test_pw_toast.c src/pw_toast.c"; do
-             cc -std=c11 -O1 -Wall -Wextra -Werror $t -o test && ./test; done)
+               "tests/test_pw_toast.c src/pw_toast.c" \
+               "tests/test_pw_wine_dmem.c wine/ps5/pw_wine_dmem.c" \
+               "tests/test_pw_page_tables.c"; do
+             cc -std=c11 -O1 -Wall -Wextra -Werror $t -o test && ./test; done
+           cc -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -DPW_WINE_HEAP_SLOTS=16 \
+             tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_heap.c -o test && ./test)
           rm -rf "$tmp"
 
   xcl:
@@ -121,7 +128,7 @@ jobs:
         working-directory: xcl
         run: |
           cargo build --workspace --release
-          cargo test --workspace --release -- --test-threads=4 --skip test_title_runs_
+          cargo test --workspace --release -- --test-threads=1 --skip test_title_runs_
 
       - name: Collect outputs
         if: steps.out.outputs.cache-hit != 'true'
@@ -319,7 +326,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .work/wine-cache
-          key: wine-cache-v3-${{ hashFiles('pins.env', 'patches/prospero-win/0002-*', 'patches/prospero-win/0003-*', 'patches/prospero-win/0004-*', 'patches/prospero-win/0011-*', 'patches/prospero-win/0014-*', 'patches/prospero-win/0017-*', 'patches/prospero-win/0018-*', 'patches/prospero-win/0019-*', 'patches/prospero-win/0020-*', 'patches/prospero-win/0023-*', 'standalone/native/build_prefix_seed.py') }}
+          key: wine-cache-v5-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/0001-*', 'patches/prospero-win/0002-*', 'patches/prospero-win/0008-*', 'standalone/native/build_prefix_seed.py') }}
 
       - name: Fetch DXVK and DXC
         run: tools/fetch-deps.sh
