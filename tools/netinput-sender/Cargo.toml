@@ -2,7 +2,7 @@
 name = "netinput-sender"
 version = "0.1.0"
 edition = "2021"
-license = "GPL-2.0-only"
+license = "MIT"
 description = "Sends this PC's keyboard and mouse to TrinityXSX on a PS5 over the LAN (UDP, TXIN v1)"
 publish = false
 

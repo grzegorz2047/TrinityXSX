@@ -2,7 +2,7 @@
  * Vulkan device (on the PS5 under prospero-win: the console's RADV through winevulkan).
  * Mirrors d3d12_device_determine_tiled_resources_tier() of vkd3d-proton 3.1 (libs/vkd3d/device.c).
  * Build (MSYS2 UCRT64): gcc -O2 -I<Vulkan-Headers>/include vkcaps.c -o vkcaps.exe
- * SPDX-License-Identifier: GPL-2.0-only */
+ * SPDX-License-Identifier: MIT */
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <windows.h>

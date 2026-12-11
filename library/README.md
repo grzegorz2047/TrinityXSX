@@ -46,4 +46,4 @@ An `ucl/` made before the library moved here still has its own `crates/ucl/src/l
 
 ## Licence
 
-GPL-2.0-only, the same as UCL: these files are compiled into `ucl.exe`.
+The `library/` source files are licensed under the **[MIT License](../LICENSE)** (GPL-3.0-compatible). When compiled into `ucl.exe` / `ucl-library.exe`, the resulting combined binary is distributed under UCL's **GPL-3.0-or-later** terms.

@@ -29,7 +29,7 @@ cp "$rel/ucl.exe" "$vk/d3d12/d3d12.dll" "$vk/d3d12core/d3d12core.dll" "$dxvk/dxg
 cp -r "$ucl/tests/data/testgame/." "$dir/testtitle/"
 cp "$rel/ucl_testtitle.exe" "$rel/testgame_mw.dll" "$dir/testtitle/"
 
-cp "$ucl/LICENSE" "$dir/licenses/UCL-GPL-2.0.txt"
+cp "$ucl/LICENSE" "$dir/licenses/UCL-GPL-3.0.txt"
 cp "$root/vkd3d-proton/LICENSE" "$dir/licenses/vkd3d-proton-LGPL-2.1.txt"
 cp "$root/vkd3d-proton/COPYING" "$dir/licenses/vkd3d-proton-COPYING.txt"
 cp "$root/vkd3d-proton/subprojects/dxil-spirv/LICENSE.MIT" "$dir/licenses/dxil-spirv-MIT.txt"

@@ -186,9 +186,10 @@ system stubs — it does not link GPL-3.0 startup code. The image packages the l
 and runner as separate executables which communicate through launch arguments
 (`sceSystemServiceLoadExec`). The separately built native runner (`runtime/pw_runner.bin`)
 links the boilerplate's GPL-3.0-or-later startup code and retains its corresponding
-source notices. The current library UI is compiled into UCL and distributed under UCL's
-GPL-2.0-only terms. Generated folders retain the terms of their inputs, including the
-GPL-2.0-only UCL binary and the runner's separately licensed components (LGPL-2.1 Wine /
+source notices. The library UI sources (`library/`) are MIT-licensed; when compiled into
+UCL, the resulting `ucl.exe` / `ucl-library.exe` binary is distributed under UCL's
+GPL-3.0-or-later terms. Generated folders retain the terms of their inputs, including the
+GPL-3.0-or-later UCL binary and the runner's separately licensed components (LGPL-2.1 Wine /
 vkd3d-proton, zlib DXVK). Before public redistribution, verify the terms of the exact
 runtime inputs and provide their required notices and corresponding source. The private
 test stage is not a release bundle.

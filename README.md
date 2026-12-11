@@ -41,7 +41,7 @@
 
 All external dependencies are pinned in [`pins.env`](pins.env) and tracked automatically by [`tools/sync_upstream.py`](tools/sync_upstream.py):
 
-- **[UCL](https://github.com/grzegorz2047/ucl)** (GPL-2.0-only) — Xbox Series X|S GDK → Windows compatibility layer (includes all TrinityXSX PS5/Wine patches directly; optional `patches/ucl/` for local overrides) and TrinityXSX library UI.
+- **[UCL](https://github.com/grzegorz2047/ucl)** (GPL-3.0-or-later) — Xbox Series X|S GDK → Windows compatibility layer (includes all TrinityXSX PS5/Wine patches directly; optional `patches/ucl/` for local overrides) and TrinityXSX library UI.
 - **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)** (LGPL-2.1-or-later) + **dxil-spirv** (MIT) + `patches/vkd3d-proton/` — D3D12 → Vulkan translation for PS5 RADV.
 - **[DXVK](https://github.com/doitsujin/dxvk)** (zlib) — `dxgi.dll` / `d3d11.dll`.
 - **[DirectXShaderCompiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler)** (LLVM / MS) — `dxcompiler.dll` / `dxil.dll`.
@@ -60,7 +60,7 @@ Status & engineering notes: [docs/STATUS.md](docs/STATUS.md) · [docs/PERFORMANC
 | Path | What |
 |---|---|
 | `pins.env` | Pinned upstream revisions, release tags, and verified SHA-256 checksums |
-| `library/` | TrinityXSX library source (GPL-2.0-only, compiled into `ucl.exe`): game catalog & folder browser, DualSense menu, covers & QR, `ucl.toml` editor & presets, Web Companion (PIN-limited, session cookie) with save backup/restore, GOG importer, profiles & i18n. See [library/README.md](library/README.md) |
+| `library/` | TrinityXSX library source (MIT, compiled into `ucl.exe`): game catalog & folder browser, DualSense menu, covers & QR, `ucl.toml` editor & presets, Web Companion (PIN-limited, session cookie) with save backup/restore, GOG importer, profiles & i18n. See [library/README.md](library/README.md) |
 | `patches/vkd3d-proton/` | vkd3d-proton patches: extended D3D12 vtables (`VKD3D_VTBL_IS`), predicated buffer copies, mesh shaders without barycentrics (`ucl.exe`, `ucl-library.exe`) |
 | `patches/prospero-win/` | Upstream patches (`0001`..`0015`) for `prospero-win`: descriptor-based CWD, Wine PRX toast wiring, `D:/E:/F:` drives, profiles, Touchpad menu, build wiring, runner main-loop hooks, superpages/page-table telemetry, startup diagnostics, and elevated seed repair. TrinityXSX-owned new files (netinput/webinput, toasts, Wine `0986..0999` patches) live directly in `standalone/prospero-win-overlay/` and are applied via `tools/apply-prospero-win.sh` |
 | `standalone/` | MIT-licensed native PS5 launcher (`eboot.bin`), `prospero-win-overlay/` files, catalog/staging/UFS2 `.ffpkg` image builder, unit tests |
@@ -99,7 +99,9 @@ For full standalone `PPSA83601.ffpkg` packaging steps, see [standalone/README.md
 
 ## Licences
 
-- Scripts and docs here: GPL-2.0-only ([LICENSE](LICENSE)), as UCL. The independent `standalone/` launcher (`crt0.c`, `launcher.c`, `prefix_seed.c`, `launcher.ld`), packaging tools, and documentation use the [MIT License](standalone/LICENSE).
-- `patches/ucl/` and `library/`: GPL-2.0-only (UCL). `patches/vkd3d-proton/`: LGPL-2.1-or-later (vkd3d-proton). `patches/prospero-win/`: LGPL-2.1 / upstream terms.
+- TrinityXSX's own code — `library/` sources, `standalone/` launcher (`crt0.c`, `launcher.c`, `prefix_seed.c`, `launcher.ld`), `tools/` (including `netinput-sender` and `vkcaps`), `configs/`, `samples/`, and docs — uses the **[MIT License](LICENSE)** (permissive, GPL-3.0-compatible).
+- `tools/innoextract/` uses the **Zlib** license (matching upstream `innoextract`).
+- `patches/vkd3d-proton/`, `patches/prospero-win/`, and `standalone/prospero-win-overlay/` follow their respective upstreams (**LGPL-2.1-or-later**).
+- Compiled **`ucl.exe` / `ucl-library.exe`** binaries link [UCL](https://github.com/grzegorz2047/ucl) and are distributed under **GPL-3.0-or-later**.
 - The runtime bundles DXVK (zlib) and DXC (LLVM / Microsoft licences); all licence files are included in `licenses/`.
-- No console SDK files, no game data, no keys, and nothing for getting around DRM. Nothing from TrinityX360's GPL-3.0 code is used.
+- No console SDK files, no game data, no keys, and nothing for getting around DRM. Nothing from TrinityX360's code is used.
