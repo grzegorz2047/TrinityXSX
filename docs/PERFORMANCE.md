@@ -4,7 +4,7 @@
 
 ## What gets measured
 
-XCL's benchmark mode (`patches/xcl/0019`) does the measuring. It waits for a game's first frame, lets the game run for a warm-up period, then records every presented frame for the measured time. That covers both D3D12.X `PresentX` and native Vulkan titles. Then it writes one JSON file and ends the game:
+UCL's benchmark mode (`patches/ucl/0019`) does the measuring. It waits for a game's first frame, lets the game run for a warm-up period, then records every presented frame for the measured time. That covers both D3D12.X `PresentX` and native Vulkan titles. Then it writes one JSON file and ends the game:
 
 | Field | Meaning |
 | --- | --- |
@@ -18,7 +18,7 @@ XCL's benchmark mode (`patches/xcl/0019`) does the measuring. It waits for a gam
 
 ## Running it
 
-1. **Put the games in your library.** The repo's own games are a good fixed set, and so is the XCL Test Title:
+1. **Put the games in your library.** The repo's own games are a good fixed set, and so is the UCL Test Title:
    - `samples/aether-drift` (Identity `TrinityXSX.AetherDrift`): run it with `AETHER_AUTO_DEMO=1` so every run plays the same demo.
    - `samples/neon-void` (Identity `TrinityXSX.NeonVoid`).
 
@@ -61,10 +61,10 @@ It exits with **2** when a game failed or has no result. Keep one baseline per c
 
 ## Without the library (PC or a single run)
 
-The benchmark mode works with `xcl run` too:
+The benchmark mode works with `ucl run` too:
 ```powershell
-$env:XCL_BENCH_SECONDS = "30"; $env:XCL_BENCH_WARMUP = "10"; $env:XCL_BENCH_OUT = "C:\bench\game.json"
-xcl run --in-process <game folder>
+$env:UCL_BENCH_SECONDS = "30"; $env:UCL_BENCH_WARMUP = "10"; $env:UCL_BENCH_OUT = "C:\bench\game.json"
+ucl run --in-process <game folder>
 ```
 
 ## Notes

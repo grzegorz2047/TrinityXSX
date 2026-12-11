@@ -555,7 +555,7 @@ index 19eaa22..eb8bef6 100644
   * room for PW_GAME_RUNTIME_ENV_MAX; how many. fast_clock is not among them:
   * its frequency is measured at launch (src/pw_tsc_calibrate.h), and the
 diff --git a/tests/test_pw_app_profile.c b/tests/test_pw_app_profile.c
-index 9da5ace..04e507d 100644
+index 9da5ace..87f4974 100644
 --- a/tests/test_pw_app_profile.c
 +++ b/tests/test_pw_app_profile.c
 @@ -51,9 +51,49 @@ static void test_zink(void)
@@ -570,8 +570,8 @@ index 9da5ace..04e507d 100644
 +        "[application]\n"
 +        "id = trinityxsx-library\n"
 +        "name = TrinityXSX\n"
-+        "executable = C:\\XCL\\xcl-library.exe\n"
-+        "working_directory = C:\\XCL\n"
++        "executable = C:\\UCL\\ucl-library.exe\n"
++        "working_directory = C:\\UCL\n"
 +        "prefix = default\n"
 +        "runtime = wine-wow64\n"
 +        "architecture = pe64\n"
@@ -609,7 +609,7 @@ index 9da5ace..04e507d 100644
      PwAppProfile before;
      char effective_overrides[PW_APP_DLL_OVERRIDES_CAPACITY + sizeof(";opengl32=n")];
 diff --git a/tests/test_pw_game_profile.c b/tests/test_pw_game_profile.c
-index 663682d..e7ab491 100644
+index 663682d..2e56368 100644
 --- a/tests/test_pw_game_profile.c
 +++ b/tests/test_pw_game_profile.c
 @@ -262,6 +262,9 @@ static void test_refusals(void)
@@ -719,7 +719,7 @@ index 663682d..e7ab491 100644
 +        "cpu = future_jit\n"
 +        "[debug]\n"
 +        "winedebug = err+all\n"
-+        "env = DXVK_LOG_PATH=C:/XCL\n"
++        "env = DXVK_LOG_PATH=C:/UCL\n"
 +        "future_trace = ring\n";
 +
 +    assert(parse(future, &p) != PW_OK);

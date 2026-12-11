@@ -136,7 +136,7 @@ def build_prefix_seed(
     overlay_prospero_pe_modules(destination, release_zip.resolve())
 
     # Remove any transient .wineserver socket dirs or lock files if created.
-    for extra in (".wineserver", "drive_c/XCL"):
+    for extra in (".wineserver", "drive_c/UCL"):
         path = destination / extra
         if path.exists():
             shutil.rmtree(path)

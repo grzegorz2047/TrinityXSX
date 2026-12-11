@@ -1,7 +1,7 @@
-# Auxiliary CI: checks that the patches apply to the pinned upstreams and build, runs XCL's
+# Auxiliary CI: checks that the patches apply to the pinned upstreams and build, runs UCL's
 # test suite on a Windows runner (no GPU: GPU tests print SKIPPED and pass), builds the patched
 # vkd3d-proton with MSYS2's MinGW, verifies standalone tooling and prospero-win patches, and
-# uploads the PS5 package + standalone xcl-library.exe as artifacts.
+# uploads the PS5 package + standalone ucl-library.exe as artifacts.
 name: CI
 
 on:
@@ -126,7 +126,7 @@ jobs:
           bash -n tools/setup-sources.sh
           bash -n tools/apply-prospero-win.sh
 
-      # library/ is TrinityXSX's own code, formatted with library/rustfmt.toml. XCL's own tree is
+      # library/ is TrinityXSX's own code, formatted with library/rustfmt.toml. UCL's own tree is
       # not rustfmt-clean (see its CONTRIBUTING.md), so only library/ is checked.
       - name: rustfmt library/
         run: |
@@ -165,8 +165,8 @@ jobs:
              tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_heap.c -o test && ./test)
           rm -rf "$tmp"
 
-  xcl:
-    name: XCL (Windows, no GPU)
+  ucl:
+    name: UCL (Windows, no GPU)
     runs-on: windows-2025
     timeout-minutes: 60
     env:
@@ -183,12 +183,12 @@ jobs:
         uses: actions/cache@v6
         with:
           path: out
-          key: xcl-out-v3-${{ hashFiles('pins.env', 'tools/setup-sources.sh', 'patches/xcl/**', 'library/**') }}
+          key: ucl-out-v3-${{ hashFiles('pins.env', 'tools/setup-sources.sh', 'patches/ucl/**', 'library/**') }}
 
-      - name: Fetch XCL and apply patches/xcl
+      - name: Fetch UCL and apply patches/ucl
         if: steps.out.outputs.cache-hit != 'true'
         shell: bash
-        run: tools/setup-sources.sh --only xcl
+        run: tools/setup-sources.sh --only ucl
 
       - name: Rust (stable, MSVC)
         if: steps.out.outputs.cache-hit != 'true'
@@ -200,27 +200,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: steps.out.outputs.cache-hit != 'true'
         with:
-          workspaces: xcl -> target
+          workspaces: ucl -> target
 
       - name: Build (release)
         if: steps.out.outputs.cache-hit != 'true'
-        working-directory: xcl
+        working-directory: ucl
         run: cargo build --workspace --release
 
       - name: Test (release build, GPU tests skip)
         if: steps.out.outputs.cache-hit != 'true'
-        working-directory: xcl
+        working-directory: ucl
         run: cargo test --workspace --release -- --test-threads=1 --skip test_title_runs_
 
-      # library/ is TrinityXSX's own code: no clippy findings there. XCL's own tree has many (and
+      # library/ is TrinityXSX's own code: no clippy findings there. UCL's own tree has many (and
       # a few deny-by-default ones), so lints are capped to warnings and only library/ is gated.
       - name: Clippy (library/ only)
         if: steps.out.outputs.cache-hit != 'true'
-        working-directory: xcl
+        working-directory: ucl
         shell: bash
         run: |
           rustup component add clippy
-          cargo clippy -p xcl --release --all-targets --message-format=short -- --cap-lints warn 2>&1 | tee ../clippy.txt
+          cargo clippy -p ucl --release --all-targets --message-format=short -- --cap-lints warn 2>&1 | tee ../clippy.txt
           if grep -E 'library[\\/]library[a-z_]*\.rs:[0-9]+:[0-9]+: (warning|error)' ../clippy.txt; then
             echo "::error::clippy found the problems above in library/"
             exit 1
@@ -230,14 +230,14 @@ jobs:
         if: steps.out.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          mkdir -p out/xcl/target/release out/xcl/tests/data
-          cp xcl/target/release/{xcl.exe,xcl_testtitle.exe,testgame_mw.dll} out/xcl/target/release/
-          cp -r xcl/tests/data/testgame out/xcl/tests/data/
-          cp xcl/LICENSE out/xcl/
+          mkdir -p out/ucl/target/release out/ucl/tests/data
+          cp ucl/target/release/{ucl.exe,ucl_testtitle.exe,testgame_mw.dll} out/ucl/target/release/
+          cp -r ucl/tests/data/testgame out/ucl/tests/data/
+          cp ucl/LICENSE out/ucl/
 
       - uses: actions/upload-artifact@v7
         with:
-          name: xcl-release
+          name: ucl-release
           path: out/
           if-no-files-found: error
 
@@ -376,8 +376,8 @@ jobs:
           if-no-files-found: error
 
   package:
-    name: PS5 package (prospero-win & xcl-library)
-    needs: [xcl, vkd3d-proton, innoextract, standalone]
+    name: PS5 package (prospero-win & ucl-library)
+    needs: [ucl, vkd3d-proton, innoextract, standalone]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -395,7 +395,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: xcl-release
+          name: ucl-release
 
       - uses: actions/download-artifact@v8
         with:
@@ -410,14 +410,14 @@ jobs:
         run: |
           tools/make-ps5-package.sh
           mkdir -p dist/release-bundle
-          cp xcl/target/release/xcl.exe dist/release-bundle/xcl-library.exe
+          cp ucl/target/release/ucl.exe dist/release-bundle/ucl-library.exe
           (cd dist/prospero-win && zip -qr ../release-bundle/TrinityXSX-prospero-win.zip .)
-          (cd dist/release-bundle && sha256sum xcl-library.exe TrinityXSX-prospero-win.zip > SHA256SUMS.txt)
+          (cd dist/release-bundle && sha256sum ucl-library.exe TrinityXSX-prospero-win.zip > SHA256SUMS.txt)
           cat dist/release-bundle/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v7
         with:
-          name: xcl-prospero-win
+          name: ucl-prospero-win
           path: dist/prospero-win
           if-no-files-found: error
 
@@ -430,7 +430,7 @@ jobs:
   standalone-ffpkg:
     name: Standalone PPSA83601.ffpkg (optional / dispatch)
     if: github.event_name == 'workflow_dispatch' && inputs.build_ffpkg == true
-    needs: [xcl, vkd3d-proton, innoextract, standalone]
+    needs: [ucl, vkd3d-proton, innoextract, standalone]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -466,7 +466,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: xcl-release
+          name: ucl-release
 
       - uses: actions/download-artifact@v8
         with:
@@ -477,13 +477,13 @@ jobs:
         with:
           name: vkd3d-proton
 
-      - name: Assemble XCL runtime & build PPSA83601.ffpkg
+      - name: Assemble UCL runtime & build PPSA83601.ffpkg
         run: |
           set -euo pipefail
           tools/make-ps5-package.sh
           bash tools/build-standalone-ffpkg.sh \
-            --xcl-runtime dist/prospero-win/prefix/drive_c/XCL \
-            --library-exe xcl/target/release/xcl.exe \
+            --ucl-runtime dist/prospero-win/prefix/drive_c/UCL \
+            --library-exe ucl/target/release/ucl.exe \
             --content-version 01.000.016 \
             --wine-cache .work/wine-cache \
             --output dist/ffpkg/PPSA83601.ffpkg

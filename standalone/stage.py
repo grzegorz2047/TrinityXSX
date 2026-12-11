@@ -16,18 +16,18 @@ ROOT = Path(__file__).resolve().parent.parent
 TITLE_ID = "PPSA83601"
 GAME_FOLDER = "minecraft-beta"
 IDENTITY = "Microsoft.MinecraftBeta"
-GAME_ROOT = "prefix/drive_c/XCL/games"
+GAME_ROOT = "prefix/drive_c/UCL/games"
 GAME_DESTINATION = f"{GAME_ROOT}/{GAME_FOLDER}"
 LIBRARY_PROFILE = "trinityxsx-library.profile"
-LIBRARY_EXE = "xcl-library.exe"
+LIBRARY_EXE = "ucl-library.exe"
 RUNNER_EXECUTABLE = "runtime/pw_runner.bin"
-DEFAULT_RUNTIME = ROOT / "dist/prospero-win/prefix/drive_c/XCL"
+DEFAULT_RUNTIME = ROOT / "dist/prospero-win/prefix/drive_c/UCL"
 RUNTIME_DLLS = (
     "d3d12.dll", "d3d12core.dll", "dxgi.dll", "d3d11.dll",
     "dxcompiler.dll", "dxil.dll", "opus.dll",
 )
-RUNTIME_FILES = ("xcl.exe", *RUNTIME_DLLS)
-USER_DATA = Path("drive_c/users/prospero/AppData/Local/XCL")
+RUNTIME_FILES = ("ucl.exe", *RUNTIME_DLLS)
+USER_DATA = Path("drive_c/users/prospero/AppData/Local/UCL")
 
 
 def require_files(root: Path, names: tuple[str, ...]) -> None:
@@ -120,8 +120,8 @@ def verify_prefix_seed(seed: Path) -> None:
     links = (seed / "dosdevices/.pw-symlinks").read_text(encoding="utf-8").splitlines()
     if "c:\t../drive_c" not in links or not (seed / "drive_c/windows").is_dir():
         raise ValueError("Prefix seed is missing the console C: drive mapping or Windows folder")
-    if (seed / "drive_c/XCL").exists() or (seed / USER_DATA).exists():
-        raise ValueError("Use a clean prefix seed without installed XCL files or saves")
+    if (seed / "drive_c/UCL").exists() or (seed / USER_DATA).exists():
+        raise ValueError("Use a clean prefix seed without installed UCL files or saves")
 
 
 def profile_text(name: str) -> str:
@@ -131,9 +131,9 @@ def profile_text(name: str) -> str:
 [application]
 id = {GAME_FOLDER}
 name = {name}
-executable = C:\XCL\xcl.exe
-working_directory = C:\XCL
-arguments = run --in-process C:\XCL\games\{GAME_FOLDER}
+executable = C:\UCL\ucl.exe
+working_directory = C:\UCL
+arguments = run --in-process C:\UCL\games\{GAME_FOLDER}
 dll_overrides = d3d12,d3d12core,dxgi,d3d11=n
 prefix = default
 runtime = wine-wow64
@@ -148,15 +148,15 @@ mode = xinput
 
 [debug]
 winedebug = err+all
-env = VKD3D_SHADER_CACHE_PATH=C:/XCL/cache/{GAME_FOLDER}
+env = VKD3D_SHADER_CACHE_PATH=C:/UCL/cache/{GAME_FOLDER}
 env = VKD3D_DEBUG=warn
-env = VKD3D_LOG_FILE=C:/XCL/vkd3d-minecraft.log
-env = DXVK_LOG_PATH=C:/XCL
+env = VKD3D_LOG_FILE=C:/UCL/vkd3d-minecraft.log
+env = DXVK_LOG_PATH=C:/UCL
 """
 
 
 def vkd3d_cache_folder(profile: bytes) -> str | None:
-    """The folder under C:/XCL/cache that a profile's VKD3D_SHADER_CACHE_PATH names, if any.
+    """The folder under C:/UCL/cache that a profile's VKD3D_SHADER_CACHE_PATH names, if any.
 
     vkd3d-proton never creates its cache folder; without it nothing is cached and every launch
     compiles all pipelines again, so the staged prefix must already contain it.
@@ -167,17 +167,17 @@ def vkd3d_cache_folder(profile: bytes) -> str | None:
         if not line.startswith(prefix):
             continue
         value = line[len(prefix):].strip().replace("\\", "/")
-        head, sep, name = value.partition("C:/XCL/cache/")
+        head, sep, name = value.partition("C:/UCL/cache/")
         if head == "" and sep and name and all(part not in ("", ".", "..") for part in name.split("/")):
             return name
-        raise ValueError(f"VKD3D_SHADER_CACHE_PATH must be a folder under C:/XCL/cache: {value!r}")
+        raise ValueError(f"VKD3D_SHADER_CACHE_PATH must be a folder under C:/UCL/cache: {value!r}")
     return None
 
 
 def read_library_executable(binary: Path) -> bytes:
     code = binary.read_bytes()
     if not code.startswith(b"MZ") or b"TrinityXSX: library window opened" not in code:
-        raise ValueError("Expected an XCL release executable containing the TrinityXSX library")
+        raise ValueError("Expected an UCL release executable containing the TrinityXSX library")
     return code
 
 
@@ -201,10 +201,10 @@ def stage(
         profile_name = f"{GAME_FOLDER}.profile"
         profile = profile_text(game.name).encode("utf-8")
         game_destination = GAME_DESTINATION
-        preset = (ROOT / "configs/minecraft.xcl.toml").read_bytes()
+        preset = (ROOT / "configs/minecraft.ucl.toml").read_bytes()
         settings = tomllib.loads(preset.decode("utf-8-sig"))
         if (settings["exe"].casefold(), settings["title_id"]) != (game.executable.casefold(), game.title_id):
-            raise ValueError("The tested XCL preset does not match the manifest")
+            raise ValueError("The tested UCL preset does not match the manifest")
         runtime_files = RUNTIME_FILES
     else:
         raise ValueError("Supply a Minecraft game folder or --library-exe")
@@ -235,33 +235,33 @@ def stage(
             copy_title(runner, tree, launcher)
         if seed is not None:
             shutil.copytree(seed, tree / "prefix")
-        xcl = tree / "prefix/drive_c/XCL"
-        xcl.mkdir(parents=True)
+        ucl = tree / "prefix/drive_c/UCL"
+        ucl.mkdir(parents=True)
         for name in runtime_files:
-            shutil.copy2(runtime / name, xcl / name)
+            shutil.copy2(runtime / name, ucl / name)
         inno_dll = runtime / "trinity_innoextract.dll"
         if inno_dll.is_file():
-            shutil.copy2(inno_dll, xcl / "trinity_innoextract.dll")
+            shutil.copy2(inno_dll, ucl / "trinity_innoextract.dll")
         if library_exe is not None:
-            (xcl / LIBRARY_EXE).write_bytes(library_code)
+            (ucl / LIBRARY_EXE).write_bytes(library_code)
         hashes = {}
-        for binary in sorted(xcl.iterdir()):
+        for binary in sorted(ucl.iterdir()):
             with binary.open("rb") as stream:
                 hashes[binary.name] = file_digest(stream, "sha256").hexdigest()
         stamp = sha256()
         for name in sorted(hashes):
             stamp.update(f"{name}:{hashes[name]}\n".encode("ascii"))
-        (xcl / "runtime-stamp.txt").write_text(f"{stamp.hexdigest()}\n", encoding="ascii", newline="\n")
-        shutil.copytree(runtime / "licenses", xcl / "licenses")
-        # after the runtime-stamp hashes above, which read every entry of XCL as a file
+        (ucl / "runtime-stamp.txt").write_text(f"{stamp.hexdigest()}\n", encoding="ascii", newline="\n")
+        shutil.copytree(runtime / "licenses", ucl / "licenses")
+        # after the runtime-stamp hashes above, which read every entry of UCL as a file
         cache = vkd3d_cache_folder(profile)
         if cache is not None:
-            (xcl / "cache" / cache).mkdir(parents=True)
+            (ucl / "cache" / cache).mkdir(parents=True)
         (tree / game_destination).mkdir(parents=True)
         if game is not None:
             data = tree / "prefix" / USER_DATA / game.identity
             data.mkdir(parents=True)
-            (data / "xcl.toml").write_bytes(preset)
+            (data / "ucl.toml").write_bytes(preset)
         profiles = tree / "profiles"
         profiles.mkdir()
         (profiles / profile_name).write_bytes(profile)
@@ -270,7 +270,7 @@ def stage(
             "title_id": TITLE_ID,
             "contains_native_runner_and_prefix_seed": runner is not None,
             "game_install_path": game_destination,
-            "xcl_runtime_sha256": hashes,
+            "ucl_runtime_sha256": hashes,
         }
         if game is not None:
             record.update(game_identity=game.identity, game_version=game.version)
@@ -284,15 +284,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("game", type=Path, nargs="?", help="Local copy of Minecraft for the original test profile")
     parser.add_argument("output", type=Path, help="New directory for the prototype")
-    parser.add_argument("--library-exe", type=Path, help="XCL executable built with the TrinityXSX library patch")
-    parser.add_argument("--xcl-runtime", type=Path, default=DEFAULT_RUNTIME)
+    parser.add_argument("--library-exe", type=Path, help="UCL executable built with the TrinityXSX library patch")
+    parser.add_argument("--ucl-runtime", type=Path, default=DEFAULT_RUNTIME)
     parser.add_argument("--runner", type=Path, help="Already packaged prospero-win app for PPSA83601")
     parser.add_argument("--prefix-seed", type=Path, help="Clean console prefix for the supplied Wine build")
     parser.add_argument("--launcher", type=Path, help="Native TrinityXSX eboot built from standalone/native/launcher.c")
     args = parser.parse_args()
     try:
         stage(
-            args.game, args.xcl_runtime, args.output, args.runner, args.prefix_seed,
+            args.game, args.ucl_runtime, args.output, args.runner, args.prefix_seed,
             library_exe=args.library_exe, launcher=args.launcher,
         )
     except (OSError, ValueError, KeyError) as error:

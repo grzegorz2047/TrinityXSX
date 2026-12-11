@@ -74,17 +74,17 @@ class SyncAndRebaseTests(unittest.TestCase):
         pins_file = self.root / "pins.env"
         pins_file.write_bytes(
             b"# Header\r\n"
-            b"XCL_REV=1111111111111111111111111111111111111111  # main pin\r\n"
+            b"UCL_REV=1111111111111111111111111111111111111111  # main pin\r\n"
             b"DXVK_VERSION=3.1.1\r\n"
         )
         pins = read_pins(pins_file)
-        self.assertEqual(pins["XCL_REV"], "1111111111111111111111111111111111111111")
+        self.assertEqual(pins["UCL_REV"], "1111111111111111111111111111111111111111")
         self.assertEqual(pins["DXVK_VERSION"], "3.1.1")
 
-        changed = update_pins_file(pins_file, {"XCL_REV": "2" * 40, "DXVK_VERSION": "3.2"})
+        changed = update_pins_file(pins_file, {"UCL_REV": "2" * 40, "DXVK_VERSION": "3.2"})
         self.assertTrue(changed)
         raw = pins_file.read_bytes()
-        self.assertIn(b"XCL_REV=" + b"2" * 40 + b"  # main pin\r\n", raw)
+        self.assertIn(b"UCL_REV=" + b"2" * 40 + b"  # main pin\r\n", raw)
         self.assertIn(b"DXVK_VERSION=3.2\r\n", raw)
         self.assertFalse(update_pins_file(pins_file, {"DXVK_VERSION": "3.2"}))
 
@@ -128,7 +128,7 @@ class SyncAndRebaseTests(unittest.TestCase):
         _git(work, "fetch", "-q", str(upstream), base_rev, new_rev)
 
         ok, dropped, detail, refreshed = rebase_patch_series(
-            work, base_rev, new_rev, patches, use_git_am=True, target_hint="xcl"
+            work, base_rev, new_rev, patches, use_git_am=True, target_hint="ucl"
         )
         self.assertTrue(ok, detail)
         self.assertEqual(len(dropped), 1)

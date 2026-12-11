@@ -8,7 +8,7 @@
                                               (issue form body in $ISSUE_BODY, number in $ISSUE_NUMBER)
 
 The issue body is untrusted text: it is only parsed, never executed, and only an allowlist of
-xcl.toml keys with the right types is taken from it.
+ucl.toml keys with the right types is taken from it.
 """
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ RANGES = {"u32": (0, 2**32 - 1), "u64": (0, 2**64 - 1)}
 
 
 def read_keys(path: Path = KEYS_FILE) -> dict[str, tuple[str, object]]:
-    """xcl.toml keys an entry may set: name -> (type, PS5 default) (library/compat_keys.txt)."""
+    """ucl.toml keys an entry may set: name -> (type, PS5 default) (library/compat_keys.txt)."""
     keys = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
@@ -58,12 +58,12 @@ def read_keys(path: Path = KEYS_FILE) -> dict[str, tuple[str, object]]:
     return keys
 
 
-# xcl.toml keys an entry may set, with their types and PS5 defaults; anything else is ignored
-XCL_KEYS: dict[str, tuple[str, object]] = read_keys()
+# ucl.toml keys an entry may set, with their types and PS5 defaults; anything else is ignored
+UCL_KEYS: dict[str, tuple[str, object]] = read_keys()
 
 
-def valid_xcl_value(key: str, value) -> bool:
-    kind = XCL_KEYS[key][0]
+def valid_ucl_value(key: str, value) -> bool:
+    kind = UCL_KEYS[key][0]
     if kind == "str":
         # shown in a code span in the table: plain setting values only ("12_0", "lockhart", "")
         return type(value) is str and re.fullmatch(r"[A-Za-z0-9._,:+\- ]{0,64}", value) is not None
@@ -97,7 +97,7 @@ def validate(titles: list[dict]) -> None:
         missing = [f for f in FIELDS if f not in t]
         if missing:
             raise CompatError(f"{where}: missing {', '.join(missing)}")
-        unknown = set(t) - set(FIELDS) - {"xcl"}
+        unknown = set(t) - set(FIELDS) - {"ucl"}
         if unknown:
             raise CompatError(f"{where}: unknown field(s) {', '.join(sorted(unknown))}")
         if t["title_id"] and not re.fullmatch(r"[0-9A-F]{8}", t["title_id"]):
@@ -113,11 +113,11 @@ def validate(titles: list[dict]) -> None:
             raise CompatError(f"{where}: versions must be like 1.2.3.0")
         if not all(isinstance(n, int) and n > 0 for n in t["reports"]):
             raise CompatError(f"{where}: reports must be issue numbers")
-        for key, value in t.get("xcl", {}).items():
-            if key not in XCL_KEYS:
-                raise CompatError(f"{where}: xcl.{key} is not an allowed xcl.toml key")
-            if not valid_xcl_value(key, value):
-                raise CompatError(f"{where}: xcl.{key} must be a {XCL_KEYS[key][0]} (in range, plain text)")
+        for key, value in t.get("ucl", {}).items():
+            if key not in UCL_KEYS:
+                raise CompatError(f"{where}: ucl.{key} is not an allowed ucl.toml key")
+            if not valid_ucl_value(key, value):
+                raise CompatError(f"{where}: ucl.{key} must be a {UCL_KEYS[key][0]} (in range, plain text)")
         key = (t["title_id"] or t["identity"]).casefold()
         if key in seen:
             raise CompatError(f"{where}: duplicate entry")
@@ -134,8 +134,8 @@ def table(titles: list[dict]) -> str:
         if t["title_id"]:
             ident += f" (`{t['title_id']}`)"
         notes = t["notes"]
-        if t.get("xcl"):
-            notes += " Preset: " + ", ".join(f"`{k} = {fmt(v)}`" for k, v in t["xcl"].items()) + "."
+        if t.get("ucl"):
+            notes += " Preset: " + ", ".join(f"`{k} = {fmt(v)}`" for k, v in t["ucl"].items()) + "."
         if t["reports"]:
             notes += " Reports: " + ", ".join(f"#{n}" for n in t["reports"]) + "."
         rows.append(f"| **{t['name']}** | {ident} | **{STATUSES[t['status']]}** | {t['release']} | {notes} |")
@@ -172,7 +172,7 @@ FORM_LABELS = (
     "Game name, Identity Name, Version, and TitleId",
     "Current state",
     "Game folder path on PS5",
-    "xcl.toml settings used",
+    "ucl.toml settings used",
     "Steps to reproduce & observed behavior",
     "Logs, screenshots or video",
 )
@@ -245,12 +245,12 @@ def entry_from_issue(body: str, number: int) -> dict:
         "notes": notes,
         "reports": [number],
         # a PC test's settings are not a PS5 preset
-        "xcl": {} if "PC test" in s.get("Installation mode", "") else xcl_from_text(s.get("xcl.toml settings used", "")),
+        "ucl": {} if "PC test" in s.get("Installation mode", "") else ucl_from_text(s.get("ucl.toml settings used", "")),
     }
 
 
-def xcl_from_text(text: str) -> dict:
-    """What an xcl.toml pasted into the form changes from the PS5 defaults: allowed keys with valid
+def ucl_from_text(text: str) -> dict:
+    """What an ucl.toml pasted into the form changes from the PS5 defaults: allowed keys with valid
     values that differ from the default. A whole pasted file thus gives only what was tuned."""
     text = re.sub(r"^```\w*\s*$", "", text, flags=re.M)
     try:
@@ -258,7 +258,7 @@ def xcl_from_text(text: str) -> dict:
     except tomllib.TOMLDecodeError:
         return {}
     return {
-        k: v for k, v in data.items() if k in XCL_KEYS and valid_xcl_value(k, v) and v != XCL_KEYS[k][1]
+        k: v for k, v in data.items() if k in UCL_KEYS and valid_ucl_value(k, v) and v != UCL_KEYS[k][1]
     }
 
 
@@ -272,12 +272,12 @@ def upsert(titles: list[dict], new: dict) -> list[dict]:
                     t["versions"].append(v)
             t["status"], t["release"], t["notes"] = new["status"], new["release"], new["notes"]
             t["reports"] = sorted(set(t["reports"]) | set(new["reports"]))
-            if new["xcl"]:
+            if new["ucl"]:
                 # a report adds to the preset; it does not drop what earlier reports needed
-                t["xcl"] = {**t.get("xcl", {}), **new["xcl"]}
+                t["ucl"] = {**t.get("ucl", {}), **new["ucl"]}
             return titles
-    if not new["xcl"]:
-        new.pop("xcl")
+    if not new["ucl"]:
+        new.pop("ucl")
     return titles + [new]
 
 
@@ -293,8 +293,8 @@ def dump(titles: list[dict]) -> str:
         out += "\n[[title]]\n"
         for f in FIELDS:
             out += f"{f} = {toml_value(t[f])}\n"
-        if t.get("xcl"):
-            out += "\n[title.xcl]\n" + "".join(f"{k} = {toml_value(v)}\n" for k, v in t["xcl"].items())
+        if t.get("ucl"):
+            out += "\n[title.ucl]\n" + "".join(f"{k} = {toml_value(v)}\n" for k, v in t["ucl"].items())
     return out
 
 

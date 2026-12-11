@@ -71,7 +71,7 @@ def build_image(
         safe_tree(data_seed)
         if ((data_seed / "profiles/profiles.lst").read_text(encoding="utf-8").splitlines() != [LIBRARY_PROFILE]
                 or not (data_seed / "prefix/system.reg").is_file()
-                or not (data_seed / "prefix/drive_c/XCL" / LIBRARY_EXE).is_file()):
+                or not (data_seed / "prefix/drive_c/UCL" / LIBRARY_EXE).is_file()):
             raise ValueError("Expected a library data stage prepared with a console prefix seed")
     if output.name != f"{TITLE_ID}.ffpkg" or output.resolve().is_relative_to(runner.resolve()):
         raise ValueError(f"Use an output named {TITLE_ID}.ffpkg outside the runner folder")
@@ -113,8 +113,8 @@ def build_image(
             run("stat", str(pending), f"/{RUNNER_EXECUTABLE}")
         if data_seed is not None:
             run("stat", str(pending), "/data-seed/profiles/profiles.lst")
-            run("stat", str(pending), f"/data-seed/prefix/drive_c/XCL/{LIBRARY_EXE}")
-            run("stat", str(pending), "/data-seed/prefix/drive_c/XCL/runtime-stamp.txt")
+            run("stat", str(pending), f"/data-seed/prefix/drive_c/UCL/{LIBRARY_EXE}")
+            run("stat", str(pending), "/data-seed/prefix/drive_c/UCL/runtime-stamp.txt")
         with pending.open("rb") as stream:
             digest = file_digest(stream, "sha256").hexdigest()
         if output.exists() or output.is_symlink():

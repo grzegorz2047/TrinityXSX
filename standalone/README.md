@@ -13,15 +13,15 @@ python -m unittest standalone.test_standalone -v
 The catalog scans immediate child directories, reports rejected entries and gives
 relative paths to available cover and splash images. The stage command selects the
 tested Minecraft Preview 1.18.3064.0 preset, writes one profile and `profiles.lst`,
-and copies the XCL runtime into the console prefix layout. It leaves an empty game
+and copies the UCL runtime into the console prefix layout. It leaves an empty game
 directory for the local copy. `TRINITYXSX-BUILD.json` records what the stage contains
-and the SHA-256 of each XCL runtime binary. Output must be a new directory.
+and the SHA-256 of each UCL runtime binary. Output must be a new directory.
 
 ## Game library on PS5
 
-The **TrinityXSX** library screen ([`library/`](../library/README.md), built into `xcl.exe`). It scans immediate
-children of `C:\XCL\games` at launch. The corresponding FTP directory for the
-current test installation is `/data/prospero-win/prefix/drive_c/XCL/games/`.
+The **TrinityXSX** library screen ([`library/`](../library/README.md), built into `ucl.exe`). It scans immediate
+children of `C:\UCL\games` at launch. The corresponding FTP directory for the
+current test installation is `/data/prospero-win/prefix/drive_c/UCL/games/`.
 Each game folder needs a `MicrosoftGame.config` and the Scarlett executable
 named by that file. Leave the game data in that folder.
 
@@ -29,11 +29,11 @@ In the library, use the D-pad to select a game, Cross to play, Triangle to
 rescan and Circle to return to the host menu. The first launch writes an offline
 PS5 config for the title. Minecraft Preview gets the tested user ID and memory
 settings, which also lets the existing tested install use its current save
-location. The library uses the existing `xcl.toml` when one is present.
+location. The library uses the existing `ucl.toml` when one is present.
 
-For a PC catalog check, run `xcl.exe library <games-folder> --list`. For a PS5
-test with the existing prospero-win installation, build XCL (`tools/setup-sources.sh`)
-and run `python -m standalone.deploy_library <PS5-host> <built-xcl.exe>`. The
+For a PC catalog check, run `ucl.exe library <games-folder> --list`. For a PS5
+test with the existing prospero-win installation, build UCL (`tools/setup-sources.sh`)
+and run `python -m standalone.deploy_library <PS5-host> <built-ucl.exe>`. The
 installer publishes a separate **TrinityXSX** profile after verifying both files
 and keeps a backup of the profile index. The existing Minecraft profile remains
 available. Use `--replace` to update the library executable in place.
@@ -54,7 +54,7 @@ existing profiles and prefix from `/data/homebrew/PPSA83601` when available,
 or initializes them from `/app0/data-seed`. It then starts
 `/app0/runtime/pw_runner.bin` with `profile=trinityxsx-library`.
 The library reads game folders under
-`/mnt/ext1/TrinityXSX-PPSA83601/prefix/drive_c/XCL/games/`.
+`/mnt/ext1/TrinityXSX-PPSA83601/prefix/drive_c/UCL/games/`.
 Closing the library or game returns to the PS5 home screen.
 
 The launcher links the native `libkernel.sprx` provider explicitly. It logs
@@ -80,7 +80,7 @@ python -m standalone.native.build_runner <patched-source> <foundation> <sdk> `
   <llvm-bin> <ps5-native-tool.exe> <prospero-win-v0.3.0.zip> dist\standalone\native-build\runner
 
 python -m standalone.stage dist\standalone\PPSA83601-seed `
-  --library-exe xcl\target\release\xcl.exe --prefix-seed <clean-console-prefix>
+  --library-exe ucl\target\release\ucl.exe --prefix-seed <clean-console-prefix>
 ```
 
 ### Image installation matching TrinityX360
@@ -130,7 +130,7 @@ successful native module loading, environment setup and thread startup. Wine's
 last startup marker is `server_init_process`. The working prospero-win capture
 at `ps5-logs/minecraft/library-ps5-first-run/session-1.log` reports a change in
 runtime permissions (`elevated_before=0`, `elevated_after=1`) and then
-`server connected` followed by the XCL library window.
+`server connected` followed by the UCL library window.
 
 [Upstream's data directory notes](https://github.com/mpereiraesaa/prospero-win/blob/main/docs/WINE_PS5_BUILD.md#data-directory)
 document the same stop when a title can see `/data` but `lstat()` returns
@@ -186,9 +186,9 @@ system stubs — it does not link GPL-3.0 startup code. The image packages the l
 and runner as separate executables which communicate through launch arguments
 (`sceSystemServiceLoadExec`). The separately built native runner (`runtime/pw_runner.bin`)
 links the boilerplate's GPL-3.0-or-later startup code and retains its corresponding
-source notices. The current library UI is compiled into XCL and distributed under XCL's
+source notices. The current library UI is compiled into UCL and distributed under UCL's
 GPL-2.0-only terms. Generated folders retain the terms of their inputs, including the
-GPL-2.0-only XCL binary and the runner's separately licensed components (LGPL-2.1 Wine /
+GPL-2.0-only UCL binary and the runner's separately licensed components (LGPL-2.1 Wine /
 vkd3d-proton, zlib DXVK). Before public redistribution, verify the terms of the exact
 runtime inputs and provide their required notices and corresponding source. The private
 test stage is not a release bundle.

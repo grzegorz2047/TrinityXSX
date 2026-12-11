@@ -213,35 +213,35 @@ static int copy_tree_excluding(const char *source, const char *destination, cons
     return result;
 }
 
-/* Refresh only prefix/drive_c/XCL runtime binaries when ProsperoStore or an .ffpkg
+/* Refresh only prefix/drive_c/UCL runtime binaries when ProsperoStore or an .ffpkg
  * update delivers a newer runtime-stamp.txt, leaving saves, profiles, and user games
  * completely untouched. Returns 1 if updated, 0 if already current, -1 on error. */
 int trinityxsx_sync_runtime(const char *source, const char *root, const char **step)
 {
-    char seed_xcl[PATH_MAX], dest_prefix[PATH_MAX], dest_drive_c[PATH_MAX], dest_xcl[PATH_MAX];
+    char seed_ucl[PATH_MAX], dest_prefix[PATH_MAX], dest_drive_c[PATH_MAX], dest_ucl[PATH_MAX];
     char seed_stamp[PATH_MAX], dest_stamp[PATH_MAX];
 
     *step = "runtime-sync-path";
-    if (joined(seed_xcl, sizeof(seed_xcl), source, "prefix/drive_c/XCL") != 0 ||
+    if (joined(seed_ucl, sizeof(seed_ucl), source, "prefix/drive_c/UCL") != 0 ||
         joined(dest_prefix, sizeof(dest_prefix), root, "prefix") != 0 ||
         joined(dest_drive_c, sizeof(dest_drive_c), root, "prefix/drive_c") != 0 ||
-        joined(dest_xcl, sizeof(dest_xcl), root, "prefix/drive_c/XCL") != 0 ||
-        joined(seed_stamp, sizeof(seed_stamp), seed_xcl, "runtime-stamp.txt") != 0 ||
-        joined(dest_stamp, sizeof(dest_stamp), dest_xcl, "runtime-stamp.txt") != 0) {
+        joined(dest_ucl, sizeof(dest_ucl), root, "prefix/drive_c/UCL") != 0 ||
+        joined(seed_stamp, sizeof(seed_stamp), seed_ucl, "runtime-stamp.txt") != 0 ||
+        joined(dest_stamp, sizeof(dest_stamp), dest_ucl, "runtime-stamp.txt") != 0) {
         return -1;
     }
 
     if (stamp_matches(seed_stamp, dest_stamp)) return 0;
 
     *step = "runtime-sync-mkdir";
-    if (ensure_dir(dest_prefix) != 0 || ensure_dir(dest_drive_c) != 0 || ensure_dir(dest_xcl) != 0) {
+    if (ensure_dir(dest_prefix) != 0 || ensure_dir(dest_drive_c) != 0 || ensure_dir(dest_ucl) != 0) {
         return -1;
     }
 
     /* Copy runtime binaries & licenses first, skipping runtime-stamp.txt so an interrupted
      * update automatically retries on next launch. */
     *step = "runtime-sync-copy";
-    if (copy_tree_excluding(seed_xcl, dest_xcl, "runtime-stamp.txt") != 0) return -1;
+    if (copy_tree_excluding(seed_ucl, dest_ucl, "runtime-stamp.txt") != 0) return -1;
 
     *step = "runtime-sync-stamp";
     if (copy_tree(seed_stamp, dest_stamp) != 0) return -1;

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Fetch XCL and vkd3d-proton at the revisions in pins.env and apply patches/ on top (git am).
-#   tools/setup-sources.sh [--only xcl|vkd3d] [DEST]     (DEST defaults to the repo root)
-# Creates DEST/xcl and DEST/vkd3d-proton; an existing folder is left alone. xcl.exe builds the
-# TrinityXSX library from library/ next to xcl/ (linked there when DEST is not the repo root).
+# Fetch UCL and vkd3d-proton at the revisions in pins.env and apply any patches/ on top (git am).
+#   tools/setup-sources.sh [--only ucl|vkd3d] [DEST]     (DEST defaults to the repo root)
+# Creates DEST/ucl and DEST/vkd3d-proton; an existing folder is left alone. ucl.exe builds the
+# TrinityXSX library from $root/library/ (linked at DEST/ucl/library so edits in TrinityXSX's
+# library/ are always built directly).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=../pins.env
@@ -19,32 +20,37 @@ fetch() { # url rev dir
   git -C "$3" checkout -q FETCH_HEAD
 }
 
-if [ -z "$only" ] || [ "$only" = xcl ]; then
-  if fetch "$XCL_REPO" "$XCL_REV" "$dest/xcl"; then
-    git -C "$dest/xcl" am -q "$root"/patches/xcl/*.patch
-    git -C "$dest/xcl" log --oneline -n "$(ls "$root"/patches/xcl/*.patch | wc -l)"
+if [ -z "$only" ] || [ "$only" = ucl ]; then
+  if fetch "$UCL_REPO" "$UCL_REV" "$dest/ucl"; then
+    if compgen -G "$root/patches/ucl/*.patch" >/dev/null; then
+      git -C "$dest/ucl" am -q "$root"/patches/ucl/*.patch
+      git -C "$dest/ucl" log --oneline -n "$(ls "$root"/patches/ucl/*.patch | wc -l)"
+    else
+      git -C "$dest/ucl" log --oneline -n 1
+    fi
   fi
-  # An xcl/ made before the library moved to library/ still has its own
-  # crates/xcl/src/library*.rs and would build those, ignoring library/. Refuse it loudly.
-  if [ -e "$dest/xcl/crates/xcl/src/lib.rs" ] &&
-     ! grep -q '#\[path = "../../../../library/library.rs"\]' "$dest/xcl/crates/xcl/src/lib.rs"; then
+  # UCL builds the TrinityXSX library from <ucl_root>/library/library.rs (standalone by default).
+  if [ -e "$dest/ucl/crates/ucl/src/lib.rs" ] &&
+     ! grep -q '#\[path = "../../../library/library.rs"\]' "$dest/ucl/crates/ucl/src/lib.rs"; then
     cat >&2 <<EOF2
-error: $dest/xcl predates the library/ move: it would build its own
-       crates/xcl/src/library*.rs and ignore $root/library/. Nothing was changed. To update it:
-         1. keep any XCL-side work (git -C "$dest/xcl" format-patch / stash) and copy library
-            edits from xcl/crates/xcl/src/library*.rs into $root/library/;
-         2. move $dest/xcl aside and rerun tools/setup-sources.sh --only xcl.
+error: $dest/ucl does not load library/ from ../../../library/library.rs.
+       Move $dest/ucl aside and rerun tools/setup-sources.sh --only ucl.
 EOF2
     exit 1
   fi
-  # The library sources stay in $root/library/; the last xcl patch reads them from the xcl
-  # checkout's parent folder (DEST/library). Outside the repo root, link DEST/library to them.
-  if [ "$(cd "$dest" && pwd -P)" != "$(cd "$root" && pwd -P)" ] && [ ! -e "$dest/library" ]; then
-    case "$(uname -s)" in
-      MINGW* | MSYS* | CYGWIN*) # a junction: no admin rights or Developer Mode needed
-        MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" cmd /c mklink /J "$(cygpath -w "$dest/library")" "$(cygpath -w "$root/library")" >/dev/null ;;
-      *) ln -s "$root/library" "$dest/library" ;;
-    esac
+  # Point DEST/ucl/library at TrinityXSX's own $root/library so local/CI library/ edits
+  # override UCL's bundled copy without maintaining separate library patches.
+  if [ -d "$dest/ucl" ] && [ -d "$root/library" ]; then
+    root_lib_real=$(cd "$root/library" && pwd -P)
+    ucl_lib_real=$(cd "$dest/ucl/library" 2>/dev/null && pwd -P || true)
+    if [ "$ucl_lib_real" != "$root_lib_real" ]; then
+      rm -rf "$dest/ucl/library"
+      case "$(uname -s)" in
+        MINGW* | MSYS* | CYGWIN*) # a junction: no admin rights or Developer Mode needed
+          MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" cmd /c mklink /J "$(cygpath -w "$dest/ucl/library")" "$(cygpath -w "$root/library")" >/dev/null ;;
+        *) ln -s "$root/library" "$dest/ucl/library" ;;
+      esac
+    fi
   fi
 fi
 

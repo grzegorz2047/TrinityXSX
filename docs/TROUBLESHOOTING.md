@@ -163,6 +163,6 @@ If you have Python 3.12 or newer, this does all of step 2 and makes the zip for 
 python tools/collect_ps5_logs.py <PS5-IP> --port 2121
 ```
 
-It collects only logs and `xcl.toml` settings (no game files or saves) into `trinityxsx-logs-*.zip`.
+It collects only logs and `ucl.toml` settings (no game files or saves) into `trinityxsx-logs-*.zip`.
 
 </details>

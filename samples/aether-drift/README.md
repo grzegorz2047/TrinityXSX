@@ -32,4 +32,4 @@ An original, MIT-licensed, open-source **1080p 60 FPS 3D anti-gravity racing gam
    ```bash
    cargo build --release
    ```
-Requires TrinityXSX with XCL patch `0022` (PC-pipeline root CBV & SRV descriptor-table replay).
+Requires TrinityXSX with UCL patch `0022` (PC-pipeline root CBV & SRV descriptor-table replay).

@@ -32,10 +32,10 @@ Step-by-step instructions to install **TrinityXSX (`PPSA83601`)**, add your own 
 4. Launch **TrinityXSX** once — it automatically prepares `/data/homebrew/PPSA83601/` and `game_paths.txt`.
 
 ### Updating later
-- **Full update** (new `pw_runner.bin`, `win32u.prx`, Wine Mono, etc.): close TrinityXSX to PS5 Home and replace `/mnt/ext1/PPSA83601.ffpkg` (or update via ProsperoStore). Games, saves, settings, and `xcl.toml` are preserved.
-- **Fast library-only update:** download `xcl-library-vX.Y.Z.exe` from Releases and copy it over FTP to:
+- **Full update** (new `pw_runner.bin`, `win32u.prx`, Wine Mono, etc.): close TrinityXSX to PS5 Home and replace `/mnt/ext1/PPSA83601.ffpkg` (or update via ProsperoStore). Games, saves, settings, and `ucl.toml` are preserved.
+- **Fast library-only update:** download `ucl-library-vX.Y.Z.exe` from Releases and copy it over FTP to:
   ```text
-  /data/homebrew/PPSA83601/prefix/drive_c/XCL/xcl-library.exe
+  /data/homebrew/PPSA83601/prefix/drive_c/UCL/ucl-library.exe
   ```
 
 ---
@@ -99,9 +99,9 @@ You do not have to keep games inside `xboxseries/` — you can add any existing 
 | --- | --- |
 | **D-pad / Left Stick** | Select game |
 | **Cross (X)** | Launch selected game |
-| **R1** | Game settings (`xcl.toml` for XSX; **Executable**, **PC Controls**, and shader cache for PC/GOG) |
+| **R1** | Game settings (`ucl.toml` for XSX; **Executable**, **PC Controls**, and shader cache for PC/GOG) |
 | **Square (□)** | Manage game folders |
-| **L1** | Phone/PC Web Companion & QR (logs, `.zip` save backup/restore, presets, `xcl.toml`) |
+| **L1** | Phone/PC Web Companion & QR (logs, `.zip` save backup/restore, presets, `ucl.toml`) |
 | **OPTIONS** | App Settings (GOG installer, language EN/PL/PT/ES, offline profile, Frame Generation 2x/3x/4x, FPS counter, PC keyboard & mouse) |
 | **L2** | Toggle favorite |
 | **R2 / Left / Right** | Cycle sort mode (A–Z / Recent / Favorites) |
@@ -135,13 +135,13 @@ In **`OPTIONS -> PC keyboard & mouse`** choose:
 For almost all games **no manual config editing is required**:
 - **Scan folders:** `/data/homebrew/PPSA83601/game_paths.txt` (editable via **□**).
 - **UI & per-game PC overrides** (language, profiles, favorites, selected `.exe`, PC input mode): `/data/homebrew/PPSA83601/ui_settings.toml`.
-- **Per-game Xbox Series `xcl.toml`:** auto-generated on first launch at:
+- **Per-game Xbox Series `ucl.toml`:** auto-generated on first launch at:
   ```text
-  /data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/XCL/<IdentityName>/xcl.toml
+  /data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/UCL/<IdentityName>/ucl.toml
   ```
-  Existing `xcl.toml` files are never overwritten. See [configs/game.example.xcl.toml](../configs/game.example.xcl.toml).
+  Existing `ucl.toml` files are never overwritten. See [configs/game.example.ucl.toml](../configs/game.example.ucl.toml).
 - **Saves:**
-  - Xbox Series (`XCL`): `/data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/XCL/<IdentityName>/pls/` (1-click `.zip` backup/restore in **Web Companion `L1`**).
+  - Xbox Series (`UCL`): `/data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/UCL/<IdentityName>/pls/` (1-click `.zip` backup/restore in **Web Companion `L1`**).
   - PC / GOG: standard Wine prefix folders under `/data/homebrew/PPSA83601/prefix/drive_c/users/prospero/` (`Documents`, `AppData`, `Saved Games`).
 
 ---
@@ -165,5 +165,5 @@ For almost all games **no manual config editing is required**:
    ```sh
    python tools/collect_ps5_logs.py <PS5-IP>
    ```
-   Packs only logs (`startup.log`, `session-*.log`, `xcl.log`, `report.json`) and `xcl.toml` into `trinityxsx-logs-*.zip` (no game files or saves). You can also download a diagnostic dump from **Web Companion (`L1`)**.
+   Packs only logs (`startup.log`, `session-*.log`, `ucl.log`, `report.json`) and `ucl.toml` into `trinityxsx-logs-*.zip` (no game files or saves). You can also download a diagnostic dump from **Web Companion (`L1`)**.
 2. Open a **[Game compatibility report](https://github.com/grzegorz2047/TrinityXSX/issues/new?template=game_compatibility.yml)** on GitHub and attach the ZIP.

@@ -639,7 +639,7 @@ pub const NAMED_PRESETS: &[CompatPreset] = &[
 ];
 
 /// The game compatibility database, `library/compat.toml`, built into the library. It gives each
-/// known title a status and the `xcl.toml` keys it needs on top of the PS5 defaults;
+/// known title a status and the `ucl.toml` keys it needs on top of the PS5 defaults;
 /// `docs/COMPATIBILITY.md` is generated from the same file (`tools/compat.py`).
 pub mod compat {
     use std::sync::OnceLock;
@@ -681,9 +681,9 @@ pub mod compat {
         pub release: String,
         pub notes: String,
         pub reports: Vec<u32>,
-        /// `xcl.toml` keys applied on top of the PS5 defaults
+        /// `ucl.toml` keys applied on top of the PS5 defaults
         #[serde(default)]
-        pub xcl: toml::Table,
+        pub ucl: toml::Table,
         /// "<name> — <status> (<release>)", made when the database is read
         #[serde(skip)]
         pub label: String,
@@ -720,15 +720,15 @@ pub mod compat {
         })
     }
 
-    /// `config` with the entry's `xcl.toml` keys set.
+    /// `config` with the entry's `ucl.toml` keys set.
     pub fn apply(entry: &Entry, config: &Config) -> Result<Config, String> {
-        if entry.xcl.is_empty() {
+        if entry.ucl.is_empty() {
             return Ok(config.clone());
         }
         let mut table = toml::Table::try_from(config).map_err(|e| e.to_string())?;
-        for (key, value) in &entry.xcl {
+        for (key, value) in &entry.ucl {
             if !table.contains_key(key) {
-                return Err(format!("{}: {key} is not an xcl.toml key", entry.name));
+                return Err(format!("{}: {key} is not an ucl.toml key", entry.name));
             }
             table.insert(key.clone(), value.clone());
         }
@@ -738,7 +738,7 @@ pub mod compat {
 
 /// Benchmark queue: `<storage root>/bench/request.toml`, written by `tools/ps5_bench.py`
 /// (docs/PERFORMANCE.md), lists titles to measure. Each library start takes the next one, runs it
-/// with XCL's benchmark mode (`XCL_BENCH_*`) and asks `launcher.c` to start the library again
+/// with UCL's benchmark mode (`UCL_BENCH_*`) and asks `launcher.c` to start the library again
 /// afterwards, until the queue is empty. Results go to `bench/results/<run>/<identity>.json`;
 /// `queue.json` there says which title runs and when the run is done.
 pub mod bench {
@@ -797,7 +797,7 @@ pub mod bench {
         (1..=64).contains(&name.len())
             && name.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
             && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            && !name.starts_with("XCL_BENCH")
+            && !name.starts_with("UCL_BENCH")
             && !value.contains(['\0', '\n', '\r'])
     }
 
@@ -886,10 +886,10 @@ pub mod bench {
         let _ = write_atomic(&queue_path, &serde_json::to_string_pretty(&queue).unwrap_or_default());
         let out = results.join(format!("{}.json", title.identity));
         let mut env = vec![
-            ("XCL_BENCH_SECONDS".to_owned(), request.seconds.to_string()),
-            ("XCL_BENCH_WARMUP".to_owned(), request.warmup.to_string()),
-            ("XCL_BENCH_OUT".to_owned(), out.to_string_lossy().into_owned()),
-            ("XCL_BENCH_ID".to_owned(), title.identity.clone()),
+            ("UCL_BENCH_SECONDS".to_owned(), request.seconds.to_string()),
+            ("UCL_BENCH_WARMUP".to_owned(), request.warmup.to_string()),
+            ("UCL_BENCH_OUT".to_owned(), out.to_string_lossy().into_owned()),
+            ("UCL_BENCH_ID".to_owned(), title.identity.clone()),
         ];
         env.extend(title.env);
         Some(Job { identity: title.identity, env, out })
@@ -982,20 +982,20 @@ pub fn apply_named_preset(game: &Game, current: &Config, preset_id: &str) -> Con
     cfg
 }
 
-/// Whether the compatibility database has `xcl.toml` settings for this game.
+/// Whether the compatibility database has `ucl.toml` settings for this game.
 pub fn has_tested_preset(title_id: &str, identity: &str) -> bool {
-    compat::lookup(title_id, identity).is_some_and(|e| !e.xcl.is_empty())
+    compat::lookup(title_id, identity).is_some_and(|e| !e.ucl.is_empty())
 }
 
 pub fn config_path_for_title(title: &str) -> PathBuf {
-    launcher::data_root().join(title).join("xcl.toml")
+    launcher::data_root().join(title).join("ucl.toml")
 }
 
 pub fn saves_dir_for_title(title: &str) -> PathBuf {
     launcher::data_root().join(title).join("pls")
 }
 
-/// Load a title's `xcl.toml` if present, otherwise return its recommended preset/default.
+/// Load a title's `ucl.toml` if present, otherwise return its recommended preset/default.
 /// Returns `(config, exists_on_disk)`.
 pub fn load_game_config(game: &Game) -> (Config, bool) {
     let path = config_path_for_title(&game.identity);
@@ -1007,7 +1007,7 @@ pub fn load_game_config(game: &Game) -> (Config, bool) {
     (default_config_for_title(&game.title_id, &game.identity), false)
 }
 
-/// Save a title's `xcl.toml` atomically.
+/// Save a title's `ucl.toml` atomically.
 pub fn save_game_config(game: &Game, config: &Config) -> io::Result<()> {
     let path = config_path_for_title(&game.identity);
     if let Some(parent) = path.parent() {
@@ -1035,7 +1035,7 @@ pub fn save_game_config(game: &Game, config: &Config) -> io::Result<()> {
     Ok(())
 }
 
-/// Reset a title's `xcl.toml` back to its recommended PS5 preset.
+/// Reset a title's `ucl.toml` back to its recommended PS5 preset.
 pub fn reset_game_config(game: &Game) -> io::Result<Config> {
     let preset = default_config(&game.identity);
     save_game_config(game, &preset)?;
@@ -1091,7 +1091,7 @@ pub fn prepare(game: &Game) -> Result<(), String> {
 
 pub fn prepare_with_profile(game: &Game, profile: &Profile) -> Result<(), String> {
     // Standard 32-bit and 64-bit Windows PC/GOG games hand off directly to prospero-win
-    // (`wine-wow64` pe32/pe64) and do not require an Xbox 64-bit PE or `xcl.toml`.
+    // (`wine-wow64` pe32/pe64) and do not require an Xbox 64-bit PE or `ucl.toml`.
     if matches!(crate::library_gog::detect_pe_kind(&game.executable), crate::library_gog::PeLaunchKind::PcNative { .. })
     {
         if !game.executable.is_file() {
@@ -1104,7 +1104,7 @@ pub fn prepare_with_profile(game: &Game, profile: &Profile) -> Result<(), String
         return Err("the selected executable is not a valid 64-bit Windows PE program".into());
     }
     let dir = launcher::data_root().join(title);
-    let cfg_path = dir.join("xcl.toml");
+    let cfg_path = dir.join("ucl.toml");
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if cfg_path.is_file() {
         if let Ok(text) = fs::read_to_string(&cfg_path) {
@@ -1411,7 +1411,7 @@ pub fn clear_startup_problem(root: &Path) -> bool {
     fs::remove_file(root.join(STARTUP_PROBLEM_FILE)).is_ok()
 }
 
-/// Request a clean TrinityXSX relaunch from `launcher.c` when `xcl-library.exe` exits.
+/// Request a clean TrinityXSX relaunch from `launcher.c` when `ucl-library.exe` exits.
 pub fn request_app_restart() -> io::Result<()> {
     let root = storage_root_dir();
     fs::create_dir_all(&root)?;
@@ -1523,7 +1523,7 @@ pub fn check_install_space(dest_parent: &Path, archive_bytes: u64) -> Result<(),
 }
 
 /// Parse an unpacked game folder that already contains `MicrosoftGame.config` (at root or `app/`)
-/// and, when it is an Xbox Series title, create its recommended initial `xcl.toml` if missing.
+/// and, when it is an Xbox Series title, create its recommended initial `ucl.toml` if missing.
 /// Returns `Ok((display_name, identity, is_xbox_series))`.
 pub fn ensure_game_config_for_dir(game_dir: &Path) -> Result<(String, String, bool), String> {
     let manifest_dir = if has_manifest(game_dir) {
@@ -1642,7 +1642,7 @@ pub fn extract_recent_log_error(log_path: &Path) -> String {
     String::new()
 }
 
-/// Look up the most recent error line from an Xbox title's `xcl.log`.
+/// Look up the most recent error line from an Xbox title's `ucl.log`.
 pub fn latest_title_log_error(identity: &str) -> String {
     if identity.trim().is_empty() {
         return String::new();
@@ -1650,7 +1650,7 @@ pub fn latest_title_log_error(identity: &str) -> String {
     let Some(title_dir) = config_path_for_title(identity).parent().map(Path::to_path_buf) else {
         return String::new();
     };
-    extract_recent_log_error(&title_dir.join("logs").join("xcl.log"))
+    extract_recent_log_error(&title_dir.join("logs").join("ucl.log"))
 }
 
 fn parse_kv_map(text: &str) -> Vec<(String, String)> {
@@ -1736,10 +1736,10 @@ fn vkd3d_cache_dir() -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
-/// The shader cache folders. All of them are shared by every title: XCL's translated shaders and
+/// The shader cache folders. All of them are shared by every title: UCL's translated shaders and
 /// DXIL (`dxc::cache_dir`), vkd3d-proton's pipeline cache, and on the PS5 RADV's disk cache, which
 /// the runner points at `<storage root>/cache/radv` (`MESA_SHADER_CACHE_DIR`). There is no per-title
-/// part to count or clear. (`data_root/<title>/cache` holds XCL's TLS loader DLLs, not shaders.)
+/// part to count or clear. (`data_root/<title>/cache` holds UCL's TLS loader DLLs, not shaders.)
 fn shader_cache_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_unique = |p: PathBuf| {
@@ -1765,9 +1765,9 @@ fn shader_cache_dirs() -> Vec<PathBuf> {
 }
 
 /// The library profile's vkd3d-proton cache folder (`configs/trinityxsx-library.profile`).
-const LIBRARY_VKD3D_CACHE: &str = "C:\\XCL\\cache\\trinityxsx-library";
+const LIBRARY_VKD3D_CACHE: &str = "C:\\UCL\\cache\\trinityxsx-library";
 /// The vkd3d-proton cache folder of PC games handed off to prospero-win (`library_gog.rs`).
-const PC_GAME_VKD3D_CACHE: &str = "C:\\XCL\\cache\\pc-game";
+const PC_GAME_VKD3D_CACHE: &str = "C:\\UCL\\cache\\pc-game";
 
 /// Create the vkd3d-proton cache folders. vkd3d-proton writes its cache into
 /// `VKD3D_SHADER_CACHE_PATH` but never creates that folder: when it is missing, opening the cache
@@ -1776,8 +1776,8 @@ const PC_GAME_VKD3D_CACHE: &str = "C:\\XCL\\cache\\pc-game";
 pub fn ensure_shader_cache_dirs() -> Vec<PathBuf> {
     let mut wanted: Vec<PathBuf> = vkd3d_cache_dir().into_iter().collect();
     // The PC-game handoff runs in another process with its own profile; create its folder too,
-    // but only inside the PS5 runtime's C:\XCL (not on a development PC).
-    if Path::new("C:\\XCL").is_dir() {
+    // but only inside the PS5 runtime's C:\UCL (not on a development PC).
+    if Path::new("C:\\UCL").is_dir() {
         wanted.push(PathBuf::from(PC_GAME_VKD3D_CACHE));
     }
     create_missing_dirs(&wanted)
@@ -1859,7 +1859,7 @@ pub fn shader_cache_summary() -> (usize, u64) {
     (files, bytes)
 }
 
-/// Remove the cached shaders of every title without touching saves, profiles, or `xcl.toml`.
+/// Remove the cached shaders of every title without touching saves, profiles, or `ucl.toml`.
 pub fn clear_shader_cache() -> (usize, u64) {
     let mut removed = 0usize;
     let mut freed = 0u64;
@@ -2312,7 +2312,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("xcl-library-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ucl-library-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -2355,7 +2355,7 @@ mod tests {
 
     #[test]
     fn existing_configuration_is_preserved() {
-        let path = std::env::temp_dir().join(format!("xcl-library-{}.toml", std::process::id()));
+        let path = std::env::temp_dir().join(format!("ucl-library-{}.toml", std::process::id()));
         fs::write(&path, "network = true\n").unwrap();
         write_initial_config(&path, &default_config("Microsoft.MinecraftBeta")).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "network = true\n");
@@ -2367,7 +2367,7 @@ mod tests {
         assert_eq!(normalize_path("  /mnt/ext1/xboxseries/  ").as_deref(), Some("/mnt/ext1/xboxseries"));
         assert_eq!(normalize_path("Z:\\mnt\\usb0\\xboxseries\\").as_deref(), Some("/mnt/usb0/xboxseries"));
         assert_eq!(normalize_path("z:/data/games/../xboxseries").as_deref(), Some("/data/xboxseries"));
-        assert_eq!(normalize_path("c:/XCL/games/").as_deref(), Some("C:\\XCL\\games"));
+        assert_eq!(normalize_path("c:/UCL/games/").as_deref(), Some("C:\\UCL\\games"));
         assert_eq!(normalize_path("/"), None);
         assert_eq!(normalize_path("Z:\\"), None);
         assert_eq!(normalize_path("C:\\"), None);
@@ -2378,13 +2378,13 @@ mod tests {
     fn converts_stored_paths_to_wine_fs_and_navigates_parents() {
         assert_eq!(to_fs_path("/mnt/ext1/xboxseries"), PathBuf::from("Z:\\mnt\\ext1\\xboxseries"));
         assert_eq!(to_fs_path("/"), PathBuf::from("Z:\\"));
-        assert_eq!(to_fs_path("C:\\XCL\\games"), PathBuf::from("C:\\XCL\\games"));
+        assert_eq!(to_fs_path("C:\\UCL\\games"), PathBuf::from("C:\\UCL\\games"));
 
         assert_eq!(browser_parent("/mnt/ext1/xboxseries").as_deref(), Some("/mnt/ext1"));
         assert_eq!(browser_parent("/mnt").as_deref(), Some("/"));
         assert_eq!(browser_parent("/"), None);
-        assert_eq!(browser_parent("C:\\XCL\\games").as_deref(), Some("C:\\XCL"));
-        assert_eq!(browser_parent("C:\\XCL").as_deref(), Some("C:\\"));
+        assert_eq!(browser_parent("C:\\UCL\\games").as_deref(), Some("C:\\UCL"));
+        assert_eq!(browser_parent("C:\\UCL").as_deref(), Some("C:\\"));
         assert_eq!(browser_parent("C:\\"), None);
     }
 
@@ -2394,16 +2394,16 @@ mod tests {
         let file = dir.join("game_paths.txt");
         assert!(read_paths(&file).is_none());
 
-        let paths = vec!["/mnt/ext1/xboxseries".to_owned(), "C:\\XCL\\games".to_owned()];
+        let paths = vec!["/mnt/ext1/xboxseries".to_owned(), "C:\\UCL\\games".to_owned()];
         write_paths(&file, &paths).unwrap();
         assert_eq!(read_paths(&file).unwrap(), paths);
 
         fs::write(
             &file,
-            "# comment\nZ:\\mnt\\ext1\\xboxseries\\\n/mnt/ext1/xboxseries\nc:/xcl/games\nC:\\XCL\\games\n",
+            "# comment\nZ:\\mnt\\ext1\\xboxseries\\\n/mnt/ext1/xboxseries\nc:/ucl/games\nC:\\UCL\\games\n",
         )
         .unwrap();
-        assert_eq!(read_paths(&file).unwrap(), vec!["/mnt/ext1/xboxseries", "C:\\xcl\\games"]);
+        assert_eq!(read_paths(&file).unwrap(), vec!["/mnt/ext1/xboxseries", "C:\\ucl\\games"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2559,9 +2559,9 @@ mod tests {
         "[application]\n",
         "id = trinityxsx-library\n",
         "name = TrinityXSX\n",
-        "executable = C:\\XCL\\xcl-library.exe\n",
-        "working_directory = C:\\XCL\n",
-        "arguments = library C:\\XCL\\games\n",
+        "executable = C:\\UCL\\ucl-library.exe\n",
+        "working_directory = C:\\UCL\n",
+        "arguments = library C:\\UCL\\games\n",
         "dll_overrides = d3d12,d3d12core,dxgi,d3d11=n\n",
         "prefix = default\n",
         "runtime = wine-wow64\n",
@@ -2576,10 +2576,10 @@ mod tests {
         "\n",
         "[debug]\n",
         "winedebug = err+all\n",
-        "env = VKD3D_SHADER_CACHE_PATH=C:/XCL/cache/trinityxsx-library\n",
+        "env = VKD3D_SHADER_CACHE_PATH=C:/UCL/cache/trinityxsx-library\n",
         "env = VKD3D_DEBUG=warn\n",
-        "env = VKD3D_LOG_FILE=C:/XCL/vkd3d-trinityxsx-library.log\n",
-        "env = DXVK_LOG_PATH=C:/XCL\n",
+        "env = VKD3D_LOG_FILE=C:/UCL/vkd3d-trinityxsx-library.log\n",
+        "env = DXVK_LOG_PATH=C:/UCL\n",
     );
 
     #[test]
@@ -2930,7 +2930,7 @@ mod tests {
     #[test]
     fn extract_recent_log_error_picks_last_error_line_from_tail() {
         let dir = temp_dir("log-err");
-        let log = dir.join("xcl.log");
+        let log = dir.join("ucl.log");
         fs::write(
             &log,
             "INFO boot ok\nERROR first warning\nINFO frame 1\nFATAL Vulkan device lost (VK_ERROR_DEVICE_LOST)\nINFO shutting down\n",
@@ -3002,7 +3002,7 @@ mod tests {
     }
 
     #[test]
-    fn compat_database_is_valid_and_its_presets_are_real_xcl_toml_keys() {
+    fn compat_database_is_valid_and_its_presets_are_real_ucl_toml_keys() {
         let titles = compat::parse(compat::SOURCE).expect("library/compat.toml");
         assert!(!titles.is_empty());
         assert_eq!(compat::all().len(), titles.len());
@@ -3016,9 +3016,9 @@ mod tests {
     }
 
     #[test]
-    fn compat_tool_only_accepts_keys_that_xcl_toml_has() {
+    fn compat_tool_only_accepts_keys_that_ucl_toml_has() {
         // tools/compat.py takes these keys from issue reports and drops values equal to the PS5
-        // default: each must be an xcl.toml key of that type, with that default
+        // default: each must be an ucl.toml key of that type, with that default
         let defaults = toml::Table::try_from(default_config_for_title("", "")).unwrap();
         let mut count = 0;
         for line in include_str!("compat_keys.txt").lines() {
@@ -3029,14 +3029,14 @@ mod tests {
             let mut parts = line.splitn(3, ' ');
             let (key, kind, default) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
             let value =
-                defaults.get(key).unwrap_or_else(|| panic!("compat_keys.txt allows {key}, not an xcl.toml key"));
+                defaults.get(key).unwrap_or_else(|| panic!("compat_keys.txt allows {key}, not an ucl.toml key"));
             let ok = match kind {
                 "str" => value.is_str(),
                 "u32" | "u64" => value.is_integer(),
                 "bool" => value.is_bool(),
                 other => panic!("compat_keys.txt: unknown type {other}"),
             };
-            assert!(ok, "compat_keys.txt: {key} is not {kind} in xcl.toml");
+            assert!(ok, "compat_keys.txt: {key} is not {kind} in ucl.toml");
             let listed: toml::Table = toml::from_str(&format!("v = {default}")).unwrap();
             assert_eq!(&listed["v"], value, "compat_keys.txt: the PS5 default of {key}");
             count += 1;
@@ -3058,8 +3058,8 @@ mod tests {
         assert!(has_tested_preset("", "microsoft.minecraftbeta"));
         assert!(lookup_tested_preset_label("639AA8DD", "").unwrap().starts_with("Minecraft Preview"));
         // known, but with nothing to set
-        assert!(lookup_tested_preset_label("", "XCL.TestTitle").is_some());
-        assert!(!has_tested_preset("", "XCL.TestTitle"));
+        assert!(lookup_tested_preset_label("", "UCL.TestTitle").is_some());
+        assert!(!has_tested_preset("", "UCL.TestTitle"));
         // unknown: the PS5 defaults only
         let other = default_config_for_title("0BADF00D", "Publisher.Unknown");
         assert_eq!(
@@ -3071,7 +3071,7 @@ mod tests {
 
     #[test]
     fn compat_rejects_presets_with_unknown_keys_or_wrong_types() {
-        let bad_key = "[[title]]\ntitle_id = \"\"\nidentity = \"A.B\"\nname = \"A\"\nversions = []\nstatus = \"menus\"\nrelease = \"v1.0.0\"\nnotes = \"\"\nreports = []\n[title.xcl]\nexe_typo = 1\n";
+        let bad_key = "[[title]]\ntitle_id = \"\"\nidentity = \"A.B\"\nname = \"A\"\nversions = []\nstatus = \"menus\"\nrelease = \"v1.0.0\"\nnotes = \"\"\nreports = []\n[title.ucl]\nexe_typo = 1\n";
         let t = compat::parse(bad_key).unwrap();
         assert!(compat::apply(&t[0], &Config::default()).is_err());
         let bad_type = bad_key.replace("exe_typo = 1", "pls_mb = \"lots\"");
@@ -3097,9 +3097,9 @@ mod tests {
         assert_eq!(a.identity, "A.Game");
         assert_eq!(a.out, results.join("A.Game.json"));
         let env: std::collections::HashMap<_, _> = a.env.iter().cloned().collect();
-        assert_eq!(env["XCL_BENCH_SECONDS"], "30");
-        assert_eq!(env["XCL_BENCH_WARMUP"], "5");
-        assert_eq!(env["XCL_BENCH_ID"], "A.Game");
+        assert_eq!(env["UCL_BENCH_SECONDS"], "30");
+        assert_eq!(env["UCL_BENCH_WARMUP"], "5");
+        assert_eq!(env["UCL_BENCH_ID"], "A.Game");
         assert_eq!(env["AETHER_AUTO_DEMO"], "1");
         // A is off the queue before it runs
         assert!(!fs::read_to_string(dir.join("request.toml")).unwrap().contains("A.Game"));
@@ -3128,7 +3128,7 @@ mod tests {
             good.replace("20261126-120000", "../../x"),
             good.replace("A.Game", "../evil"),
             good.replace("seconds = 30", "seconds = 99999"),
-            format!("{good}env = {{ XCL_BENCH_SECONDS = \"1\" }}\n"),
+            format!("{good}env = {{ UCL_BENCH_SECONDS = \"1\" }}\n"),
             format!("{good}env = {{ lower = \"1\" }}\n"),
             format!("{good}unknown = 1\n"),
         ] {

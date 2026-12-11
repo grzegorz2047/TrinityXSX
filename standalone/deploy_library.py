@@ -12,7 +12,7 @@ from uuid import uuid4
 from .stage import LIBRARY_EXE, LIBRARY_PROFILE, ROOT, read_library_executable
 
 PROFILES = "/data/prospero-win/profiles"
-EXE = f"/data/prospero-win/prefix/drive_c/XCL/{LIBRARY_EXE}"
+EXE = f"/data/prospero-win/prefix/drive_c/UCL/{LIBRARY_EXE}"
 
 
 def read(ftp: FTP, path: str) -> bytes:
@@ -58,7 +58,7 @@ def deploy(host: str, port: int, binary: Path, replace: bool) -> None:
                 raise ValueError("The installed TrinityXSX profile differs from this version")
             backup = ROOT / "ps5-logs/minecraft" / f"library-update-{datetime.now():%Y%m%d-%H%M%S}-{stamp}"
             backup.mkdir(parents=True, exist_ok=False)
-            (backup / "xcl-library.previous.exe").write_bytes(read(ftp, EXE))
+            (backup / "ucl-library.previous.exe").write_bytes(read(ftp, EXE))
             pending = f"{EXE}.pending-{stamp}"
             previous = f"{EXE}.previous-{stamp}"
             verified_upload(ftp, pending, code)

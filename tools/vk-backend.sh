@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Put vkd3d-proton (d3d12.dll, d3d12core.dll) and DXVK (dxgi.dll, d3d11.dll) next to every XCL
-# test binary and xcl.exe, so `cargo test` runs on Vulkan; `off` removes them again.
+# Put vkd3d-proton (d3d12.dll, d3d12core.dll) and DXVK (dxgi.dll, d3d11.dll) next to every UCL
+# test binary and ucl.exe, so `cargo test` runs on Vulkan; `off` removes them again.
 #   tools/vk-backend.sh on [dbg|ndebug]   (default dbg: symbols for gdb/addr2line)
 #   tools/vk-backend.sh off
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/pins.env"
-target=$root/xcl/target/debug
+target=$root/ucl/target/debug
 mode=${1:-}
 flavour=${2:-dbg}
 dirs() { echo "$target"; find "$target/build" -maxdepth 3 -type d -name out 2>/dev/null; }

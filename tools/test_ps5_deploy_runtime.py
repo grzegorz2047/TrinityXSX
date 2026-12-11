@@ -56,8 +56,8 @@ class DeployRuntimeTests(unittest.TestCase):
     def test_standalone_deploy_swaps_and_archives_pdb(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            exe = root / "xcl.exe"
-            pdb = root / "xcl.pdb"
+            exe = root / "ucl.exe"
+            pdb = root / "ucl.pdb"
             exe.write_bytes(FAKE_PE_NEW)
             pdb.write_bytes(b"Microsoft C/C++ MSF 7.00\r\n")
             backup = root / "deploy-1"
@@ -75,15 +75,15 @@ class DeployRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(fs[dr.STANDALONE_REMOTE], FAKE_PE_NEW)
             self.assertEqual(fs[meta["previous"]], FAKE_PE_OLD)
-            self.assertEqual((backup / "xcl-library.previous.exe").read_bytes(), FAKE_PE_OLD)
-            self.assertEqual((backup / "xcl.exe").read_bytes(), FAKE_PE_NEW)
-            self.assertEqual((backup / "xcl.pdb").read_bytes(), b"Microsoft C/C++ MSF 7.00\r\n")
+            self.assertEqual((backup / "ucl-library.previous.exe").read_bytes(), FAKE_PE_OLD)
+            self.assertEqual((backup / "ucl.exe").read_bytes(), FAKE_PE_NEW)
+            self.assertEqual((backup / "ucl.pdb").read_bytes(), b"Microsoft C/C++ MSF 7.00\r\n")
             self.assertTrue((backup / "deployment.txt").is_file())
 
     def test_standalone_refuses_when_web_companion_open(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            exe = root / "xcl.exe"
+            exe = root / "ucl.exe"
             exe.write_bytes(FAKE_PE_NEW)
             fs = {dr.STANDALONE_REMOTE: FAKE_PE_OLD}
 
@@ -103,7 +103,7 @@ class DeployRuntimeTests(unittest.TestCase):
     def test_checksum_mismatch_leaves_original_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            exe = root / "xcl.exe"
+            exe = root / "ucl.exe"
             exe.write_bytes(FAKE_PE_NEW)
             fs = {dr.STANDALONE_REMOTE: FAKE_PE_OLD}
 
@@ -123,7 +123,7 @@ class DeployRuntimeTests(unittest.TestCase):
     def test_rename_failure_rolls_back_original(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            exe = root / "xcl.exe"
+            exe = root / "ucl.exe"
             exe.write_bytes(FAKE_PE_NEW)
             fs = {dr.STANDALONE_REMOTE: FAKE_PE_OLD}
 
@@ -151,7 +151,7 @@ class DeployRuntimeTests(unittest.TestCase):
     def test_standalone_rejects_pe_without_library_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            no_lib = root / "xcl.exe"
+            no_lib = root / "ucl.exe"
             no_lib.write_bytes(FAKE_PE_NO_LIB)
             with self.assertRaises(ValueError):
                 dr.deploy(
@@ -167,14 +167,14 @@ class DeployRuntimeTests(unittest.TestCase):
     def test_default_binary_prefers_local_worktree_in_standalone(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            xcl_dir = root / ".work/rebase-xcl"
-            built = xcl_dir / "target/release/xcl.exe"
+            ucl_dir = root / ".work/rebase-ucl"
+            built = ucl_dir / "target/release/ucl.exe"
             built.parent.mkdir(parents=True)
             built.write_bytes(FAKE_PE_NEW)
-            self.assertEqual(dr.default_binary(root, standalone=True, xcl_dir=xcl_dir), built)
+            self.assertEqual(dr.default_binary(root, standalone=True, ucl_dir=ucl_dir), built)
             self.assertEqual(
-                dr.default_binary(root, standalone=False, xcl_dir=xcl_dir),
-                root / "dist/prospero-win/prefix/drive_c/XCL/xcl.exe",
+                dr.default_binary(root, standalone=False, ucl_dir=ucl_dir),
+                root / "dist/prospero-win/prefix/drive_c/UCL/ucl.exe",
             )
 
 

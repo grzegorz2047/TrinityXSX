@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    PS5 Live Debugger & Hot-Deploy CLI dla XCL / prospero-win (<PS5-IP>:2121).
+    PS5 Live Debugger & Hot-Deploy CLI dla UCL / prospero-win (<PS5-IP>:2121).
 .EXAMPLE
     .\ps5_debug.ps1 -Action Logs -OutTag run8
     .\ps5_debug.ps1 -Action Tail
@@ -22,10 +22,10 @@ param(
 $ErrorActionPreference = "Stop"
 $baseUrl = "ftp://${Ps5Host}:${FtpPort}"
 $proposal = $TrinityRoot
-$xclLogRemote = "$baseUrl/data/prospero-win/prefix/drive_c/users/prospero/AppData/Local/XCL/Microsoft.MinecraftBeta/logs/xcl.log"
-$xclTomlRemote = "$baseUrl/data/prospero-win/prefix/drive_c/users/prospero/AppData/Local/XCL/Microsoft.MinecraftBeta/xcl.toml"
-$xclExeRemote = "$baseUrl/data/prospero-win/prefix/drive_c/XCL/xcl.exe"
-$worldsRemote = "$baseUrl/data/prospero-win/prefix/drive_c/users/prospero/AppData/Local/XCL/Microsoft.MinecraftBeta/pls/Users/2533274790395905/games/com.mojang/minecraftWorlds/"
+$uclLogRemote = "$baseUrl/data/prospero-win/prefix/drive_c/users/prospero/AppData/Local/UCL/Microsoft.MinecraftBeta/logs/ucl.log"
+$uclTomlRemote = "$baseUrl/data/prospero-win/prefix/drive_c/users/prospero/AppData/Local/UCL/Microsoft.MinecraftBeta/ucl.toml"
+$uclExeRemote = "$baseUrl/data/prospero-win/prefix/drive_c/UCL/ucl.exe"
+$worldsRemote = "$baseUrl/data/prospero-win/prefix/drive_c/users/prospero/AppData/Local/UCL/Microsoft.MinecraftBeta/pls/Users/2533274790395905/games/com.mojang/minecraftWorlds/"
 $photoRemote = "$baseUrl/user/av_contents/photo/NPXS40087/PPSA99995/"
 
 function Invoke-Curl([string[]]$CurlArgs) {
@@ -37,8 +37,8 @@ switch ($Action) {
     "Tail" {
         $liveDir = Join-Path $TrinityRoot "ps5-logs\minecraft\live"
         New-Item -ItemType Directory -Force -Path $liveDir | Out-Null
-        $tmp = Join-Path $liveDir "xcl.log"
-        Invoke-Curl @($xclLogRemote, "-o", $tmp)
+        $tmp = Join-Path $liveDir "ucl.log"
+        Invoke-Curl @($uclLogRemote, "-o", $tmp)
         Get-Content $tmp | Where-Object {
             $_ -match "\[SW_PROBE|\[INPUT\]|\[NET\]|\[VFS_TRACE\]|\[ASYNC\]|XUser|GameInput|XNetworking|WASAPI|XAudio2|acphal|xapu|WARN|ERROR|STUB|debug:" -and
             $_ -notmatch "unmapped console path"
@@ -47,7 +47,7 @@ switch ($Action) {
     "Logs" {
         $outDir = Join-Path $proposal "ps5-logs\minecraft\$OutTag"
         New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-        Invoke-Curl @($xclLogRemote, "-o", (Join-Path $outDir "xcl.log"))
+        Invoke-Curl @($uclLogRemote, "-o", (Join-Path $outDir "ucl.log"))
         $next = (Invoke-Curl @("$baseUrl/data/prospero-win/logs/next.txt")).Trim()
         if ($next -match '^\d+$') {
             $cur = ([int]$next + 7) % 8
@@ -84,18 +84,18 @@ switch ($Action) {
         Invoke-Curl @($worldsRemote)
     }
     "DeployConfig" {
-        Invoke-Curl @("-T", (Join-Path $proposal "configs\minecraft.xcl.toml"), $xclTomlRemote)
-        Write-Host "Deployed xcl.toml OK"
+        Invoke-Curl @("-T", (Join-Path $proposal "configs\minecraft.ucl.toml"), $uclTomlRemote)
+        Write-Host "Deployed ucl.toml OK"
     }
     "DeployExe" {
-        & python -I (Join-Path $TrinityRoot "tools\ps5_deploy_runtime.py") $Ps5Host --port $FtpPort --binary (Join-Path $TrinityRoot "dist\prospero-win\prefix\drive_c\XCL\xcl.exe")
-        if ($LASTEXITCODE -ne 0) { throw "XCL deployment failed ($LASTEXITCODE)" }
-        Write-Host "Deployed xcl.exe OK"
+        & python -I (Join-Path $TrinityRoot "tools\ps5_deploy_runtime.py") $Ps5Host --port $FtpPort --binary (Join-Path $TrinityRoot "dist\prospero-win\prefix\drive_c\UCL\ucl.exe")
+        if ($LASTEXITCODE -ne 0) { throw "UCL deployment failed ($LASTEXITCODE)" }
+        Write-Host "Deployed ucl.exe OK"
     }
     "DeployAll" {
-        & python -I (Join-Path $TrinityRoot "tools\ps5_deploy_runtime.py") $Ps5Host --port $FtpPort --binary (Join-Path $TrinityRoot "dist\prospero-win\prefix\drive_c\XCL\xcl.exe")
-        if ($LASTEXITCODE -ne 0) { throw "XCL deployment failed ($LASTEXITCODE)" }
-        Invoke-Curl @("-T", (Join-Path $proposal "configs\minecraft.xcl.toml"), $xclTomlRemote)
-        Write-Host "Deployed xcl.exe + xcl.toml OK"
+        & python -I (Join-Path $TrinityRoot "tools\ps5_deploy_runtime.py") $Ps5Host --port $FtpPort --binary (Join-Path $TrinityRoot "dist\prospero-win\prefix\drive_c\UCL\ucl.exe")
+        if ($LASTEXITCODE -ne 0) { throw "UCL deployment failed ($LASTEXITCODE)" }
+        Invoke-Curl @("-T", (Join-Path $proposal "configs\minecraft.ucl.toml"), $uclTomlRemote)
+        Write-Host "Deployed ucl.exe + ucl.toml OK"
     }
 }

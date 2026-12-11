@@ -33,10 +33,10 @@ Prosta instrukcja krok po kroku: jak zainstalować **TrinityXSX (`PPSA83601`)**,
 4. Uruchom **TrinityXSX**. Przy pierwszym starcie aplikacja sama przygotuje `/data/homebrew/PPSA83601/` i utworzy `game_paths.txt`.
 
 ### Aktualizacja
-- **Pełna aktualizacja** (gdy zmienia się `pw_runner.bin`, `win32u.prx`, `Wine Mono` itp.): zamknij TrinityXSX do menu PS5 i podmień `/mnt/ext1/PPSA83601.ffpkg` (lub zaktualizuj z ProsperoStore). Twoje gry, save'y, ustawienia i `xcl.toml` zostają zachowane.
-- **Szybka aktualizacja samej biblioteki / XCL:** pobierz `xcl-library-vX.Y.Z.exe` z Releases i podmień przez FTP:
+- **Pełna aktualizacja** (gdy zmienia się `pw_runner.bin`, `win32u.prx`, `Wine Mono` itp.): zamknij TrinityXSX do menu PS5 i podmień `/mnt/ext1/PPSA83601.ffpkg` (lub zaktualizuj z ProsperoStore). Twoje gry, save'y, ustawienia i `ucl.toml` zostają zachowane.
+- **Szybka aktualizacja samej biblioteki / UCL:** pobierz `ucl-library-vX.Y.Z.exe` z Releases i podmień przez FTP:
   ```text
-  /data/homebrew/PPSA83601/prefix/drive_c/XCL/xcl-library.exe
+  /data/homebrew/PPSA83601/prefix/drive_c/UCL/ucl-library.exe
   ```
 
 ---
@@ -101,9 +101,9 @@ Nie musisz trzymać gier w `xboxseries/` — możesz wskazać dowolny istniejąc
 | --- | --- |
 | **D-pad / Lewy analog** | Wybór gry |
 | **Krzyżyk (X)** | Uruchom zaznaczoną grę |
-| **R1** | Opcje gry (`xcl.toml` dla gier XSX; **Plik uruchomieniowy**, **Sterowanie (PC)** i cache shaderów dla gier PC/GOG) |
+| **R1** | Opcje gry (`ucl.toml` dla gier XSX; **Plik uruchomieniowy**, **Sterowanie (PC)** i cache shaderów dla gier PC/GOG) |
 | **Kwadrat (□)** | Foldery gier (dodawanie / przeglądanie dysków) |
-| **L1** | Web Companion i kod QR (logi, backup/przywracanie save'ów `.zip`, presety, `xcl.toml`) |
+| **L1** | Web Companion i kod QR (logi, backup/przywracanie save'ów `.zip`, presety, `ucl.toml`) |
 | **OPTIONS** | Ustawienia aplikacji (Instalator GOG, język EN/PL/PT/ES, profil offline, Frame Generation 2x/3x/4x, licznik FPS, klawiatura i mysz z PC) |
 | **L2** | Dodaj / usuń z ulubionych |
 | **R2 / Lewo / Prawo** | Sortowanie (A–Z / Ostatnie / Ulubione) |
@@ -138,13 +138,13 @@ W **`OPTIONS -> Klawiatura i mysz z PC`** możesz włączyć:
 W większości przypadków **nie musisz tworzyć żadnego pliku ręcznie**:
 - **Lista folderów z grami:** `/data/homebrew/PPSA83601/game_paths.txt` (edytowana z pada pod **□**).
 - **Ustawienia UI i wybory per-gra PC** (język, profile, ulubione, wybrany `.exe` i tryb sterowania PC): `/data/homebrew/PPSA83601/ui_settings.toml`.
-- **Konfiguracja gry Xbox Series (`xcl.toml`):** tworzona automatycznie przy pierwszym uruchomieniu gry w:
+- **Konfiguracja gry Xbox Series (`ucl.toml`):** tworzona automatycznie przy pierwszym uruchomieniu gry w:
   ```text
-  /data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/XCL/<IdentityName>/xcl.toml
+  /data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/UCL/<IdentityName>/ucl.toml
   ```
-  Istniejący `xcl.toml` nigdy nie jest nadpisywany. Pełny szablon znajdziesz w [configs/game.example.xcl.toml](../configs/game.example.xcl.toml).
+  Istniejący `ucl.toml` nigdy nie jest nadpisywany. Pełny szablon znajdziesz w [configs/game.example.ucl.toml](../configs/game.example.ucl.toml).
 - **Zapisy gier (save'y):**
-  - Gry Xbox Series (`XCL`): `/data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/XCL/<IdentityName>/pls/` (wygodny backup `.zip` w **Web Companion `L1`**).
+  - Gry Xbox Series (`UCL`): `/data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/UCL/<IdentityName>/pls/` (wygodny backup `.zip` w **Web Companion `L1`**).
   - Gry PC / GOG: standardowe foldery prefiksu Wine pod `/data/homebrew/PPSA83601/prefix/drive_c/users/prospero/` (`Documents`, `AppData`, `Saved Games`).
 
 ---
@@ -168,5 +168,5 @@ W większości przypadków **nie musisz tworzyć żadnego pliku ręcznie**:
    ```sh
    python tools/collect_ps5_logs.py <IP-TWOJEGO-PS5>
    ```
-   Skrypt pakuje wyłącznie logi (`startup.log`, `session-*.log`, `xcl.log`, `report.json`) i `xcl.toml` do `trinityxsx-logs-*.zip` — bez plików gier i bez save'ów. (Możesz też pobrać zrzut diagnostyczny jednym kliknięciem z **Web Companion `L1`**.)
+   Skrypt pakuje wyłącznie logi (`startup.log`, `session-*.log`, `ucl.log`, `report.json`) i `ucl.toml` do `trinityxsx-logs-*.zip` — bez plików gier i bez save'ów. (Możesz też pobrać zrzut diagnostyczny jednym kliknięciem z **Web Companion `L1`**.)
 2. Otwórz **[Game compatibility report](https://github.com/grzegorz2047/TrinityXSX/issues/new?template=game_compatibility.yml)** na GitHubie i załącz ZIP.

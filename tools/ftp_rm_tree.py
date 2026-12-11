@@ -1,9 +1,9 @@
 """Empty a folder on an FTP server (its files and subfolders; the folder itself stays).
 
 usage: python -I ftp_rm_tree.py <host> <port> <remote dir>
-e.g. the test title's XCL overlay on the PS5, which a second run would otherwise see:
+e.g. the test title's UCL overlay on the PS5, which a second run would otherwise see:
   MSYS_NO_PATHCONV=1 python -I tools/ftp_rm_tree.py <ps5> 2121 \
-      /data/prospero-win/prefix/drive_c/users/prospero/AppData/Local/XCL/XCL.TestTitle/overlay
+      /data/prospero-win/prefix/drive_c/users/prospero/AppData/Local/UCL/UCL.TestTitle/overlay
 The PS5's FTP server answers DELE with 226, which ftplib's delete() takes for an error: commands
 are sent as they are and any 2xx reply is success.
 """

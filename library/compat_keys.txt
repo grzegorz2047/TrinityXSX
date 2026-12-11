@@ -1,4 +1,4 @@
-# xcl.toml keys a compatibility entry may set in library/compat.toml ([title.xcl]): name, type
+# ucl.toml keys a compatibility entry may set in library/compat.toml ([title.ucl]): name, type
 # (str | bool | u32 | u64) and the PS5 default the library gives a game without a preset
 # (library.rs default_config_for_title). tools/compat.py takes only these keys from a report and
 # drops values equal to the default; the library's tests check names, types and defaults.

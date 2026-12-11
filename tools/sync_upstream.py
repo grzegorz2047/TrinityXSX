@@ -2,7 +2,7 @@
 """Track upstream repositories and releases listed in pins.env.
 
 Checks latest upstream commits/releases for:
-- xcl-dev/xcl (patches/xcl/*.patch)
+- grzegorz2047/ucl (patches/ucl/*.patch)
 - HansKristian-Work/vkd3d-proton + subprojects/dxil-spirv (patches/vkd3d-proton/*.patch, patches/dxil-spirv/*.patch)
 - mpereiraesaa/prospero-win (patches/prospero-win/*.patch + standalone/prospero-win-overlay/)
 - mpereiraesaa/PS5-Lapy-JB-Daemon (pinned commit)
@@ -41,7 +41,7 @@ PINS_PATH = ROOT / "pins.env"
 PROSPERO_WIN_OVERLAY_DIR = ROOT / "standalone" / "prospero-win-overlay"
 
 ALL_TARGETS = (
-    "xcl",
+    "ucl",
     "vkd3d",
     "dxvk",
     "dxc",
@@ -733,18 +733,18 @@ def main() -> int:
             return False
         return name in SENSITIVE_TARGETS
 
-    if want("xcl"):
+    if want("ucl"):
         r = check_patched_git_repo(
-            "xcl", pins["XCL_REPO"], pins["XCL_REV"], ROOT / "patches/xcl",
-            use_git_am=True, target_hint="xcl",
+            "ucl", pins["UCL_REPO"], pins["UCL_REV"], ROOT / "patches/ucl",
+            use_git_am=True, target_hint="ucl",
         )
         results.append(r)
         if r.status == "updated":
-            pin_updates["XCL_REV"] = r.new_rev
+            pin_updates["UCL_REV"] = r.new_rev
             if r.refreshed_patch_dir and r.refreshed_patches and not args.no_refresh_patches:
                 patch_refreshes.append((r.refreshed_patch_dir, r.refreshed_patches))
             else:
-                patches_to_drop.extend((ROOT / "patches/xcl" / p) for p in r.dropped_patches)
+                patches_to_drop.extend((ROOT / "patches/ucl" / p) for p in r.dropped_patches)
 
     if want("vkd3d"):
         r = check_patched_git_repo(

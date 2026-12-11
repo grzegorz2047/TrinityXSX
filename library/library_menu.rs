@@ -1,4 +1,4 @@
-//! TrinityXSX's controller-friendly library, cover preview, per-game xcl.toml editor,
+//! TrinityXSX's controller-friendly library, cover preview, per-game ucl.toml editor,
 //! folder manager, and Web Companion QR window. Everything closes cleanly before in-process launch.
 
 use std::path::PathBuf;
@@ -12,12 +12,12 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use xcl::config::Config;
-use xcl::library::{self, BrowserEntry, Catalog, UiSettings};
-use xcl::library_art::{self, DibImage, QrCode};
-use xcl::library_gog::{self, GogInstaller, InstallOptions, InstallerKind, PcInputMode, PeLaunchKind};
-use xcl::library_i18n::{count_noun, tr, Lang};
-use xcl::library_web::WebCompanion;
+use ucl::config::Config;
+use ucl::library::{self, BrowserEntry, Catalog, UiSettings};
+use ucl::library_art::{self, DibImage, QrCode};
+use ucl::library_gog::{self, GogInstaller, InstallOptions, InstallerKind, PcInputMode, PeLaunchKind};
+use ucl::library_i18n::{count_noun, tr, Lang};
+use ucl::library_web::WebCompanion;
 
 const GAME_ROWS: usize = 6;
 const PATH_ROWS: usize = 6;
@@ -48,7 +48,7 @@ const REPEAT_INTERVAL_TICKS: u8 = 4; // ~100 ms
 const AUTO_WATCH_TICKS: u16 = 200; // ~5 s at 25 ms timer
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 const LAUNCH_SPLASH_TICKS_PC: u8 = 8; // ~200 ms before seamless handoff to pw_runner's animated loading card
-const LAUNCH_SPLASH_TICKS_XBOX: u8 = 14; // ~350 ms so the Launching card is readable before in-process XCL startup
+const LAUNCH_SPLASH_TICKS_XBOX: u8 = 14; // ~350 ms so the Launching card is readable before in-process UCL startup
 const CARD_BG_RGB: (u8, u8, u8) = (24, 37, 44);
 
 type ReadPad = unsafe extern "system" fn(u32, *mut PadState) -> u32;
@@ -225,7 +225,7 @@ struct Menu {
     delete_installer_after: bool,
     zip_prompt: Option<ZipPrompt>,
     install_job: Option<InstallJob>,
-    // Per-game xcl.toml editor state
+    // Per-game ucl.toml editor state
     settings_cfg: Config,
     settings_row: usize,
     settings_preset: usize,
@@ -651,7 +651,7 @@ impl Menu {
                 self.settings_cfg.vkd3d_feature_level = OPTS[step(cur, OPTS.len())].into();
             }
             12 => {
-                // Action row: Clear shader cache (Cross only + two-step confirm; xcl.toml is not touched)
+                // Action row: Clear shader cache (Cross only + two-step confirm; ucl.toml is not touched)
                 if !from_cross {
                     return;
                 }
@@ -686,7 +686,7 @@ impl Menu {
                     self.preview_has_custom_cfg = true;
                     self.status = format!("{}: {}", tr(self.ui.language, "Saved settings"), game.name);
                 }
-                Err(e) => self.status = format!("Cannot save xcl.toml: {e}"),
+                Err(e) => self.status = format!("Cannot save ucl.toml: {e}"),
             }
         }
     }
@@ -711,7 +711,7 @@ impl Menu {
                     (
                         t("Launch mode"),
                         mode.into(),
-                        t("PC/GOG games run directly under Wine/DXVK without Xbox xcl.toml settings."),
+                        t("PC/GOG games run directly under Wine/DXVK without Xbox ucl.toml settings."),
                     )
                 }
                 1 => {
@@ -723,7 +723,7 @@ impl Menu {
                     (
                         t("Compatibility status"),
                         compat,
-                        t("PC/GOG games run directly under Wine/DXVK without Xbox xcl.toml settings."),
+                        t("PC/GOG games run directly under Wine/DXVK without Xbox ucl.toml settings."),
                     )
                 }
                 2 => {
@@ -797,7 +797,7 @@ impl Menu {
                     (
                         t("Clear Shader Cache"),
                         value,
-                        t("Deletes the compiled shaders of ALL games (XCL, vkd3d-proton, RADV); they rebuild on next launch. Saves and xcl.toml stay. Press X."),
+                        t("Deletes the compiled shaders of ALL games (UCL, vkd3d-proton, RADV); they rebuild on next launch. Saves and ucl.toml stay. Press X."),
                     )
                 }
             };
@@ -844,7 +844,7 @@ impl Menu {
             3 => (
                 t("Coherent UMA window"),
                 format!("{} MiB", self.settings_cfg.coherent_mb.max(512)),
-                t("CPU/GPU mapped texture window. Raise to 1536 or 2048 MiB if xcl.log reports coherent window exhaustion."),
+                t("CPU/GPU mapped texture window. Raise to 1536 or 2048 MiB if ucl.log reports coherent window exhaustion."),
             ),
             4 => (
                 t("Direct DXIL translator"),
@@ -890,7 +890,7 @@ impl Menu {
                 } else {
                     t("Off (normal play)").into()
                 },
-                t("Flushes xcl.log immediately and records memory/activity every 2s. Helpful when diagnosing hangs."),
+                t("Flushes ucl.log immediately and records memory/activity every 2s. Helpful when diagnosing hangs."),
             ),
             10 => (
                 t("Stub nvngx_dlss.dll"),
@@ -921,7 +921,7 @@ impl Menu {
                 (
                     t("Clear Shader Cache"),
                     value,
-                    t("Deletes the compiled shaders of ALL games (XCL, vkd3d-proton, RADV); they rebuild on next launch. Saves and xcl.toml stay. Press X."),
+                    t("Deletes the compiled shaders of ALL games (UCL, vkd3d-proton, RADV); they rebuild on next launch. Saves and ucl.toml stay. Press X."),
                 )
             }
         }
@@ -1534,7 +1534,7 @@ impl Menu {
         if buttons & TRIANGLE != 0 && !self.is_pc_preview() {
             if !self.arm_or_confirm(
                 PendingConfirm::ResetGameConfig,
-                tr(self.ui.language, "Press Triangle again to reset xcl.toml to recommended preset").into(),
+                tr(self.ui.language, "Press Triangle again to reset ucl.toml to recommended preset").into(),
             ) {
                 return false;
             }
@@ -1545,7 +1545,7 @@ impl Menu {
                         self.preview_has_custom_cfg = true;
                         self.status = tr(self.ui.language, "Restored recommended PS5 preset").into();
                     }
-                    Err(e) => self.status = format!("Cannot reset xcl.toml: {e}"),
+                    Err(e) => self.status = format!("Cannot reset ucl.toml: {e}"),
                 }
             }
         }
@@ -2299,7 +2299,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                         } else if is_pc {
                             t("Config: PC/GOG native mode (auto)").to_owned()
                         } else if menu.preview_has_custom_cfg {
-                            t("Config: Custom xcl.toml").to_owned()
+                            t("Config: Custom ucl.toml").to_owned()
                         } else {
                             t("Config: Auto PS5 defaults").to_owned()
                         };
@@ -2345,7 +2345,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                     let r1_hint = if is_pc {
                         t("Press R1 for executable, PC controls & shader cache")
                     } else {
-                        t("Press R1 to edit xcl.toml settings")
+                        t("Press R1 to edit ucl.toml settings")
                     };
                     text(dc, r1_hint, region(info_left, card_top + 558, info_right, 32), scale(21), 600, snow);
                 }
@@ -2836,7 +2836,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                 snow,
             );
             let sub_line = if is_pc {
-                t("PC/GOG games run directly under Wine/DXVK without Xbox xcl.toml settings.").to_owned()
+                t("PC/GOG games run directly under Wine/DXVK without Xbox ucl.toml settings.").to_owned()
             } else {
                 let cfg_display = library::display_path(&library::config_path_for_title(game_id));
                 format!("{cfg_display}   ({} / {row_count})", menu.settings_row + 1)
@@ -3040,7 +3040,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
             text(dc, t("Phone & PC Web Companion"), region(left, 56, right - scale(660), 76), scale(52), 700, snow);
             text(
                 dc,
-                t("Connect from the same Wi-Fi network to download logs ZIP or edit xcl.toml and folders."),
+                t("Connect from the same Wi-Fi network to download logs ZIP or edit ucl.toml and folders."),
                 region(left, 140, right, 44),
                 scale(25),
                 400,
@@ -3086,7 +3086,7 @@ unsafe fn paint(window: HWND, menu: &Menu) {
                 );
                 text(
                     dc,
-                    t("• Edit per-game xcl.toml with syntax validation"),
+                    t("• Edit per-game ucl.toml with syntax validation"),
                     region(text_x, 600, right, 34),
                     scale(22),
                     400,
@@ -3474,7 +3474,7 @@ fn run_bench(job: library::bench::Job) -> i32 {
         std::env::set_var(name, value);
     }
     println!("TrinityXSX: benchmark {} -> {}", game.executable.display(), job.out.display());
-    xcl::launcher::run_with(&game.executable, &[], true)
+    ucl::launcher::run_with(&game.executable, &[], true)
 }
 
 pub fn run_direct(folder: PathBuf) -> i32 {
@@ -3483,7 +3483,7 @@ pub fn run_direct(folder: PathBuf) -> i32 {
         Ok(game) => match library::prepare(&game) {
             Ok(()) => {
                 println!("TrinityXSX: direct forwarder starting {}", game.executable.display());
-                xcl::launcher::run_with(&game.executable, &[], true)
+                ucl::launcher::run_with(&game.executable, &[], true)
             }
             Err(error) => {
                 eprintln!("TrinityXSX: {error}");
@@ -3535,7 +3535,7 @@ pub fn run(root: Option<PathBuf>, list: bool) -> i32 {
         let label = executable.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Game".into());
         let _ = library::record_active_launch(&root_dir, &label, "", "xbox");
         let started = Instant::now();
-        let code = xcl::launcher::run_with(&executable, &[], true);
+        let code = ucl::launcher::run_with(&executable, &[], true);
         library::finish_active_launch(&root_dir, &label, "", "xbox", code, started.elapsed().as_secs(), None);
         return code;
     }
@@ -3557,13 +3557,13 @@ pub fn run(root: Option<PathBuf>, list: bool) -> i32 {
                             return 0;
                         }
                         Err(err) => {
-                            eprintln!("TrinityXSX: PC handoff failed ({err}), falling back to XCL");
+                            eprintln!("TrinityXSX: PC handoff failed ({err}), falling back to UCL");
                         }
                     }
                 }
             }
             let started = Instant::now();
-            let code = xcl::launcher::run_with(&executable, &[], true);
+            let code = ucl::launcher::run_with(&executable, &[], true);
             let elapsed = started.elapsed().as_secs();
             let detail = if code != 0 || elapsed < library::QUICK_EXIT_SECS {
                 library::latest_title_log_error(&id)

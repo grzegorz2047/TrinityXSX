@@ -1,13 +1,13 @@
-; Minecraft Preview (1.18.3064.0 Scarlett) - XCL under prospero-win (TrinityXSX)
+; Minecraft Preview (1.18.3064.0 Scarlett) - UCL under prospero-win (TrinityXSX)
 ; Uwaga: prospero-win w [debug] env akceptuje wylacznie prefiksy:
 ;   PW_, DXVK_, VKD3D_, MESA_, GALLIUM_, ZINK_, RADV_, VK_
-; Zmienne XCL_* sa odrzucane (status=unsupported), wiec konfiguracja XCL idzie przez xcl.toml.
+; Zmienne UCL_* sa odrzucane (status=unsupported), wiec konfiguracja UCL idzie przez ucl.toml.
 [application]
 id = minecraft-beta
-name = Minecraft Preview (XCL)
-executable = C:\XCL\xcl.exe
-working_directory = C:\XCL
-arguments = run --in-process C:\XCL\games\minecraft-beta
+name = Minecraft Preview (UCL)
+executable = C:\UCL\ucl.exe
+working_directory = C:\UCL
+arguments = run --in-process C:\UCL\games\minecraft-beta
 dll_overrides = d3d12,d3d12core,dxgi,d3d11=n
 prefix = default
 runtime = wine-wow64
@@ -22,7 +22,7 @@ mode = xinput
 
 [debug]
 winedebug = err+all
-env = VKD3D_SHADER_CACHE_PATH=C:/XCL/cache/minecraft-beta
+env = VKD3D_SHADER_CACHE_PATH=C:/UCL/cache/minecraft-beta
 env = VKD3D_DEBUG=warn
-env = VKD3D_LOG_FILE=C:/XCL/vkd3d-minecraft.log
-env = DXVK_LOG_PATH=C:/XCL
+env = VKD3D_LOG_FILE=C:/UCL/vkd3d-minecraft.log
+env = DXVK_LOG_PATH=C:/UCL

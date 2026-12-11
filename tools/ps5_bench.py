@@ -3,7 +3,7 @@
 """Automatic TrinityXSX performance runs on a PS5, compared with a baseline.
 
 The library on the PS5 runs a queue of games from <storage root>/bench/request.toml, each for a
-measured time (XCL_BENCH_SECONDS), and writes one JSON per game to bench/results/<run>/. See
+measured time (UCL_BENCH_SECONDS), and writes one JSON per game to bench/results/<run>/. See
 docs/PERFORMANCE.md.
 
   python tools/ps5_bench.py run <PS5-IP> --titles TrinityXSX.AetherDrift,TrinityXSX.NeonVoid \\
@@ -69,7 +69,7 @@ def request_text(run_id: str, titles: list[str], seconds: int, warmup: int, env:
         lines += ["", "[[title]]", f'identity = "{identity}"']
         pairs = env.get(identity, {})
         for name, value in pairs.items():
-            if not ENV_NAME.fullmatch(name) or name.startswith("XCL_BENCH"):
+            if not ENV_NAME.fullmatch(name) or name.startswith("UCL_BENCH"):
                 raise BenchError(f"environment variable {name!r} is not allowed")
             if any(c in value for c in '"\\\n\r'):
                 raise BenchError(f"value of {name} contains a quote, backslash or newline")

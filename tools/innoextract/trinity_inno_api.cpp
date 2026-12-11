@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Zlib
 // In-process C API wrapper around dscharrer/innoextract for TrinityXSX (Windows + PS5 Wine64).
 // Allows extracting DRM-free GOG offline Inno Setup installers (including multi-part .bin slices)
-// inside xcl-library.exe without fork/exec (required under PS5 WINELOADERNOEXEC=1).
+// inside ucl-library.exe without fork/exec (required under PS5 WINELOADERNOEXEC=1).
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN

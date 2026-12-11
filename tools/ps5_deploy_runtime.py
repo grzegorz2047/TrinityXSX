@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""Replace PS5 XCL using verified uploads and rename, preserving the previous binary.
+"""Replace PS5 UCL using verified uploads and rename, preserving the previous binary.
 
-Supports both the legacy prospero-win layout (default: /data/prospero-win/prefix/drive_c/XCL/xcl.exe)
-and standalone PPSA83601 (--standalone: /data/homebrew/PPSA83601/prefix/drive_c/XCL/xcl-library.exe).
+Supports both the legacy prospero-win layout (default: /data/prospero-win/prefix/drive_c/UCL/ucl.exe)
+and standalone PPSA83601 (--standalone: /data/homebrew/PPSA83601/prefix/drive_c/UCL/ucl-library.exe).
 
-In standalone mode, the launcher only re-syncs prefix/drive_c/XCL from the .ffpkg when
-runtime-stamp.txt changes, so hot-swapping xcl-library.exe over FTP lets XCL-only changes be built
+In standalone mode, the launcher only re-syncs prefix/drive_c/UCL from the .ffpkg when
+runtime-stamp.txt changes, so hot-swapping ucl-library.exe over FTP lets UCL-only changes be built
 locally and tested on PS5 in ~30-60 s without rebuilding PPSA83601.ffpkg.
 """
 
@@ -22,8 +22,8 @@ from datetime import datetime
 from ftplib import FTP
 from pathlib import Path
 
-LEGACY_REMOTE = "/data/prospero-win/prefix/drive_c/XCL/xcl.exe"
-STANDALONE_REMOTE = "/data/homebrew/PPSA83601/prefix/drive_c/XCL/xcl-library.exe"
+LEGACY_REMOTE = "/data/prospero-win/prefix/drive_c/UCL/ucl.exe"
+STANDALONE_REMOTE = "/data/homebrew/PPSA83601/prefix/drive_c/UCL/ucl-library.exe"
 STANDALONE_WEB_PORT = 8360
 STANDALONE_LIBRARY_MARKER = b"TrinityXSX: library window opened"
 
@@ -36,24 +36,24 @@ def port_open(host: str, port: int, timeout: float = 1.5) -> bool:
         return False
 
 
-def build_local_xcl(xcl_dir: Path, *, debug_lines: bool = False) -> Path:
-    if not (xcl_dir / "Cargo.toml").is_file():
-        raise FileNotFoundError(f"XCL Cargo workspace not found in {xcl_dir}")
+def build_local_ucl(ucl_dir: Path, *, debug_lines: bool = False) -> Path:
+    if not (ucl_dir / "Cargo.toml").is_file():
+        raise FileNotFoundError(f"UCL Cargo workspace not found in {ucl_dir}")
     env = os.environ.copy()
     if debug_lines:
         env["CARGO_PROFILE_RELEASE_DEBUG"] = "line-tables-only"
-    cmd = ["cargo", "build", "-p", "xcl", "--release"]
-    print(f"Running {' '.join(cmd)} in {xcl_dir}" + (" (line-tables-only PDB)" if debug_lines else "") + " ...")
-    subprocess.run(cmd, cwd=xcl_dir, env=env, check=True)
-    return xcl_dir / "target/release/xcl.exe"
+    cmd = ["cargo", "build", "-p", "ucl", "--release"]
+    print(f"Running {' '.join(cmd)} in {ucl_dir}" + (" (line-tables-only PDB)" if debug_lines else "") + " ...")
+    subprocess.run(cmd, cwd=ucl_dir, env=env, check=True)
+    return ucl_dir / "target/release/ucl.exe"
 
 
-def default_binary(root: Path, *, standalone: bool, xcl_dir: Path) -> Path:
+def default_binary(root: Path, *, standalone: bool, ucl_dir: Path) -> Path:
     if standalone:
-        local_xcl = xcl_dir / "target/release/xcl.exe"
-        if local_xcl.is_file():
-            return local_xcl
-    return root / "dist/prospero-win/prefix/drive_c/XCL/xcl.exe"
+        local_ucl = ucl_dir / "target/release/ucl.exe"
+        if local_ucl.is_file():
+            return local_ucl
+    return root / "dist/prospero-win/prefix/drive_c/UCL/ucl.exe"
 
 
 def deploy(
@@ -74,7 +74,7 @@ def deploy(
     if len(data) < 64 or not data.startswith(b"MZ"):
         raise ValueError(f"Expected a Windows PE executable (MZ header): {binary}")
     if remote == STANDALONE_REMOTE and STANDALONE_LIBRARY_MARKER not in data:
-        raise ValueError(f"Expected an XCL executable containing the TrinityXSX library: {binary}")
+        raise ValueError(f"Expected an UCL executable containing the TrinityXSX library: {binary}")
     if web_port is not None and not force and port_checker(host, web_port):
         raise RuntimeError(
             f"TrinityXSX appears to be running ({host}:{web_port} is open). "
@@ -167,23 +167,23 @@ def parse_args(argv: list[str] | None = None, root: Path | None = None) -> argpa
     parser.add_argument(
         "--binary",
         type=Path,
-        help="Local xcl.exe path to deploy (default: .work/rebase-xcl/target/release/xcl.exe in --standalone if present, else dist/.../xcl.exe)",
+        help="Local ucl.exe path to deploy (default: .work/rebase-ucl/target/release/ucl.exe in --standalone if present, else dist/.../ucl.exe)",
     )
     parser.add_argument(
         "--build",
         action="store_true",
-        help="Run 'cargo build -p xcl --release' in --xcl-dir before deploying",
+        help="Run 'cargo build -p ucl --release' in --ucl-dir before deploying",
     )
     parser.add_argument(
         "--debug-lines",
         action="store_true",
-        help="With --build, set CARGO_PROFILE_RELEASE_DEBUG=line-tables-only to emit xcl.pdb for tools/pdbsym.py",
+        help="With --build, set CARGO_PROFILE_RELEASE_DEBUG=line-tables-only to emit ucl.pdb for tools/pdbsym.py",
     )
     parser.add_argument(
-        "--xcl-dir",
+        "--ucl-dir",
         type=Path,
-        default=root / ".work/rebase-xcl",
-        help="Local XCL workspace directory for --build / default --standalone binary",
+        default=root / ".work/rebase-ucl",
+        help="Local UCL workspace directory for --build / default --standalone binary",
     )
     parser.add_argument(
         "--force",
@@ -199,11 +199,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.debug_lines and not args.build:
         raise SystemExit("--debug-lines requires --build")
     if args.build:
-        built = build_local_xcl(args.xcl_dir, debug_lines=args.debug_lines)
+        built = build_local_ucl(args.ucl_dir, debug_lines=args.debug_lines)
         binary = args.binary if args.binary is not None else built
     else:
         binary = args.binary if args.binary is not None else default_binary(
-            root, standalone=args.standalone, xcl_dir=args.xcl_dir
+            root, standalone=args.standalone, ucl_dir=args.ucl_dir
         )
     remote = args.remote or (STANDALONE_REMOTE if args.standalone else LEGACY_REMOTE)
     web_port = STANDALONE_WEB_PORT if args.standalone else None

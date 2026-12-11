@@ -12,21 +12,21 @@
   <a href="https://github.com/grzegorz2047/TrinityXSX/issues/new/choose">Report a Game / Bug</a>
 </p>
 
-**TrinityXSX (`PPSA83601`)** is an all-in-one **Xbox Series X|S** and **DRM-free PC/GOG** game library and compatibility runtime for jailbroken **PlayStation 5** consoles. It installs as a single self-contained PS5 home-screen app — no separate PC launcher or extra front-end required — powered by open-source XCL, [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), [DXVK](https://github.com/doitsujin/dxvk), [innoextract](https://github.com/dscharrer/innoextract), and the PS5 Wine runtime.
+**TrinityXSX (`PPSA83601`)** is an all-in-one **Xbox Series X|S** and **DRM-free PC/GOG** game library and compatibility runtime for jailbroken **PlayStation 5** consoles. It installs as a single self-contained PS5 home-screen app — no separate PC launcher or extra front-end required — powered by open-source [UCL](https://github.com/grzegorz2047/ucl), [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), [DXVK](https://github.com/doitsujin/dxvk), [innoextract](https://github.com/dscharrer/innoextract), and the PS5 Wine runtime.
 
 > **Experimental software:** game compatibility varies between titles. No games, BIOS, keys, or console SDK files are included — supply your own unpacked Xbox Series X|S game folders or DRM-free GOG offline installers.
 
 ## What TrinityXSX gives you on PS5
 
 - **One-click standalone PS5 app** — install `PPSA83601.zip` directly from **[ProsperoStore](https://prosperostore.net/app/PPSA83601/)** (or mount `PPSA83601.ffpkg` with ShadowMountPlus) and launch straight from the PS5 home screen.
-- **Play Xbox Series X|S & DRM-free PC/GOG games from one library** — automatically detects `[XSX]`, `[PC64]`, and `[PC32]` titles (even unpacked PC folders without `MicrosoftGame.config`), runs Xbox Series games through XCL, hands off PC/GOG games cleanly to DXVK / vkd3d-proton / Zink with bundled **Wine Mono `11.3.0`** (.NET / C++/CLI / XNA) and high-address `ps5-pie-high.ld` for classic fixed-base 32-bit games, plus per-game **Executable** and **PC Controls (`Auto` / `Gamepad` / `Mouse & Keyboard`)** selectors under `R1`.
+- **Play Xbox Series X|S & DRM-free PC/GOG games from one library** — automatically detects `[XSX]`, `[PC64]`, and `[PC32]` titles (even unpacked PC folders without `MicrosoftGame.config`), runs Xbox Series games through UCL, hands off PC/GOG games cleanly to DXVK / vkd3d-proton / Zink with bundled **Wine Mono `11.3.0`** (.NET / C++/CLI / XNA) and high-address `ps5-pie-high.ld` for classic fixed-base 32-bit games, plus per-game **Executable** and **PC Controls (`Auto` / `Gamepad` / `Mouse & Keyboard`)** selectors under `R1`.
 - **On-console GOG offline installer (`OPTIONS → Install GOG Games`)** — drop DRM-free GOG offline installers (`setup_*.exe` + `.bin` files) into `/mnt/ext1/xboxseries/installers/` via FTP and unpack + convert them right on the PS5 with a live progress bar, ETA, automatic cover art (`Cover.png`), and ready-to-launch library entries (100% open-source `innoextract`, no PC needed).
 - **Multi-folder game library & DualSense browser** — automatically scans internal (`/data/xboxseries`), extended M.2 (`/mnt/ext0..1/xboxseries`), USB (`/mnt/usb0..1/xboxseries`), and custom folders (`game_paths.txt`), with local cover art, instant refresh, favorites (`L2`), sorting (`R2`), and flicker-free UI.
 - **In-game DualSense Touchpad Quick Menu, live Gamepad ⇄ Mouse+KB toggle & Xbox Back** — click the **right half of the Touchpad** (or `L3+R3`) anytime for live **FPS / frame-time / VRAM** stats, **live `GAMEPAD` ⇄ `MOUSE+KB` switching**, **1-tap diagnostic dump**, Restart Game, PS5 On-Screen Keyboard, or Return to Library; click the **left half of the Touchpad** for **Xbox `Back / Select / View`** (`OPTIONS` = `Start`).
-- **Per-game tuning presets (`R1`) & offline profiles** — switch presets (Recommended, Low-RAM 4 GB, DXC Shaders, Series X, Debug Trace), edit `xcl.toml` right from the DualSense, toggle **Frame Generation (2x / 3x / 4x)** and **FPS Counter**, and use multiple offline profiles in EN / PL / PT / ES.
+- **Per-game tuning presets (`R1`) & offline profiles** — switch presets (Recommended, Low-RAM 4 GB, DXC Shaders, Series X, Debug Trace), edit `ucl.toml` right from the DualSense, toggle **Frame Generation (2x / 3x / 4x)** and **FPS Counter**, and use multiple offline profiles in EN / PL / PT / ES.
 - **PC keyboard & mouse over the LAN (`Settings → PC keyboard & mouse`)** — besides a USB keyboard and mouse on the PS5: **Web browser** (nothing to install: open the address and PIN the Touchpad menu shows, go full screen, **Ctrl+Alt+F12** captures) or the **`txin-sender-<tag>.exe`** program (full capture, Esc and Alt+Tab included; holding **Esc** for 1.5 s always stops it). See [tools/netinput-sender/README.md](tools/netinput-sender/README.md).
 - **Phone / PC Web Companion (`L1` QR code)** — scan the QR code on the same Wi-Fi to back up and restore saves (`.zip`), download bug-report logs, or tweak configs from any browser.
-- **Verified gameplay & included open-source test games:** XCL Test Title passes **51/51** on PS5; **Minecraft Preview 1.18.3064.0 (Scarlett)**, **Hollow Knight: Silksong (GOG)**, and **The Witcher 2: Assassins of Kings Enhanced Edition (GOG)** run smoothly at ~60 FPS with DualSense controls and audio ([docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)); plus two MIT-licensed 60 FPS Scarlett sample games right in this repo: **[AETHER DRIFT](samples/aether-drift/README.md)** (3D anti-gravity racer) and **[NEON VOID XSX](samples/neon-void/README.md)** (twin-stick arcade shooter & VRAM stress test).
+- **Verified gameplay & included open-source test games:** UCL Test Title passes **51/51** on PS5; **Minecraft Preview 1.18.3064.0 (Scarlett)**, **Hollow Knight: Silksong (GOG)**, and **The Witcher 2: Assassins of Kings Enhanced Edition (GOG)** run smoothly at ~60 FPS with DualSense controls and audio ([docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)); plus two MIT-licensed 60 FPS Scarlett sample games right in this repo: **[AETHER DRIFT](samples/aether-drift/README.md)** (3D anti-gravity racer) and **[NEON VOID XSX](samples/neon-void/README.md)** (twin-stick arcade shooter & VRAM stress test).
 
 ## Supported PS5 Firmware & Console Requirements
 
@@ -41,7 +41,7 @@
 
 All external dependencies are pinned in [`pins.env`](pins.env) and tracked automatically by [`tools/sync_upstream.py`](tools/sync_upstream.py):
 
-- **XCL** (GPL-2.0-only) + `patches/xcl/` — Xbox Series X|S GDK → Windows compatibility layer and TrinityXSX library UI.
+- **[UCL](https://github.com/grzegorz2047/ucl)** (GPL-2.0-only) — Xbox Series X|S GDK → Windows compatibility layer (includes all TrinityXSX PS5/Wine patches directly; optional `patches/ucl/` for local overrides) and TrinityXSX library UI.
 - **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)** (LGPL-2.1-or-later) + **dxil-spirv** (MIT) + `patches/vkd3d-proton/` — D3D12 → Vulkan translation for PS5 RADV.
 - **[DXVK](https://github.com/doitsujin/dxvk)** (zlib) — `dxgi.dll` / `d3d11.dll`.
 - **[DirectXShaderCompiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler)** (LLVM / MS) — `dxcompiler.dll` / `dxil.dll`.
@@ -60,13 +60,12 @@ Status & engineering notes: [docs/STATUS.md](docs/STATUS.md) · [docs/PERFORMANC
 | Path | What |
 |---|---|
 | `pins.env` | Pinned upstream revisions, release tags, and verified SHA-256 checksums |
-| `library/` | TrinityXSX library source (GPL-2.0-only, compiled into `xcl.exe`): game catalog & folder browser, DualSense menu, covers & QR, `xcl.toml` editor & presets, Web Companion (PIN-limited, session cookie) with save backup/restore, GOG importer, profiles & i18n. See [library/README.md](library/README.md) |
-| `patches/xcl/` | XCL patches (`0001`..`0019`): upstreamable fixes (`0001`..`0018`: `--in-process`, 16 KiB PE pages, FL 11_0 fallback, PS5 GameInput/WASAPI/XGameRuntime fixes, PC DXBC 3D replay, DXC content hash) and one consolidated TrinityXSX integration patch (`0019`: host/PresentX/Vulkan/benchmark/`library/` hooks & tests) |
-| `patches/vkd3d-proton/` | vkd3d-proton patches: extended D3D12 vtables (`VKD3D_VTBL_IS`), predicated buffer copies, mesh shaders without barycentrics |
-| `patches/prospero-win/` | Disjoint upstream patches (`0001`..`0007`) for `prospero-win`: descriptor-based CWD, Wine PRX toast wiring, `D:/E:/F:` drives, profiles, Touchpad menu, build wiring, and runner main-loop hooks. TrinityXSX-owned new files (netinput/webinput, toasts, Wine `0986..0999` patches) live directly in `standalone/prospero-win-overlay/` and are applied via `tools/apply-prospero-win.sh` |
+| `library/` | TrinityXSX library source (GPL-2.0-only, compiled into `ucl.exe`): game catalog & folder browser, DualSense menu, covers & QR, `ucl.toml` editor & presets, Web Companion (PIN-limited, session cookie) with save backup/restore, GOG importer, profiles & i18n. See [library/README.md](library/README.md) |
+| `patches/vkd3d-proton/` | vkd3d-proton patches: extended D3D12 vtables (`VKD3D_VTBL_IS`), predicated buffer copies, mesh shaders without barycentrics (`ucl.exe`, `ucl-library.exe`) |
+| `patches/prospero-win/` | Upstream patches (`0001`..`0015`) for `prospero-win`: descriptor-based CWD, Wine PRX toast wiring, `D:/E:/F:` drives, profiles, Touchpad menu, build wiring, runner main-loop hooks, superpages/page-table telemetry, startup diagnostics, and elevated seed repair. TrinityXSX-owned new files (netinput/webinput, toasts, Wine `0986..0999` patches) live directly in `standalone/prospero-win-overlay/` and are applied via `tools/apply-prospero-win.sh` |
 | `standalone/` | MIT-licensed native PS5 launcher (`eboot.bin`), `prospero-win-overlay/` files, catalog/staging/UFS2 `.ffpkg` image builder, unit tests |
-| `configs/` | Clean example `game.example.xcl.toml`, tested Minecraft preset, and `trinityxsx-library.profile` |
-| `tools/setup-sources.sh` | Fetch pinned XCL and vkd3d-proton and apply patches (`git am`); `xcl/` builds `library/` next to it |
+| `configs/` | Clean example `game.example.ucl.toml`, tested Minecraft preset, and `trinityxsx-library.profile` |
+| `tools/setup-sources.sh` | Fetch pinned [UCL](https://github.com/grzegorz2047/ucl) and `vkd3d-proton`, apply any patches (`git am`), and link `library/` into `ucl/library` |
 | `tools/apply-prospero-win.sh` | Overlay `standalone/prospero-win-overlay/` and apply `patches/prospero-win/*.patch` onto a clean `prospero-win` checkout |
 | `tools/fetch-deps.sh` | Download DXVK and DXC releases (SHA-256 verified) |
 | `tools/sync_upstream.py` | Check all pinned upstream repos/releases, test patch series via true 3-way `git rebase`, auto-drop upstreamed patches, refresh patch contexts, and update `pins.env` |
@@ -81,8 +80,8 @@ Status & engineering notes: [docs/STATUS.md](docs/STATUS.md) · [docs/PERFORMANC
 ## Building from Source (Windows)
 
 ```sh
-tools/setup-sources.sh                  # xcl/ and vkd3d-proton/ with all patches
-(cd xcl && cargo build --workspace --release)
+tools/setup-sources.sh                  # ucl/ and vkd3d-proton/ with all patches
+(cd ucl && cargo build --workspace --release)
 # in an MSYS2 UCRT64 shell:
 (cd vkd3d-proton && meson setup build-ndebug --buildtype release -Db_ndebug=true --strip && ninja -C build-ndebug)
 tools/fetch-deps.sh
@@ -94,13 +93,13 @@ For full standalone `PPSA83601.ffpkg` packaging steps, see [standalone/README.md
 
 ## CI, Releases & Upstream Sync
 
-- **`.github/workflows/ci.yml`** runs on `push`, `pull_request`, and `workflow_dispatch`: applies `patches/xcl/` and builds + tests XCL (`windows-2025`), applies `patches/vkd3d-proton/` and builds vkd3d-proton (MSYS2 UCRT64), runs `standalone` unit tests and verifies `patches/prospero-win/` on `ubuntu-24.04`, and assembles the PS5 package plus standalone `xcl-library.exe` artifacts. `library/` must pass `rustfmt --check` (with `library/rustfmt.toml`) and have no `clippy` findings; XCL's own tree is not formatted or linted. Each build is cached by its inputs (for XCL: `pins.env`, `patches/xcl/`, `library/`).
-- **`.github/workflows/release.yml`** runs on `v*` tags (or manually via `workflow_dispatch`): builds XCL, vkd3d-proton, and the complete `fsck_ufs`-verified standalone **`PPSA83601-<tag>.ffpkg.zip`** (via [`tools/build-standalone-ffpkg.sh`](tools/build-standalone-ffpkg.sh)) and publishes a GitHub Release with `PPSA83601-<tag>.ffpkg.zip`, `xcl-library-<tag>.exe`, `txin-sender-<tag>.exe`, `TrinityXSX-prospero-win-<tag>.zip`, and `SHA256SUMS-<tag>.txt`.
+- **`.github/workflows/ci.yml`** runs on `push`, `pull_request`, and `workflow_dispatch`: applies `patches/ucl/` and builds + tests UCL (`windows-2025`), applies `patches/vkd3d-proton/` and builds vkd3d-proton (MSYS2 UCRT64), runs `standalone` unit tests and verifies `patches/prospero-win/` on `ubuntu-24.04`, and assembles the PS5 package plus standalone `ucl-library.exe` artifacts. `library/` must pass `rustfmt --check` (with `library/rustfmt.toml`) and have no `clippy` findings; UCL's own tree is not formatted or linted. Each build is cached by its inputs (for UCL: `pins.env`, `patches/ucl/`, `library/`).
+- **`.github/workflows/release.yml`** runs on `v*` tags (or manually via `workflow_dispatch`): builds UCL, vkd3d-proton, and the complete `fsck_ufs`-verified standalone **`PPSA83601-<tag>.ffpkg.zip`** (via [`tools/build-standalone-ffpkg.sh`](tools/build-standalone-ffpkg.sh)) and publishes a GitHub Release with `PPSA83601-<tag>.ffpkg.zip`, `ucl-library-<tag>.exe`, `txin-sender-<tag>.exe`, `TrinityXSX-prospero-win-<tag>.zip`, and `SHA256SUMS-<tag>.txt`.
 - **`.github/workflows/upstream-sync.yml`** + **`tools/sync_upstream.py`** keep dependencies current without breaking reproducible builds: every Monday (or locally via `python tools/sync_upstream.py --check` / `--apply`), it checks all pinned upstream repos and releases in `pins.env`, tests our patch series via true 3-way `git rebase`, detects and drops upstreamed patches, refreshes patch contexts, and opens/updates a `chore/upstream-sync` PR so CI verifies the updated pins before merging. When a conflict needs manual resolution, `python tools/rebase_patches.py start <target>` / `finish <target>` guides the rebase with persistent `git rerere` memory and strict from-scratch verification.
 
 ## Licences
 
-- Scripts and docs here: GPL-2.0-only ([LICENSE](LICENSE)), as XCL. The independent `standalone/` launcher (`crt0.c`, `launcher.c`, `prefix_seed.c`, `launcher.ld`), packaging tools, and documentation use the [MIT License](standalone/LICENSE).
-- `patches/xcl/` and `library/`: GPL-2.0-only (XCL). `patches/vkd3d-proton/`: LGPL-2.1-or-later (vkd3d-proton). `patches/prospero-win/`: LGPL-2.1 / upstream terms.
+- Scripts and docs here: GPL-2.0-only ([LICENSE](LICENSE)), as UCL. The independent `standalone/` launcher (`crt0.c`, `launcher.c`, `prefix_seed.c`, `launcher.ld`), packaging tools, and documentation use the [MIT License](standalone/LICENSE).
+- `patches/ucl/` and `library/`: GPL-2.0-only (UCL). `patches/vkd3d-proton/`: LGPL-2.1-or-later (vkd3d-proton). `patches/prospero-win/`: LGPL-2.1 / upstream terms.
 - The runtime bundles DXVK (zlib) and DXC (LLVM / Microsoft licences); all licence files are included in `licenses/`.
 - No console SDK files, no game data, no keys, and nothing for getting around DRM. Nothing from TrinityX360's GPL-3.0 code is used.

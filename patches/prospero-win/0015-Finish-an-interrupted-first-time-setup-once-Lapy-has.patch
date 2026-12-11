@@ -1,4 +1,4 @@
-From 410b3961f2cea7b067e3c773ac3fc0b2d2eb7ea3 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 23:47:55 +0100
 Subject: [PATCH] Finish an interrupted first-time setup once Lapy has elevated
@@ -23,17 +23,17 @@ that still fails says why in TRINITYXSX-PROBLEM.txt.
  1 file changed, 104 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index fadac7a..b6b64e1 100644
+index 507c632..e909a55 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
-@@ -1128,6 +1128,109 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
+@@ -1346,6 +1346,109 @@ static int trinityxsx_copy_ucl_tree(const char *src_dir, const char *dst_dir, in
      return rc;
  }
  
 +/* Copy what is missing from src_dir to dst_dir, keeping every file that is already there (the
 + * user's saves and settings). Folders get mode 0777 so that eboot.bin, which runs as the sandbox
 + * user before Lapy, may write in them on later starts. runtime-stamp.txt is left to the runtime
-+ * sync, which decides from it whether the XCL binaries are current. */
++ * sync, which decides from it whether the UCL binaries are current. */
 +static int trinityxsx_fill_missing_tree(const char *src_dir, const char *dst_dir, unsigned *copied)
 +{
 +    if (mkdir(dst_dir, 0777) != 0 && errno != EEXIST) return -1;
@@ -121,7 +121,7 @@ index fadac7a..b6b64e1 100644
 +            /* only when the library cannot start without it; a file that does not matter is only logged */
 +            char lst[PATH_MAX], exe[PATH_MAX];
 +            if (snprintf(lst, sizeof(lst), "%s/profiles/profiles.lst", root) < (int)sizeof(lst) &&
-+                snprintf(exe, sizeof(exe), "%s/prefix/drive_c/XCL/xcl-library.exe", root) < (int)sizeof(exe) &&
++                snprintf(exe, sizeof(exe), "%s/prefix/drive_c/UCL/ucl-library.exe", root) < (int)sizeof(exe) &&
 +                (lstat(lst, &st) != 0 || !S_ISREG(st.st_mode) || lstat(exe, &st) != 0 || !S_ISREG(st.st_mode)))
 +                trinityxsx_problem("seed-repair-failed", err);
 +            return;
@@ -133,10 +133,10 @@ index fadac7a..b6b64e1 100644
 +    PS5LOG_LOG("PW_WINE64 seed_repair status=complete copied=%u uid=%ld", copied, (long)getuid());
 +}
 +
- /* Refresh prefix/drive_c/XCL runtime binaries after Lapy elevates this process
+ /* Refresh prefix/drive_c/UCL runtime binaries after Lapy elevates this process
   * to UID 0, so files owned by UID 0 (e.g. FTP or prior ProsperoStore installs)
   * update cleanly without EPERM while preserving saves, profiles, and games.
-@@ -1331,6 +1434,7 @@ static int open_library(void)
+@@ -1549,6 +1652,7 @@ static int open_library(void)
                             mount.helper_completed && !mount.helper_errno ? 10 : mount.helper_errno);
      }
      if (status != 0) return -1;
@@ -144,6 +144,3 @@ index fadac7a..b6b64e1 100644
      trinityxsx_sync_runtime_elevated(library_root);
      status = pw_wine_library_load(&library, library_root);
      populate_catalog();
--- 
-2.48.1.windows.1
-

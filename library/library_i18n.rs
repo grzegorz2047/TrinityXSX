@@ -105,11 +105,11 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pl, "Press X or Square to open Game folders  ·  Press L1 for Phone/PC Web Companion") => {
             "X / Kwadrat: Foldery gier  ·  L1: Web Companion (QR)  ·  OPTIONS: Profil i język"
         }
-        (Lang::Pl, "Config: Custom xcl.toml") => "Konfiguracja: Własny xcl.toml",
+        (Lang::Pl, "Config: Custom ucl.toml") => "Konfiguracja: Własny ucl.toml",
         (Lang::Pl, "Config: Tested PS5 preset") => "Konfiguracja: Przetestowany preset PS5",
         (Lang::Pl, "Config: Auto PS5 defaults") => "Konfiguracja: Domyślne ustawienia PS5",
         (Lang::Pl, "Saves: None yet") => "Zapisy: Brak",
-        (Lang::Pl, "Press R1 to edit xcl.toml settings") => "Naciśnij R1, aby edytować xcl.toml",
+        (Lang::Pl, "Press R1 to edit ucl.toml settings") => "Naciśnij R1, aby edytować ucl.toml",
         (Lang::Pl, "X  Play     R1  Settings     Square  Folders     L1  Web/QR     OPTIONS  Profile/Lang     Triangle  Refresh     Circle  Exit") => {
             "X  Graj    R1  Ustawienia    Kwadrat  Foldery    L1  Web/QR    OPTIONS  App/FG    Trójkąt  Odśwież    Kółko  Wyjdź"
         }
@@ -162,8 +162,8 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
             "Naciśnij X ponownie, aby wyczyścić cache shaderów WSZYSTKICH gier"
         }
         (Lang::Pl, "Shader cache is already empty") => "Cache shaderów jest już pusty",
-        (Lang::Pl, "Press Triangle again to reset xcl.toml to recommended preset") => {
-            "Naciśnij Trójkąt ponownie, aby przywrócić domyślny preset xcl.toml"
+        (Lang::Pl, "Press Triangle again to reset ucl.toml to recommended preset") => {
+            "Naciśnij Trójkąt ponownie, aby przywrócić domyślny preset ucl.toml"
         }
         (Lang::Pl, "Launching") => "Uruchamianie",
         (Lang::Pl, "Initializing graphics & shaders...") => "Inicjalizacja grafiki i shaderów...",
@@ -186,7 +186,7 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
             "Pressione X novamente para limpar o cache de shaders de TODOS os jogos"
         }
         (Lang::Pt, "Shader cache is already empty") => "O cache de shaders já está vazio",
-        (Lang::Pt, "Press Triangle again to reset xcl.toml to recommended preset") => {
+        (Lang::Pt, "Press Triangle again to reset ucl.toml to recommended preset") => {
             "Pressione Triângulo novamente para restaurar o preset recomendado"
         }
         (Lang::Pt, "Launching") => "Iniciando",
@@ -210,7 +210,7 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
             "Pulsa X de nuevo para borrar la caché de shaders de TODOS los juegos"
         }
         (Lang::Es, "Shader cache is already empty") => "La caché de shaders ya está vacía",
-        (Lang::Es, "Press Triangle again to reset xcl.toml to recommended preset") => {
+        (Lang::Es, "Press Triangle again to reset ucl.toml to recommended preset") => {
             "Pulsa Triángulo de nuevo para restaurar el preset recomendado"
         }
         (Lang::Es, "Launching") => "Iniciando",
@@ -424,8 +424,8 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
             "X  Otwórz     Trójkąt  Użyj folderu     Kółko  Wyżej     Kwadrat  Anuluj"
         }
         (Lang::Pl, "Phone & PC Web Companion") => "Panel WWW na telefon i komputer",
-        (Lang::Pl, "Connect from the same Wi-Fi network to download logs ZIP or edit xcl.toml and folders.") => {
-            "Połącz się w tej samej sieci Wi-Fi, aby pobrać paczkę logów ZIP lub edytować xcl.toml i foldery."
+        (Lang::Pl, "Connect from the same Wi-Fi network to download logs ZIP or edit ucl.toml and folders.") => {
+            "Połącz się w tej samej sieci Wi-Fi, aby pobrać paczkę logów ZIP lub edytować ucl.toml i foldery."
         }
         (Lang::Pl, "1. Scan QR code with your phone camera") => "1. Zeskanuj kod QR aparatem w telefonie",
         (Lang::Pl, "Or open this address in any browser:") => "Lub wpisz ten adres w przeglądarce:",
@@ -433,8 +433,8 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pl, "• Download trinityxsx-logs.zip for GitHub bug reports (no FTP needed)") => {
             "• Pobrać trinityxsx-logs.zip do zgłoszenia błędu na GitHubie (bez FTP)"
         }
-        (Lang::Pl, "• Edit per-game xcl.toml with syntax validation") => {
-            "• Edytować xcl.toml dla każdej gry z walidacją składni"
+        (Lang::Pl, "• Edit per-game ucl.toml with syntax validation") => {
+            "• Edytować ucl.toml dla każdej gry z walidacją składni"
         }
         (Lang::Pl, "• Edit game_paths.txt, profile and UI language") => {
             "• Edytować foldery gier, profil offline i język interfejsu"
@@ -481,8 +481,8 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pl, "Launch mode") => "Tryb uruchomienia",
         (Lang::Pl, "Compatibility status") => "Status kompatybilności",
         (Lang::Pl, "Automatic PC/GOG profile") => "Automatyczny profil PC/GOG",
-        (Lang::Pl, "PC/GOG games run directly under Wine/DXVK without Xbox xcl.toml settings.") => {
-            "Gry PC/GOG działają bezpośrednio przez Wine/DXVK (nie używają ustawień Xbox xcl.toml)."
+        (Lang::Pl, "PC/GOG games run directly under Wine/DXVK without Xbox ucl.toml settings.") => {
+            "Gry PC/GOG działają bezpośrednio przez Wine/DXVK (nie używają ustawień Xbox ucl.toml)."
         }
         (Lang::Pl, "Compatibility preset") => "Preset kompatybilności",
         (Lang::Pl, "Console model") => "Model konsoli",
@@ -527,7 +527,7 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pl, "Restart TrinityXSX cleanly to apply display changes such as Frame Generation or FPS counter.") => {
             "Restartuje TrinityXSX, aby zastosować zmiany wyświetlania (generowanie klatek, licznik FPS)."
         }
-        (Lang::Pl, "Deletes the compiled shaders of ALL games (XCL, vkd3d-proton, RADV); they rebuild on next launch. Saves and xcl.toml stay. Press X.") => {
+        (Lang::Pl, "Deletes the compiled shaders of ALL games (UCL, vkd3d-proton, RADV); they rebuild on next launch. Saves and ucl.toml stay. Press X.") => {
             "Usuwa skompilowane shadery WSZYSTKICH gier (odbudują się przy następnym uruchomieniu). Zapisy zostają nietknięte."
         }
         (Lang::Pl, "Rescanned folders") => "Odświeżono foldery",
@@ -541,7 +541,7 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pl, "6144 MiB is recommended on PS5. Lower to 4096 MiB if a game crashes with out-of-memory errors.") => {
             "Zalecane 6144 MiB na PS5. Obniż do 4096 MiB, jeśli gra wywala się przez brak pamięci."
         }
-        (Lang::Pl, "CPU/GPU mapped texture window. Raise to 1536 or 2048 MiB if xcl.log reports coherent window exhaustion.") => {
+        (Lang::Pl, "CPU/GPU mapped texture window. Raise to 1536 or 2048 MiB if ucl.log reports coherent window exhaustion.") => {
             "Okno współdzielonej pamięci CPU/GPU. Zwiększ do 1536 lub 2048 MiB przy błędach pamięci tekstur."
         }
         (Lang::Pl, "\"all\" skips heavy multi-threaded DXC shader compilation on PS5. Switch to \"off\" if shaders look broken.") => {
@@ -559,8 +559,8 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         (Lang::Pl, "Use \"info\" for normal play. Switch to \"debug\" when capturing logs for a GitHub bug report.") => {
             "Używaj \"info\" do gry. Przełącz na \"debug\" przy zbieraniu logów do zgłoszenia błędu."
         }
-        (Lang::Pl, "Flushes xcl.log immediately and records memory/activity every 2s. Helpful when diagnosing hangs.") => {
-            "Zapisuje xcl.log na bieżąco i loguje pamięć co 2 s. Pomocne przy diagnozowaniu zawieszeń."
+        (Lang::Pl, "Flushes ucl.log immediately and records memory/activity every 2s. Helpful when diagnosing hangs.") => {
+            "Zapisuje ucl.log na bieżąco i loguje pamięć co 2 s. Pomocne przy diagnozowaniu zawieszeń."
         }
         (Lang::Pl, "Replaces NVIDIA DLSS DLL imports with a harmless stub on PS5's AMD RDNA2 GPU.") => {
             "Zastępuje biblioteki NVIDIA DLSS bezpieczną zaślepką na układzie AMD RDNA2 w PS5."

@@ -22,7 +22,7 @@ TrinityXSX uses a **draft-first release flow** (adapted from `TrinityX360`): rel
      python3 -m unittest tools.test_release_guard -v
      ```
 3. **Push `release/0.2.21` to GitHub:**
-   - `.github/workflows/release.yml` validates metadata and release notes (`prepare`), builds all assets (`xcl`, `vkd3d-proton`, `innoextract`, `txin-sender`, `standalone-ffpkg`), verifies `PPSA83601.zip`'s `sce_sys/` against the repository, generates `SHA256SUMS.txt` (`package`), re-verifies every file's SHA-256 (`draft`), and creates or updates the **Draft Release `v0.2.21`** targeting that exact commit.
+   - `.github/workflows/release.yml` validates metadata and release notes (`prepare`), builds all assets (`ucl`, `vkd3d-proton`, `innoextract`, `txin-sender`, `standalone-ffpkg`), verifies `PPSA83601.zip`'s `sce_sys/` against the repository, generates `SHA256SUMS.txt` (`package`), re-verifies every file's SHA-256 (`draft`), and creates or updates the **Draft Release `v0.2.21`** targeting that exact commit.
    - Pushing a fix commit to `release/0.2.21` safely updates the existing draft (`--clobber`). Published releases are never modified (`tools/release_guard.py decide` exits with code 2).
 4. **Verify on PS5:**
    - Download `PPSA83601-v0.2.21.ffpkg.zip` (and `txin-sender-v0.2.21.exe`) from the draft release, verify SHA-256 against `SHA256SUMS.txt`, deploy to PS5 with backup `.before-*`, and test.

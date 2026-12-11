@@ -416,7 +416,7 @@ index 830aa8c..6d00bc8 100644
  
  #endif
 diff --git a/src/pw_launcher_render.c b/src/pw_launcher_render.c
-index e1697f3..59eaa7d 100644
+index e1697f3..15b5906 100644
 --- a/src/pw_launcher_render.c
 +++ b/src/pw_launcher_render.c
 @@ -1,5 +1,6 @@
@@ -474,7 +474,7 @@ index e1697f3..59eaa7d 100644
 +    const char *heading=menu->title[0]?menu->title:"TRINITYXSX MENU";
 +    text(&c,px+52,py+34,heading,5,snow,pw-104);
 +
-+    /* Live FPS / VRAM telemetry pill written by XCL (or LIBRARY / IDLE). */
++    /* Live FPS / VRAM telemetry pill written by UCL (or LIBRARY / IDLE). */
 +    const char *stats=(telemetry && telemetry[0])?telemetry:"LIBRARY / IDLE  -  GAME PAUSED";
 +    rounded(&c,px+48,py+90,pw-96,44,8,pill,pill);
 +    text(&c,px+66,py+104,stats,3,mint,pw-132);

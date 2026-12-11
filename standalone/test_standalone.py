@@ -98,12 +98,12 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual((output / "profiles/profiles.lst").read_text(), "minecraft-beta.profile\n")
         self.assertEqual(list((output / record["game_install_path"]).iterdir()), [])
         # vkd3d-proton does not create its cache folder: the staged prefix has it, empty
-        self.assertEqual(list((output / "prefix/drive_c/XCL/cache/minecraft-beta").iterdir()), [])
-        self.assertFalse((seed / "drive_c/XCL").exists())
+        self.assertEqual(list((output / "prefix/drive_c/UCL/cache/minecraft-beta").iterdir()), [])
+        self.assertFalse((seed / "drive_c/UCL").exists())
         with self.assertRaises(FileExistsError):
             stage(self.game, runtime, output, runner, seed)
 
-        library = self.root / "xcl-library.exe"
+        library = self.root / "ucl-library.exe"
         library.write_bytes(b"MZ TrinityXSX: library window opened")
         launcher = self.root / "launcher.bin"
         launcher.write_bytes(b"\x7fELF native launcher fixture")
@@ -120,23 +120,23 @@ class StandaloneTests(unittest.TestCase):
         icon = Path(__file__).with_name("assets") / "icon0.png"
         self.assertEqual((library_output / "sce_sys/icon0.png").read_bytes(), icon.read_bytes())
         self.assertEqual((library_output / "profiles/profiles.lst").read_text(), "trinityxsx-library.profile\n")
-        self.assertTrue((library_output / "prefix/drive_c/XCL/cache/trinityxsx-library").is_dir())
-        stamp1 = (library_output / "prefix/drive_c/XCL/runtime-stamp.txt").read_text(encoding="ascii").strip()
+        self.assertTrue((library_output / "prefix/drive_c/UCL/cache/trinityxsx-library").is_dir())
+        stamp1 = (library_output / "prefix/drive_c/UCL/runtime-stamp.txt").read_text(encoding="ascii").strip()
         self.assertEqual(len(stamp1), 64)
         self.assertFalse((runner / RUNNER_EXECUTABLE).exists())
 
         library.write_bytes(b"MZ TrinityXSX: library window opened v2")
         library_output_v2 = self.root / "library_v2/PPSA83601"
         stage(None, runtime, library_output_v2, runner, seed, library_exe=library, launcher=launcher)
-        stamp2 = (library_output_v2 / "prefix/drive_c/XCL/runtime-stamp.txt").read_text(encoding="ascii").strip()
+        stamp2 = (library_output_v2 / "prefix/drive_c/UCL/runtime-stamp.txt").read_text(encoding="ascii").strip()
         self.assertEqual(len(stamp2), 64)
         self.assertNotEqual(stamp1, stamp2)
 
-    def test_vkd3d_cache_folder_comes_from_the_profile_and_stays_under_xcl_cache(self):
-        self.assertEqual(vkd3d_cache_folder(b"[debug]\nenv = VKD3D_SHADER_CACHE_PATH=C:/XCL/cache/game\n"), "game")
-        self.assertEqual(vkd3d_cache_folder(b"env = VKD3D_SHADER_CACHE_PATH=C:\\XCL\\cache\\a\\b\n"), "a/b")
+    def test_vkd3d_cache_folder_comes_from_the_profile_and_stays_under_ucl_cache(self):
+        self.assertEqual(vkd3d_cache_folder(b"[debug]\nenv = VKD3D_SHADER_CACHE_PATH=C:/UCL/cache/game\n"), "game")
+        self.assertEqual(vkd3d_cache_folder(b"env = VKD3D_SHADER_CACHE_PATH=C:\\UCL\\cache\\a\\b\n"), "a/b")
         self.assertIsNone(vkd3d_cache_folder(b"env = VKD3D_DEBUG=warn\n"))
-        for bad in (b"D:/cache/x", b"C:/XCL/cache/", b"C:/XCL/cache/../prefix", b"C:/XCL/cachex/y"):
+        for bad in (b"D:/cache/x", b"C:/UCL/cache/", b"C:/UCL/cache/../prefix", b"C:/UCL/cachex/y"):
             with self.assertRaises(ValueError):
                 vkd3d_cache_folder(b"env = VKD3D_SHADER_CACHE_PATH=" + bad + b"\n")
 
@@ -358,21 +358,21 @@ class StandaloneTests(unittest.TestCase):
 
         seed = self.root / "seed"
         dest = self.root / "dest/PPSA83601"
-        (seed / "prefix/drive_c/XCL/games").mkdir(parents=True)
+        (seed / "prefix/drive_c/UCL/games").mkdir(parents=True)
         (seed / "profiles").mkdir(parents=True)
-        (seed / "prefix/drive_c/XCL/xcl-library.exe").write_bytes(b"v2-new-exe")
-        (seed / "prefix/drive_c/XCL/d3d12core.dll").write_bytes(b"v2-new-dll")
-        (seed / "prefix/drive_c/XCL/runtime-stamp.txt").write_text("stamp-v2\n", encoding="ascii")
+        (seed / "prefix/drive_c/UCL/ucl-library.exe").write_bytes(b"v2-new-exe")
+        (seed / "prefix/drive_c/UCL/d3d12core.dll").write_bytes(b"v2-new-dll")
+        (seed / "prefix/drive_c/UCL/runtime-stamp.txt").write_text("stamp-v2\n", encoding="ascii")
         (seed / "profiles/profiles.lst").write_text("trinityxsx-library.profile\n", encoding="ascii")
         (seed / "profiles/trinityxsx-library.profile").write_text("default-profile\n", encoding="ascii")
 
         # Existing v1 install with user saves, framegen profile, game_paths, and user game
-        (dest / "prefix/drive_c/XCL/games/mygame").mkdir(parents=True)
+        (dest / "prefix/drive_c/UCL/games/mygame").mkdir(parents=True)
         (dest / "prefix/drive_c/users/prospero/saves").mkdir(parents=True)
         (dest / "profiles").mkdir(parents=True)
-        (dest / "prefix/drive_c/XCL/xcl-library.exe").write_bytes(b"v1-old-exe")
-        (dest / "prefix/drive_c/XCL/d3d12core.dll").write_bytes(b"v1-old-dll")
-        (dest / "prefix/drive_c/XCL/games/mygame/game.exe").write_bytes(b"user-game")
+        (dest / "prefix/drive_c/UCL/ucl-library.exe").write_bytes(b"v1-old-exe")
+        (dest / "prefix/drive_c/UCL/d3d12core.dll").write_bytes(b"v1-old-dll")
+        (dest / "prefix/drive_c/UCL/games/mygame/game.exe").write_bytes(b"user-game")
         (dest / "prefix/drive_c/users/prospero/saves/world.dat").write_bytes(b"precious-save")
         (dest / "profiles/trinityxsx-library.profile").write_text("framegen = 2\n", encoding="ascii")
         (dest / "game_paths.txt").write_text("/mnt/ext1/xboxseries\n", encoding="ascii")
@@ -380,10 +380,10 @@ class StandaloneTests(unittest.TestCase):
         # First sync: missing stamp -> upgrades runtime binaries, preserves all user data!
         r1 = subprocess.run([str(binary), "sync", str(seed), str(dest)], capture_output=True, text=True, check=True)
         self.assertEqual(r1.stdout.strip(), "1")
-        self.assertEqual((dest / "prefix/drive_c/XCL/xcl-library.exe").read_bytes(), b"v2-new-exe")
-        self.assertEqual((dest / "prefix/drive_c/XCL/d3d12core.dll").read_bytes(), b"v2-new-dll")
-        self.assertEqual((dest / "prefix/drive_c/XCL/runtime-stamp.txt").read_text(), "stamp-v2\n")
-        self.assertEqual((dest / "prefix/drive_c/XCL/games/mygame/game.exe").read_bytes(), b"user-game")
+        self.assertEqual((dest / "prefix/drive_c/UCL/ucl-library.exe").read_bytes(), b"v2-new-exe")
+        self.assertEqual((dest / "prefix/drive_c/UCL/d3d12core.dll").read_bytes(), b"v2-new-dll")
+        self.assertEqual((dest / "prefix/drive_c/UCL/runtime-stamp.txt").read_text(), "stamp-v2\n")
+        self.assertEqual((dest / "prefix/drive_c/UCL/games/mygame/game.exe").read_bytes(), b"user-game")
         self.assertEqual((dest / "prefix/drive_c/users/prospero/saves/world.dat").read_bytes(), b"precious-save")
         self.assertEqual((dest / "profiles/trinityxsx-library.profile").read_text(), "framegen = 2\n")
         self.assertEqual((dest / "game_paths.txt").read_text(), "/mnt/ext1/xboxseries\n")

@@ -1,13 +1,13 @@
-# TrinityXSX / XCL – example per-game configuration for PS5
+# TrinityXSX / UCL – example per-game configuration for PS5
 #
-# TrinityXSX creates an initial xcl.toml automatically the first time you launch a game.
+# TrinityXSX creates an initial ucl.toml automatically the first time you launch a game.
 # You only need to edit it if a game crashes, runs out of memory, loops on Xbox Live login,
 # or needs specific graphics/shader workarounds.
 #
 # Location on PS5 (standalone PPSA83601):
-#   /data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/XCL/<IdentityName>/xcl.toml
+#   /data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/UCL/<IdentityName>/ucl.toml
 #
-# Reference of all supported fields: xcl/crates/xcl/src/config.rs
+# Reference of all supported fields: ucl/crates/ucl/src/config.rs
 
 # Console model reported to the game:
 #   "lockhart" (console_type_raw = 5) = Xbox Series S (recommended on PS5: safer RAM & LOD budget)
@@ -29,7 +29,7 @@ title_memory = "standard"
 pls_mb = 2048
 
 # Unified GPU-visible memory window (MiB) and coherent CPU/GPU mapping window (MiB).
-# Increase coherent_mb to 1024 or 1536 if xcl.log reports coherent window exhaustion.
+# Increase coherent_mb to 1024 or 1536 if ucl.log reports coherent window exhaustion.
 uma_mb = 2048
 coherent_mb = 1024
 

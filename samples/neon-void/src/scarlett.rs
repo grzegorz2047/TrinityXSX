@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Xbox Series X|S (Scarlett) runtime bindings for NEON VOID XSX.
-//! Imports console DLLs (`kernelx.dll`, `xgameruntime.dll`, `d3d12_xs.dll`) so XCL /
+//! Imports console DLLs (`kernelx.dll`, `xgameruntime.dll`, `d3d12_xs.dll`) so UCL /
 //! TrinityXSX loads and runs this executable as a native Scarlett title on PS5.
 
 use std::ffi::c_void;

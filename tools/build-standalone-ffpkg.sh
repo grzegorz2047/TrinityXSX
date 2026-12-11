@@ -8,7 +8,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=../pins.env
 . "$root/pins.env"
 
-xcl_runtime=""
+ucl_runtime=""
 library_exe=""
 output=""
 zip_output=""
@@ -20,7 +20,7 @@ jobs=$(nproc 2>/dev/null || echo 4)
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --xcl-runtime) xcl_runtime=$2; shift 2 ;;
+    --ucl-runtime) ucl_runtime=$2; shift 2 ;;
     --library-exe) library_exe=$2; shift 2 ;;
     --output) output=$2; shift 2 ;;
     --zip-output) zip_output=$2; shift 2 ;;
@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$xcl_runtime" ] && [ -d "$xcl_runtime" ] || { echo "--xcl-runtime directory is required" >&2; exit 2; }
+[ -n "$ucl_runtime" ] && [ -d "$ucl_runtime" ] || { echo "--ucl-runtime directory is required" >&2; exit 2; }
 [ -n "$library_exe" ] && [ -f "$library_exe" ] || { echo "--library-exe file is required" >&2; exit 2; }
 [ -n "$output" ] || { echo "--output path/to/PPSA83601.ffpkg is required" >&2; exit 2; }
 
@@ -54,7 +54,7 @@ export PATH="$llvm_bin:$PATH"
 mkdir -p "$work" "$wine_cache"
 work=$(cd "$work" && pwd)
 wine_cache=$(cd "$wine_cache" && pwd)
-xcl_runtime=$(cd "$xcl_runtime" && pwd)
+ucl_runtime=$(cd "$ucl_runtime" && pwd)
 library_exe=$(cd "$(dirname "$library_exe")" && pwd)/$(basename "$library_exe")
 
 download_checked() {
@@ -172,9 +172,9 @@ fetch_commit "$PROSPERO_WIN_REPO" "$PROSPERO_WIN_REV" "$pw_src"
 bash "$root/tools/apply-prospero-win.sh" "$pw_src"
 
 # 5. Cross-compiled opus.dll (BSD-3-Clause, cached in wine_cache)
-runtime_stage="$work/xcl-runtime-stage"
+runtime_stage="$work/ucl-runtime-stage"
 rm -rf "$runtime_stage"
-cp -a "$xcl_runtime" "$runtime_stage"
+cp -a "$ucl_runtime" "$runtime_stage"
 if [ ! -f "$runtime_stage/opus.dll" ]; then
   cached_opus="$wine_cache/opus/opus.dll"
   cached_opus_lic="$wine_cache/opus/opus-BSD-3-Clause.txt"
@@ -298,13 +298,13 @@ PYTHONPATH="$root" python3 -m standalone.native.build_runner \
   --wine-mono "$wine_mono_tar" \
   --wine-mono-version "$WINE_MONO_VERSION"
 
-# 11. Stage PPSA83601 data seed (prefix + profiles + XCL runtime + xcl-library.exe)
+# 11. Stage PPSA83601 data seed (prefix + profiles + UCL runtime + ucl-library.exe)
 data_seed="$work/PPSA83601-seed"
 rm -rf "$data_seed"
 echo "==> Staging PPSA83601 data seed"
 PYTHONPATH="$root" python3 -m standalone.stage "$data_seed" \
   --library-exe "$library_exe" \
-  --xcl-runtime "$runtime_stage" \
+  --ucl-runtime "$runtime_stage" \
   --prefix-seed "$cached_prefix"
 
 # 12. Assemble and fsck_ufs-verify PPSA83601.ffpkg (and optional ProsperoStore PPSA83601.zip)

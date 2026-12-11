@@ -14,7 +14,7 @@ without a predicate still use vkCmdCopyBuffer2.
 ClearState also ends conditional rendering before it forgets the
 predicate.
 
-Found with XCL's console SetPredicationBufferX test, which failed on
+Found with UCL's console SetPredicationBufferX test, which failed on
 vkd3d-proton ("EQUAL_ZERO(0) must skip dst[0]") and passes with this on
 an RTX 3060. Texture copies, tiles and resolves are not covered yet.
 New test: test_conditional_rendering_copy_buffer (CopyBufferRegion with

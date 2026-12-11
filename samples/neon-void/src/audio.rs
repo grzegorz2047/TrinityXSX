@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Procedural XAudio2 PCM16 arcade synthesizer (`xaudio2_9.dll` -> XCL -> WASAPI -> PS5).
+//! Procedural XAudio2 PCM16 arcade synthesizer (`xaudio2_9.dll` -> UCL -> WASAPI -> PS5).
 
 use std::f32::consts::TAU;
 use std::ffi::c_void;

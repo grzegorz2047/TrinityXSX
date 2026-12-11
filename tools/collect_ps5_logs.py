@@ -9,8 +9,8 @@ Collects only diagnostic logs and configuration files (never game binaries or sa
 - /data/homebrew/PPSA83601/wineserver-startup.log
 - /data/homebrew/PPSA83601/game_paths.txt
 - /data/homebrew/PPSA83601/logs/next.txt and latest session-*.log files
-- /data/homebrew/PPSA83601/prefix/drive_c/XCL/vkd3d-trinityxsx-library.log
-- /data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/XCL/<Title>/{xcl.toml,logs/xcl.log,logs/report.json}
+- /data/homebrew/PPSA83601/prefix/drive_c/UCL/vkd3d-trinityxsx-library.log
+- /data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/UCL/<Title>/{ucl.toml,logs/ucl.log,logs/report.json}
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import zipfile
 
 
 BASE = "/data/homebrew/PPSA83601"
-XCL_TITLES = f"{BASE}/prefix/drive_c/users/prospero/AppData/Local/XCL"
+UCL_TITLES = f"{BASE}/prefix/drive_c/users/prospero/AppData/Local/UCL"
 MAX_FILE_BYTES = 16 * 1024 * 1024  # cap individual logs at 16 MiB
 
 
@@ -89,18 +89,18 @@ def main() -> int:
     try_add(f"{BASE}/game_paths.txt", "game_paths.txt")
     try_add(f"{BASE}/TRINITYXSX-BUILD.json", "TRINITYXSX-BUILD.json")
     try_add(f"{BASE}/logs/next.txt", "logs/next.txt")
-    try_add(f"{BASE}/prefix/drive_c/XCL/vkd3d-trinityxsx-library.log", "vkd3d-trinityxsx-library.log")
+    try_add(f"{BASE}/prefix/drive_c/UCL/vkd3d-trinityxsx-library.log", "vkd3d-trinityxsx-library.log")
 
     for is_dir, name in sorted(list_entries(ftp, f"{BASE}/logs")):
         if not is_dir and name.startswith("session-") and name.endswith(".log"):
             try_add(f"{BASE}/logs/{name}", f"logs/{name}")
 
-    for is_dir, title in sorted(list_entries(ftp, XCL_TITLES)):
+    for is_dir, title in sorted(list_entries(ftp, UCL_TITLES)):
         if not is_dir or title.lower() == "dxil":
             continue
-        try_add(f"{XCL_TITLES}/{title}/xcl.toml", f"titles/{title}/xcl.toml")
-        try_add(f"{XCL_TITLES}/{title}/logs/xcl.log", f"titles/{title}/xcl.log")
-        try_add(f"{XCL_TITLES}/{title}/logs/report.json", f"titles/{title}/report.json")
+        try_add(f"{UCL_TITLES}/{title}/ucl.toml", f"titles/{title}/ucl.toml")
+        try_add(f"{UCL_TITLES}/{title}/logs/ucl.log", f"titles/{title}/ucl.log")
+        try_add(f"{UCL_TITLES}/{title}/logs/report.json", f"titles/{title}/report.json")
 
     ftp.quit()
 

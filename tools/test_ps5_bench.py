@@ -25,7 +25,7 @@ class BenchTests(unittest.TestCase):
     def test_request_refuses_unsafe_input(self):
         ok = ("20261126-120000", ["A.B"], 60, 15, {})
         for change in ({1: ["../x"]}, {1: []}, {2: 2}, {3: 9999}, {0: "now"},
-                       {4: {"A.B": {"XCL_BENCH_SECONDS": "1"}}}, {4: {"A.B": {"lower": "1"}}},
+                       {4: {"A.B": {"UCL_BENCH_SECONDS": "1"}}}, {4: {"A.B": {"lower": "1"}}},
                        {4: {"A.B": {"X": 'a"b'}}}):
             args = list(ok)
             for i, v in change.items():

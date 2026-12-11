@@ -1,10 +1,10 @@
-From bbcc39fdc1a6a0d42f42d1c03b6f7fe2051e155e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:02:48 +0100
 Subject: [PATCH] Log an estimate of the hardware page tables the process's
  mappings take
 
-Titles under XCL on the PS5 can stop on E_OUTOFMEMORY from
+Titles under UCL on the PS5 can stop on E_OUTOFMEMORY from
 CreateReservedResource and CreateCommittedResource while the memory
 line shows direct memory left. One explanation is the fixed pool of CPU
 and GPU page tables a process gets; the other is the direct-memory pool
@@ -40,7 +40,7 @@ index 5455fa2..fac47c4 100644
  src/pw_script_input.h
  tests/test_pw_script_input.c
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index b5cd4e6..327c925 100644
+index dc14056..938a367 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -26,6 +26,7 @@
@@ -95,6 +95,3 @@ index b5cd4e6..327c925 100644
              }
          }
      }
--- 
-2.48.1.windows.1
-

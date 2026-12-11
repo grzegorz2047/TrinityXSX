@@ -3,7 +3,7 @@
 //! Lets users on the same Wi-Fi scan a QR code on their phone/PC to:
 //! - Download a ready-to-attach `trinityxsx-logs.zip` (no FTP or Python required)
 //! - Edit `game_paths.txt` from a phone/PC keyboard
-//! - View & edit per-game `xcl.toml` settings with TOML validation
+//! - View & edit per-game `ucl.toml` settings with TOML validation
 
 use std::fs;
 use std::io::{Read, Write};
@@ -585,7 +585,7 @@ fn handle_connection(
                         match fs::write(&cfg_path, raw_toml.replace("\r\n", "\n")) {
                             Ok(()) => {
                                 dirty.store(true, Ordering::Release);
-                                format!("Saved xcl.toml for {title}.")
+                                format!("Saved ucl.toml for {title}.")
                             }
                             Err(e) => format!("Write failed: {e}"),
                         }
@@ -898,7 +898,7 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
         String::new()
     };
     html.push_str(&format!(
-        "<div class=card><h2>Diagnostic Logs &amp; One-Click Bug Report</h2><p class=muted>One click downloads an auto-triage summary, PS5 session logs, active profiles, and <code>xcl.toml</code> configs (never game files or saves).</p><a class=btn href='/logs.zip'>Download trinityxsx-logs.zip</a>\
+        "<div class=card><h2>Diagnostic Logs &amp; One-Click Bug Report</h2><p class=muted>One click downloads an auto-triage summary, PS5 session logs, active profiles, and <code>ucl.toml</code> configs (never game files or saves).</p><a class=btn href='/logs.zip'>Download trinityxsx-logs.zip</a>\
          <form method=POST action='/pc-diag' style='margin-top:12px;padding:10px;background:#142027;border:1px solid #35505b;border-radius:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center'>\
          <label class=muted>Next PC Launch Trace:</label>\
          <select name=mode style='padding:7px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>{diag_opts}</select>\
@@ -909,7 +909,7 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
          <select id=logsel onchange='loadLog()' style='padding:8px;background:#0e171d;color:#eef7f8;border:1px solid #35505b;border-radius:6px'>\
          <option value='summary'>Auto-Triage Diagnostic Summary</option>\
          <option value='session'>Latest PS5 session log</option>\
-         <option value='xcl'>Latest game xcl.log</option>\
+         <option value='ucl'>Latest game ucl.log</option>\
          <option value='startup'>Launcher startup.log</option>\
          <option value='vkd3d'>vkd3d-proton log</option>\
          </select>\
@@ -1007,7 +1007,7 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
     // Game folders editor
     let joined_paths = paths.join("\n");
     html.push_str(&format!(
-        "<div class=card><h2>Game Folders (<code>game_paths.txt</code>)</h2><p class=muted>One folder per line (e.g. <code>/mnt/ext1/xboxseries</code> or <code>C:\\XCL\\games</code>).</p><form method=POST action='/paths'><textarea name=paths rows=7>{}</textarea><br><br><button class=btn type=submit>Save folders</button></form></div>",
+        "<div class=card><h2>Game Folders (<code>game_paths.txt</code>)</h2><p class=muted>One folder per line (e.g. <code>/mnt/ext1/xboxseries</code> or <code>C:\\UCL\\games</code>).</p><form method=POST action='/paths'><textarea name=paths rows=7>{}</textarea><br><br><button class=btn type=submit>Save folders</button></form></div>",
         html_escape(&joined_paths)
     ));
 
@@ -1060,7 +1060,7 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
             let (cfg, has_file) = library::load_game_config(game);
             let toml_text = toml::to_string_pretty(&cfg).unwrap_or_default();
             let (save_files, save_bytes) = library::saves_summary(game);
-            let state = if has_file { "Custom xcl.toml" } else { "Default / Preset (not saved yet)" };
+            let state = if has_file { "Custom ucl.toml" } else { "Default / Preset (not saved yet)" };
             let tested = library::lookup_tested_preset_label(&game.title_id, &game.identity)
                 .map(|l| format!(" · <strong>{}</strong>", html_escape(l)))
                 .unwrap_or_default();
@@ -1082,7 +1082,7 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
                  <input type=file accept='.zip' id='zf-{title_enc}' style='color:#b2c7cb;font-size:0.85rem'>\
                  <button class=btn style='background:#3b5d66;color:#eef7f8;font-size:0.88rem;padding:7px 12px;margin-left:6px' type=button onclick=\"restoreSave('{title_enc}')\">Restore Saves (.zip)</button>\
                  </div>{cover_box}\
-                 <form method=POST action='/config'><input type=hidden name=title value='{}'><textarea name=toml rows=11>{}</textarea><br><br><button class=btn type=submit>Save xcl.toml</button></form></div>",
+                 <form method=POST action='/config'><input type=hidden name=title value='{}'><textarea name=toml rows=11>{}</textarea><br><br><button class=btn type=submit>Save ucl.toml</button></form></div>",
                 html_escape(&game.name),
                 html_escape(&game.identity),
                 html_escape(&game.title_id),
@@ -1154,15 +1154,15 @@ fn read_log_tail(paths_file: &Path, kind: &str) -> String {
     let ps5_root = Path::new("Z:\\data\\homebrew\\PPSA83601");
     let candidate: Option<PathBuf> = match kind {
         "startup" => Some(ps5_root.join("startup.log")),
-        "vkd3d" => Some(PathBuf::from("C:\\XCL\\vkd3d-trinityxsx-library.log")),
-        "xcl" => {
-            let xcl_root = crate::launcher::data_root();
-            fs::read_dir(&xcl_root)
+        "vkd3d" => Some(PathBuf::from("C:\\UCL\\vkd3d-trinityxsx-library.log")),
+        "ucl" => {
+            let ucl_root = crate::launcher::data_root();
+            fs::read_dir(&ucl_root)
                 .ok()
                 .into_iter()
                 .flatten()
                 .flatten()
-                .map(|e| e.path().join("logs").join("xcl.log"))
+                .map(|e| e.path().join("logs").join("ucl.log"))
                 .filter(|p| p.is_file())
                 .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
         }
@@ -1361,7 +1361,7 @@ fn summarize_session_log(text: &str) -> SessionSummary {
             continue;
         }
         let low = line.to_ascii_lowercase();
-        if low.contains("trinityxsx-library") || low.contains("xcl-library.exe") {
+        if low.contains("trinityxsx-library") || low.contains("ucl-library.exe") {
             saw_library_marker = true;
         }
         if low.contains("trinityxsx-pc-game") || low.contains("pc_launch.flag") {
@@ -1740,10 +1740,10 @@ pub fn build_logs_zip(paths_file: &Path) -> Vec<u8> {
             }
         }
     }
-    add("vkd3d-trinityxsx-library.log".into(), Path::new("C:\\XCL\\vkd3d-trinityxsx-library.log"));
+    add("vkd3d-trinityxsx-library.log".into(), Path::new("C:\\UCL\\vkd3d-trinityxsx-library.log"));
 
-    let xcl_root = crate::launcher::data_root();
-    if let Ok(rd) = fs::read_dir(&xcl_root) {
+    let ucl_root = crate::launcher::data_root();
+    if let Ok(rd) = fs::read_dir(&ucl_root) {
         let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         dirs.sort();
         for dir in dirs {
@@ -1751,8 +1751,8 @@ pub fn build_logs_zip(paths_file: &Path) -> Vec<u8> {
             if title.eq_ignore_ascii_case("dxil") {
                 continue;
             }
-            add(format!("titles/{title}/xcl.toml"), &dir.join("xcl.toml"));
-            add(format!("titles/{title}/logs/xcl.log"), &dir.join("logs/xcl.log"));
+            add(format!("titles/{title}/ucl.toml"), &dir.join("ucl.toml"));
+            add(format!("titles/{title}/logs/ucl.log"), &dir.join("logs/ucl.log"));
             add(format!("titles/{title}/logs/report.json"), &dir.join("logs/report.json"));
         }
     }
@@ -2223,7 +2223,7 @@ crashpad: WriteDump completed\n";
         assert!(!s.file_mem_warns.is_empty());
         assert!(!s.err_lines.is_empty());
 
-        let lib_log = "Launching trinityxsx-library (xcl-library.exe)\n[pw-mem] dmem=300MB\n";
+        let lib_log = "Launching trinityxsx-library (ucl-library.exe)\n[pw-mem] dmem=300MB\n";
         assert!(summarize_session_log(lib_log).is_library_session);
     }
 

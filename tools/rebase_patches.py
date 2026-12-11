@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Guided upstream patch rebasing, persistent git rerere, and strict verification.
 
-Makes rebasing TrinityXSX's patch series (xcl, prospero-win, vkd3d-proton, dxil-spirv)
+Makes rebasing TrinityXSX's patch series (ucl, prospero-win, vkd3d-proton, dxil-spirv)
 a repeatable 2-step workflow with zero manual git boilerplate:
 
   1. Start a rebase onto upstream HEAD (or a specific commit/tag):
-       python tools/rebase_patches.py start xcl
+       python tools/rebase_patches.py start ucl
        python tools/rebase_patches.py start prospero-win --rev v0.4.0
 
      If all patches rebase cleanly, pass `--auto-finish` (or run `finish` next).
@@ -14,12 +14,12 @@ a repeatable 2-step workflow with zero manual git boilerplate:
      and finish with:
 
   2. Verify from scratch, export refreshed patches, save rerere memory, update pins.env:
-       python tools/rebase_patches.py finish xcl
+       python tools/rebase_patches.py finish ucl
 
   Other useful commands:
-       python tools/rebase_patches.py status xcl
+       python tools/rebase_patches.py status ucl
        python tools/rebase_patches.py verify all
-       python tools/rebase_patches.py abort xcl
+       python tools/rebase_patches.py abort ucl
 """
 
 from __future__ import annotations
@@ -71,11 +71,11 @@ class PatchTarget:
 
 def default_targets(root: Path = ROOT) -> dict[str, PatchTarget]:
     return {
-        "xcl": PatchTarget(
-            name="xcl",
-            repo_key="XCL_REPO",
-            rev_key="XCL_REV",
-            patch_dir=root / "patches" / "xcl",
+        "ucl": PatchTarget(
+            name="ucl",
+            repo_key="UCL_REPO",
+            rev_key="UCL_REV",
+            patch_dir=root / "patches" / "ucl",
             use_git_am=True,
         ),
         "prospero-win": PatchTarget(

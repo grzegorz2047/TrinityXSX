@@ -1,4 +1,4 @@
-From 4146f2e7893ab25b3c0724673088e44ee4a753e9 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:38:41 +0100
 Subject: [PATCH] Keep the lowest hardware page-table count between memory
@@ -22,7 +22,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 38 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index e1bf28a..fa4c16b 100644
+index 2de8587..2a1a5d7 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -374,6 +374,39 @@ static uint64_t now_ns(void)
@@ -84,6 +84,3 @@ index e1bf28a..fa4c16b 100644
                  (void)sceKernelAvailableFlexibleMemorySize(&flexible);
                  if ((holders_logged == 0 && flexible < ((size_t)64 << 20)) ||
                      (holders_logged == 1 && flexible < ((size_t)4 << 20))) {
--- 
-2.48.1.windows.1
-

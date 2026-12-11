@@ -16,7 +16,7 @@ int sceSystemServiceLoadExec(const char *path, char *const arguments[]);
 #define STORAGE_ROOT STORAGE_PARENT "/PPSA83601"
 #define SEED_ROOT "/app0/data-seed"
 #define PROFILE_INDEX "/profiles/profiles.lst"
-#define LIBRARY_EXE "/prefix/drive_c/XCL/xcl-library.exe"
+#define LIBRARY_EXE "/prefix/drive_c/UCL/ucl-library.exe"
 #define RESTART_FLAG "/restart.flag"
 
 int trinityxsx_prepare_storage(const char *source, const char *parent, const char *root, const char **step);

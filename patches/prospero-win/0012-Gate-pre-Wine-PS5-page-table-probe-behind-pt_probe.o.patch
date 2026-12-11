@@ -1,4 +1,4 @@
-From 20e45569ecc958ea6e311ddc707e1680280db638 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Grzegorz <grzegorz2047@gmail.com>
 Date: Mon, 30 Nov 2026 09:01:33 +0100
 Subject: [PATCH] Gate pre-Wine PS5 page-table probe behind pt_probe.on and log
@@ -10,7 +10,7 @@ Keep normal startup free of direct-memory probe overhead by running probe_gpu_on
  1 file changed, 119 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index fa4c16b..098415a 100644
+index 2a1a5d7..cfbee03 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -298,6 +298,13 @@ int sceKernelGetModuleInfo(int32_t handle, void *info);
@@ -153,6 +153,3 @@ index fa4c16b..098415a 100644
      PS5LOG_LOG("PW_WINE64 args argc=%d mode=%s profile=%s cycle=%u refused=%u", argc,
                 launch.mode == PW_WINE_LAUNCH_GAME ? "game" : "launcher",
                 launch.app ? launch.app->id : "-", (unsigned)launch.cycle, launch.refused);
--- 
-2.48.1.windows.1
-

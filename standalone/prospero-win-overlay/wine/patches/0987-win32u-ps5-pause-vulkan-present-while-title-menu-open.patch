@@ -8,7 +8,7 @@ While pw_wine_menu() reports an open TrinityXSX quick menu, hide the hardware
 cursor and wait in ps5drv_vulkan_cursor() (called at the end of every
 win32u_vkQueuePresentKHR) so RADV VideoOut becomes idle and pw_runner can
 present the 1080p overlay cleanly without flicker across DXVK, vkd3d-proton,
-Zink, and XCL.
+Zink, and UCL.
 ---
  dlls/win32u/ps5drv.c | 19 +++++++++++++++++++
  1 file changed, 19 insertions(+)

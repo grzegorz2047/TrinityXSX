@@ -40,7 +40,7 @@ SUMS = "SHA256SUMS.txt"
 TITLE_ID = "PPSA83601"
 MAX_ASSET = 2 * 1024**3  # GitHub Releases 2 GiB per-asset limit
 NOT_FOUND = "release not found"
-REQUIRED_PIN_SHAS = ("XCL_REV", "VKD3D_REV", "PROSPERO_WIN_REV", "LAPY_REV", "WINE_REV")
+REQUIRED_PIN_SHAS = ("UCL_REV", "VKD3D_REV", "PROSPERO_WIN_REV", "LAPY_REV", "WINE_REV")
 
 
 class Refused(Exception):

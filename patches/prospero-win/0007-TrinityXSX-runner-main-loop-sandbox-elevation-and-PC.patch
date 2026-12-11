@@ -5,7 +5,7 @@ Subject: [PATCH] TrinityXSX runner main loop, sandbox, elevation, and PC
  handoff hooks
 
 Use the PPSA83601 title sandbox, enable lapy elevation and server startup
-diagnostics, raise RLIMIT_NOFILE, sync bundled XCL runtime/RADV cache, and
+diagnostics, raise RLIMIT_NOFILE, sync bundled UCL runtime/RADV cache, and
 wire Touchpad menu, toast notifications, netinput/webinput, and PC/GOG handoff.
 ---
  native/pw_diagnostics.c |   15 +-
@@ -61,7 +61,7 @@ index c8a202e..ea9b743 100644
  }
  
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 55a1a8a..b5cd4e6 100644
+index 55a1a8a..dc14056 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -9,8 +9,8 @@
@@ -543,7 +543,7 @@ index 55a1a8a..b5cd4e6 100644
 +    return 0;
 +}
 +
-+static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, int top_level)
++static int trinityxsx_copy_ucl_tree(const char *src_dir, const char *dst_dir, int top_level)
 +{
 +    if (mkdir(dst_dir, 0777) != 0 && errno != EEXIST) return -1;
 +    (void)chmod(dst_dir, 0777);
@@ -568,7 +568,7 @@ index 55a1a8a..b5cd4e6 100644
 +            break;
 +        }
 +        if (S_ISDIR(st.st_mode)) {
-+            if (trinityxsx_copy_xcl_tree(from, to, 0) != 0) {
++            if (trinityxsx_copy_ucl_tree(from, to, 0) != 0) {
 +                rc = -1;
 +                break;
 +            }
@@ -588,19 +588,19 @@ index 55a1a8a..b5cd4e6 100644
 +    return rc;
 +}
 +
-+/* Refresh prefix/drive_c/XCL runtime binaries after Lapy elevates this process
++/* Refresh prefix/drive_c/UCL runtime binaries after Lapy elevates this process
 + * to UID 0, so files owned by UID 0 (e.g. FTP or prior ProsperoStore installs)
 + * update cleanly without EPERM while preserving saves, profiles, and games.
 + * /app0 is not visible once /data is granted, so the seed is looked for in
 + * every view of the title in runtime_roots, like the Wine runtime is. */
 +static void trinityxsx_sync_runtime_elevated(const char *root)
 +{
-+    char seed_xcl[PATH_MAX], seed_stamp[PATH_MAX], dst_prefix[PATH_MAX], dst_drive_c[PATH_MAX];
-+    char dst_xcl[PATH_MAX], dst_stamp[PATH_MAX];
++    char seed_ucl[PATH_MAX], seed_stamp[PATH_MAX], dst_prefix[PATH_MAX], dst_drive_c[PATH_MAX];
++    char dst_ucl[PATH_MAX], dst_stamp[PATH_MAX];
 +    if (snprintf(dst_prefix, sizeof(dst_prefix), "%s/prefix", root) >= (int)sizeof(dst_prefix) ||
 +        snprintf(dst_drive_c, sizeof(dst_drive_c), "%s/prefix/drive_c", root) >= (int)sizeof(dst_drive_c) ||
-+        snprintf(dst_xcl, sizeof(dst_xcl), "%s/prefix/drive_c/XCL", root) >= (int)sizeof(dst_xcl) ||
-+        snprintf(dst_stamp, sizeof(dst_stamp), "%s/runtime-stamp.txt", dst_xcl) >= (int)sizeof(dst_stamp)) {
++        snprintf(dst_ucl, sizeof(dst_ucl), "%s/prefix/drive_c/UCL", root) >= (int)sizeof(dst_ucl) ||
++        snprintf(dst_stamp, sizeof(dst_stamp), "%s/runtime-stamp.txt", dst_ucl) >= (int)sizeof(dst_stamp)) {
 +        trinityxsx_startup("runtime-sync-elevated", 3, ENAMETOOLONG);
 +        PS5LOG_LOG("PW_WINE64 runtime_sync status=path-too-long root=%s", root);
 +        return;
@@ -610,9 +610,9 @@ index 55a1a8a..b5cd4e6 100644
 +    const char *seed_root = NULL;
 +    int seed_err = ENOENT;
 +    for (size_t i = 0; i < sizeof(runtime_roots) / sizeof(runtime_roots[0]); i++) {
-+        if (snprintf(seed_xcl, sizeof(seed_xcl), "%s/data-seed/prefix/drive_c/XCL", runtime_roots[i]) >=
-+                (int)sizeof(seed_xcl) ||
-+            snprintf(seed_stamp, sizeof(seed_stamp), "%s/runtime-stamp.txt", seed_xcl) >= (int)sizeof(seed_stamp)) {
++        if (snprintf(seed_ucl, sizeof(seed_ucl), "%s/data-seed/prefix/drive_c/UCL", runtime_roots[i]) >=
++                (int)sizeof(seed_ucl) ||
++            snprintf(seed_stamp, sizeof(seed_stamp), "%s/runtime-stamp.txt", seed_ucl) >= (int)sizeof(seed_stamp)) {
 +            seed_err = ENAMETOOLONG;
 +        } else if (trinityxsx_read_stamp(seed_stamp, a, sizeof(a), &la) != 0) {
 +            seed_err = errno;
@@ -633,14 +633,14 @@ index 55a1a8a..b5cd4e6 100644
 +    if (trinityxsx_read_stamp(dst_stamp, b, sizeof(b), &lb) != 0) dst_err = errno;
 +    if (dst_err == 0 && lb == la && memcmp(a, b, la) == 0) {
 +        trinityxsx_startup("runtime-current-elevated", 0, (int)getuid());
-+        PS5LOG_LOG("PW_WINE64 runtime_sync status=current seed=%s uid=%ld", seed_xcl, (long)getuid());
++        PS5LOG_LOG("PW_WINE64 runtime_sync status=current seed=%s uid=%ld", seed_ucl, (long)getuid());
 +        return;
 +    }
 +    PS5LOG_LOG("PW_WINE64 runtime_sync status=copying seed=%s dst=%s dst_stamp_errno=%d dst_stamp_len=%u uid=%ld",
-+               seed_xcl, dst_xcl, dst_err, dst_err ? 0u : (unsigned)lb, (long)getuid());
++               seed_ucl, dst_ucl, dst_err, dst_err ? 0u : (unsigned)lb, (long)getuid());
 +    (void)mkdir(dst_prefix, 0777);
 +    (void)mkdir(dst_drive_c, 0777);
-+    if (trinityxsx_copy_xcl_tree(seed_xcl, dst_xcl, 1) != 0) {
++    if (trinityxsx_copy_ucl_tree(seed_ucl, dst_ucl, 1) != 0) {
 +        int err = errno;
 +        trinityxsx_startup("runtime-sync-elevated", 1, err);
 +        PS5LOG_LOG("PW_WINE64 runtime_sync status=copy-failed errno=%d uid=%ld", err, (long)getuid());
@@ -653,7 +653,7 @@ index 55a1a8a..b5cd4e6 100644
 +        return;
 +    }
 +    trinityxsx_startup("runtime-updated-elevated", 0, (int)getuid());
-+    PS5LOG_LOG("PW_WINE64 runtime_sync status=updated seed=%s uid=%ld", seed_xcl, (long)getuid());
++    PS5LOG_LOG("PW_WINE64 runtime_sync status=updated seed=%s uid=%ld", seed_ucl, (long)getuid());
 +}
 +
 +/* If the single-program fixed profile (e.g. trinityxsx-library) is missing or

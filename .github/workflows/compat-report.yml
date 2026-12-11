@@ -2,7 +2,7 @@
 # or updates the game in library/compat.toml and the table in docs/COMPATIBILITY.md.
 #
 # The issue body is untrusted: it reaches tools/compat.py only through an environment variable, is
-# parsed there (never run by the shell), and only allowlisted xcl.toml keys are taken from it. The
+# parsed there (never run by the shell), and only allowlisted ucl.toml keys are taken from it. The
 # result is a PR that a maintainer reviews before anything reaches users.
 name: Compatibility report to PR
 
@@ -76,7 +76,7 @@ jobs:
           {
             echo "Adds the verified compatibility report #${ISSUE_NUMBER} to \`library/compat.toml\` and \`docs/COMPATIBILITY.md\`: **${TARGET}**."
             echo
-            echo "Check before merging: that this is the game of the report, the status, the notes (taken from the report), and any \`[title.xcl]\` preset (only values that differ from the PS5 defaults are taken)."
+            echo "Check before merging: that this is the game of the report, the status, the notes (taken from the report), and any \`[title.ucl]\` preset (only values that differ from the PS5 defaults are taken)."
             echo
             echo "CI does not start on its own for a pull request made by GitHub Actions: close and reopen this PR to run it."
             echo
