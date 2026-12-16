@@ -426,6 +426,77 @@ def rebase_patch_series(
     return True, dropped, detail, (refreshed if needs_refresh else [])
 
 
+def _is_git_ancestor(repo_dir: Path, ancestor: str, descendant: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", ancestor, descendant],
+            capture_output=True,
+            env=git_env(),
+        ).returncode
+        == 0
+    )
+
+
+def resolve_submodule_override(
+    sub_dir: Path,
+    sub_rev: str,
+    old_submodule_rev: str | None,
+    submodule_pin_key: str | None,
+    submodule_rel: str,
+) -> tuple[str, str | None, str | None, str | None]:
+    """Resolve a submodule's recorded gitlink (`sub_rev`) against an existing pin (`old_submodule_rev`).
+
+    Returns `(effective_rev, pin_update, note, conflict_msg)`:
+    - Equal pin: no update, no note.
+    - Explicit override ahead of `sub_rev` (`sub_rev` is an ancestor of `old_submodule_rev`):
+      checks out `old_submodule_rev` to verify it resolves cleanly, keeps the pin unchanged, and
+      logs a note so weekly sync never silently downgrades an intentional override.
+    - Parent caught up / fast-forwarded (`old_submodule_rev` is an ancestor of `sub_rev`):
+      advances the pin to `sub_rev`.
+    - Diverged histories: fails closed with `conflict_msg`.
+    """
+    if not old_submodule_rev:
+        return sub_rev, (sub_rev if submodule_pin_key else None), None, None
+    if sub_rev == old_submodule_rev:
+        return sub_rev, None, None, None
+
+    key = submodule_pin_key or submodule_rel
+    if subprocess.run(
+        ["git", "-C", str(sub_dir), "cat-file", "-e", f"{old_submodule_rev}^{{commit}}"],
+        capture_output=True,
+        env=git_env(),
+    ).returncode != 0 or subprocess.run(
+        ["git", "-C", str(sub_dir), "cat-file", "-e", f"{sub_rev}^{{commit}}"],
+        capture_output=True,
+        env=git_env(),
+    ).returncode != 0:
+        sub_url = subprocess.check_output(
+            ["git", "-C", str(sub_dir), "remote", "get-url", "origin"], text=True, env=git_env()
+        ).strip()
+        fetch_commits_with_history(sub_dir, sub_url, [old_submodule_rev, sub_rev])
+
+    if _is_git_ancestor(sub_dir, sub_rev, old_submodule_rev):
+        subprocess.run(
+            ["git", "-C", str(sub_dir), "checkout", "-q", old_submodule_rev],
+            check=True,
+            env=git_env(),
+        )
+        note = (
+            f"kept explicit {key} override {old_submodule_rev[:10]} "
+            f"(ahead of {submodule_rel} {sub_rev[:10]})"
+        )
+        return old_submodule_rev, None, note, None
+
+    if _is_git_ancestor(sub_dir, old_submodule_rev, sub_rev):
+        return sub_rev, (sub_rev if submodule_pin_key else None), None, None
+
+    conflict = (
+        f"{submodule_rel}: explicit {key} override {old_submodule_rev[:10]} "
+        f"diverged from submodule {sub_rev[:10]}"
+    )
+    return old_submodule_rev, None, None, conflict
+
+
 def check_patched_git_repo(
     name: str,
     repo_url: str,
@@ -457,6 +528,7 @@ def check_patched_git_repo(
             init_clean_git_repo(repo_dir)
             fetch_commits_with_history(repo_dir, repo_url, [old_rev, new_rev])
             extra: dict[str, str] = {}
+            sub_note: str | None = None
             if submodule_rel:
                 subprocess.run(["git", "-C", str(repo_dir), "checkout", "-q", new_rev], check=True, env=git_env())
                 subprocess.run(
@@ -465,15 +537,16 @@ def check_patched_git_repo(
                 )
                 sub_dir = repo_dir / submodule_rel
                 sub_rev = subprocess.check_output(["git", "-C", str(sub_dir), "rev-parse", "HEAD"], text=True).strip()
-                if submodule_pin_key and sub_rev != old_submodule_rev:
-                    extra[submodule_pin_key] = sub_rev
-                if sub_patches and old_submodule_rev and sub_rev != old_submodule_rev:
-                    sub_url = subprocess.check_output(
-                        ["git", "-C", str(sub_dir), "remote", "get-url", "origin"], text=True
-                    ).strip()
-                    fetch_commits_with_history(sub_dir, sub_url, [old_submodule_rev, sub_rev])
+                effective_sub_rev, sub_pin_update, sub_note, sub_conflict = resolve_submodule_override(
+                    sub_dir, sub_rev, old_submodule_rev, submodule_pin_key, submodule_rel,
+                )
+                if sub_conflict:
+                    return RepoResult(name, old_rev, new_rev, "conflict", sub_conflict)
+                if submodule_pin_key and sub_pin_update:
+                    extra[submodule_pin_key] = sub_pin_update
+                if sub_patches and old_submodule_rev and effective_sub_rev != old_submodule_rev:
                     sub_ok, _, sub_msg, _ = rebase_patch_series(
-                        sub_dir, old_submodule_rev, sub_rev, sub_patches,
+                        sub_dir, old_submodule_rev, effective_sub_rev, sub_patches,
                         use_git_am=True, target_hint="dxil-spirv",
                     )
                     if not sub_ok:
@@ -490,6 +563,8 @@ def check_patched_git_repo(
             )
             if not ok:
                 return RepoResult(name, old_rev, new_rev, "conflict", detail)
+            if sub_note:
+                detail = f"{detail}; {sub_note}" if detail else sub_note
             return RepoResult(
                 name,
                 old_rev,

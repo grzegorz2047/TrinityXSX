@@ -21,6 +21,7 @@ from tools.sync_upstream import (
     init_clean_git_repo,
     read_pins,
     rebase_patch_series,
+    resolve_submodule_override,
     update_pins_file,
     write_refreshed_patches,
 )
@@ -227,6 +228,51 @@ class SyncAndRebaseTests(unittest.TestCase):
 
         # 5. Abort on clean state is a safe no-op
         self.assertEqual(cmd_abort(target, work_root=work_root), 0)
+
+    def test_resolve_submodule_override_preserves_ahead_advances_ff_and_flags_divergence(self) -> None:
+        sub = self.root / "dxil-spirv"
+        init_clean_git_repo(sub)
+        c1 = _commit_file(sub, "dxil.cpp", "v1\n", "c1")
+        c2 = _commit_file(sub, "dxil.cpp", "v2\n", "c2")
+        c3 = _commit_file(sub, "dxil.cpp", "v3\n", "c3")
+        _git(sub, "checkout", "-q", "-b", "alt", c1)
+        c_div = _commit_file(sub, "dxil.cpp", "alt\n", "diverged")
+        _git(sub, "checkout", "-q", c2)
+
+        # 1. Equal pin -> no update, no note.
+        eff, upd, note, conflict = resolve_submodule_override(
+            sub, c2, c2, "DXIL_SPIRV_REV", "subprojects/dxil-spirv"
+        )
+        self.assertEqual((eff, upd, note, conflict), (c2, None, None, None))
+
+        # 2. Explicit override ahead of submodule gitlink (c3 ahead of c2) -> keep c3, verify checkout, log note.
+        eff, upd, note, conflict = resolve_submodule_override(
+            sub, c2, c3, "DXIL_SPIRV_REV", "subprojects/dxil-spirv"
+        )
+        self.assertEqual(eff, c3)
+        self.assertIsNone(upd)
+        self.assertIsNone(conflict)
+        self.assertIsNotNone(note)
+        self.assertIn("kept explicit DXIL_SPIRV_REV override", note)
+        self.assertEqual(_git(sub, "rev-parse", "HEAD"), c3)
+
+        # 3. Submodule fast-forwarded past old pin (c1 -> c3) -> advance pin to c3.
+        _git(sub, "checkout", "-q", c3)
+        eff, upd, note, conflict = resolve_submodule_override(
+            sub, c3, c1, "DXIL_SPIRV_REV", "subprojects/dxil-spirv"
+        )
+        self.assertEqual((eff, upd, note, conflict), (c3, c3, None, None))
+
+        # 4. Diverged histories (c_div vs c2) -> fail closed with conflict.
+        _git(sub, "checkout", "-q", c2)
+        eff, upd, note, conflict = resolve_submodule_override(
+            sub, c2, c_div, "DXIL_SPIRV_REV", "subprojects/dxil-spirv"
+        )
+        self.assertEqual(eff, c_div)
+        self.assertIsNone(upd)
+        self.assertIsNone(note)
+        self.assertIsNotNone(conflict)
+        self.assertIn("diverged", conflict)
 
 
 if __name__ == "__main__":
