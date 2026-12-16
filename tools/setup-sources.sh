@@ -57,6 +57,11 @@ fi
 if [ -z "$only" ] || [ "$only" = vkd3d ]; then
   if fetch "$VKD3D_REPO" "$VKD3D_REV" "$dest/vkd3d-proton"; then
     git -C "$dest/vkd3d-proton" submodule update -q --init --recursive --depth 1
+    if [ "$(git -C "$dest/vkd3d-proton/subprojects/dxil-spirv" rev-parse HEAD)" != "$DXIL_SPIRV_REV" ]; then
+      git -C "$dest/vkd3d-proton/subprojects/dxil-spirv" fetch -q --depth 1 origin "$DXIL_SPIRV_REV"
+      git -C "$dest/vkd3d-proton/subprojects/dxil-spirv" checkout -q "$DXIL_SPIRV_REV"
+      git -C "$dest/vkd3d-proton/subprojects/dxil-spirv" submodule update -q --init --recursive --depth 1
+    fi
     [ "$(git -C "$dest/vkd3d-proton/subprojects/dxil-spirv" rev-parse HEAD)" = "$DXIL_SPIRV_REV" ] ||
       { echo "dxil-spirv is not at $DXIL_SPIRV_REV" >&2; exit 1; }
     git -C "$dest/vkd3d-proton" am -q "$root"/patches/vkd3d-proton/*.patch
