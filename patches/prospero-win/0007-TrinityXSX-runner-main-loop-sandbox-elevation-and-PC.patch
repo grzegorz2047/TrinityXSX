@@ -1,17 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@localhost>
-Date: Sun, 29 Nov 2026 02:29:24 +0100
+Date: Wed, 16 Dec 2026 12:32:03 +0100
 Subject: [PATCH] TrinityXSX runner main loop, sandbox, elevation, and PC
- handoff hooks
 
-Use the PPSA83601 title sandbox, enable lapy elevation and server startup
-diagnostics, raise RLIMIT_NOFILE, sync bundled UCL runtime/RADV cache, and
-wire Touchpad menu, toast notifications, netinput/webinput, and PC/GOG handoff.
 ---
  native/pw_diagnostics.c |   15 +-
- native/wine64_main.c    | 1585 +++++++++++++++++++++++++++++++++++++--
+ native/wine64_main.c    | 1593 +++++++++++++++++++++++++++++++++++++--
  src/pw_wine_start.h     |    2 +-
- 3 files changed, 1522 insertions(+), 80 deletions(-)
+ 3 files changed, 1526 insertions(+), 84 deletions(-)
 
 diff --git a/native/pw_diagnostics.c b/native/pw_diagnostics.c
 index c8a202e..ea9b743 100644
@@ -61,7 +57,7 @@ index c8a202e..ea9b743 100644
  }
  
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 55a1a8a..dc14056 100644
+index 8253d89..054453e 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -9,8 +9,8 @@
@@ -1355,7 +1351,7 @@ index 55a1a8a..dc14056 100644
      /* [input] player2: a second signed-in user's DualSense as more keys. */
      static PwPadPs5 pad2;
      static PwGameInput game_input2;
-@@ -1060,21 +2102,23 @@ int main(int argc, char **argv)
+@@ -1072,21 +2114,23 @@ int main(int argc, char **argv)
      PwPadPs5Ops pad_ops;
      int status, video_status = PW_ERR_STATE, pad_status = PW_ERR_STATE, hid_status = PW_ERR_STATE;
      uint64_t close_requested = 0, combo_ticks = 0, started = now_ns();
@@ -1385,7 +1381,7 @@ index 55a1a8a..dc14056 100644
      PS5LOG_LOG("PW_WINE64 args argc=%d mode=%s profile=%s cycle=%u refused=%u", argc,
                 launch.mode == PW_WINE_LAUNCH_GAME ? "game" : "launcher",
                 launch.app ? launch.app->id : "-", (unsigned)launch.cycle, launch.refused);
-@@ -1142,10 +2186,12 @@ int main(int argc, char **argv)
+@@ -1154,10 +2198,12 @@ int main(int argc, char **argv)
                         copied, game->app.architecture == PW_APP_ARCH_PE32 ? "pe32" : "pe64");
              if (provider_status != PW_OK) return 1;
          }
@@ -1402,15 +1398,15 @@ index 55a1a8a..dc14056 100644
              extra[config.extra_env_count++] = (PwWineStartEnv){ "SDL_JOYSTICK_RAWINPUT", "0" };
          /* [runtime]: opt-in runtime settings for this game. */
          {
-@@ -1230,6 +2276,7 @@ int main(int argc, char **argv)
-                    effective_dll_overrides[0] ? effective_dll_overrides : "-");
+@@ -1242,6 +2288,7 @@ int main(int argc, char **argv)
+                    (unsigned)game_input.rumble, effective_dll_overrides[0] ? effective_dll_overrides : "-");
          /* What Wine gives the game as NumberOfProcessors. */
          PS5LOG_LOG("PW_WINE64 cpus online=%ld", sysconf(_SC_NPROCESSORS_ONLN));
 +        raise_nofile_limit();
          {
              /* The temp folders the prefix names, which a prefix made on the
               * PC may lack on the console (src/pw_prefix_temp.h). */
-@@ -1260,12 +2307,17 @@ int main(int argc, char **argv)
+@@ -1272,12 +2319,17 @@ int main(int argc, char **argv)
      {
          static PwFdForward forward_stderr = { -1, "WINESERVER" }, forward_stdout = { -1, "STDOUT" };
          status = capture_fd(2, &forward_stderr);
@@ -1428,7 +1424,7 @@ index 55a1a8a..dc14056 100644
      PS5LOG_LOG("PW_WINE64 load status=%d stage=%d module=0x%x segments=%u module_start=%d "
                 "adopted=%d stats=%d", status, start.stage, (unsigned)start.module,
                 start.segment_count, start.module_start_result, start.adopted != NULL,
-@@ -1283,19 +2335,32 @@ int main(int argc, char **argv)
+@@ -1295,9 +2347,11 @@ int main(int argc, char **argv)
              (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_set_present_sink");
          post_input = (int (*)(const PwWineInput *))
              (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_post_input");
@@ -1443,7 +1439,9 @@ index 55a1a8a..dc14056 100644
              set_pad = (void (*)(const PwWinePad *))
                  (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_set_pad");
              rumble = (int (*)(uint32_t *, uint32_t *))
-                 (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_rumble");
+@@ -1315,11 +2369,22 @@ int main(int argc, char **argv)
+                 if (!pads_wanted) set_pad_at = NULL;
+             }
          }
 -        if (game && game->display.menu) {
 -            set_menu = (void (*)(const struct pw_title_menu *))
@@ -1468,7 +1466,7 @@ index 55a1a8a..dc14056 100644
          video_status = pw_videoout_ps5_open(&video);
          pad_status = pw_pad_ps5_platform_ops(&pad_ops);
          if (pad_status == PW_OK)
-@@ -1316,6 +2381,47 @@ int main(int argc, char **argv)
+@@ -1341,6 +2406,47 @@ int main(int argc, char **argv)
               * dialog over the game and the title types what comes back. */
              osk_status = pw_osk_ps5_open(&osk_ps5, pw_osk_ps5_system_ops(osk_log), user);
              game_menu.keyboard = osk_status == PW_OK;
@@ -1516,7 +1514,7 @@ index 55a1a8a..dc14056 100644
          }
          {
              uint8_t *storage = mmap(NULL, 2u * PW_WINE64_MAX_FRAME, PROT_READ | PROT_WRITE,
-@@ -1332,11 +2438,11 @@ int main(int argc, char **argv)
+@@ -1357,11 +2463,11 @@ int main(int argc, char **argv)
              if (set_release) set_release(wine_release_display, NULL);
          }
          PS5LOG_LOG("PW_WINE64 display present_sink=%d frames=%d post_input=%d xinput=%d video=%s "
@@ -1531,7 +1529,7 @@ index 55a1a8a..dc14056 100644
          if (player2)
              PS5LOG_LOG("PW_WINE64 pad2 status=%s user=%d", pw_result_name(pad2_status),
                         (int)pad2.user_id);
-@@ -1363,10 +2469,12 @@ int main(int argc, char **argv)
+@@ -1388,10 +2494,12 @@ int main(int argc, char **argv)
                         mapped == 0 ? host_dir : "-", cwd_status);
          }
          status = pw_wine_start_environment(&start, &config, &ops);
@@ -1544,7 +1542,7 @@ index 55a1a8a..dc14056 100644
          PS5LOG_LOG("PW_WINE64 run status=%d", status);
      }
  #if PW_WINE64_SCRIPT
-@@ -1417,6 +2525,101 @@ int main(int argc, char **argv)
+@@ -1443,6 +2551,101 @@ int main(int argc, char **argv)
                  else refused++;
              }
          }
@@ -1646,7 +1644,7 @@ index 55a1a8a..dc14056 100644
  #if PW_WINE64_SCRIPT
          while (post_input && script_key_next < script_key_count &&
                 now - script_start_ns >= script_keys[script_key_next].at_ns) {
-@@ -1465,28 +2668,176 @@ int main(int argc, char **argv)
+@@ -1491,30 +2694,178 @@ int main(int argc, char **argv)
                  pad_state = state;
              }
          }
@@ -1666,6 +1664,7 @@ index 55a1a8a..dc14056 100644
 +        static char menu_telemetry[128] = "";
 +        static char menu_notice[128] = "";
          const PwPadPs5 *seen = &pad;
+         int menu_open = 0;
 -        if (pad_read && (set_menu || osk_status == PW_OK)) {
 +        if (pad_read) {
              uint32_t held = pad.core.previous_buttons, pressed = pad.core.pressed_edges,
@@ -1689,6 +1688,7 @@ index 55a1a8a..dc14056 100644
  
 -                pw_game_menu_tick(&game_menu, held, pressed, released, &shown, &view);
 -                set_menu(&shown);
+-                menu_open = shown.open != 0;
 +            {
 +                PwGameMenuView view;
 +                int was_open = game_menu.open;
@@ -1705,6 +1705,7 @@ index 55a1a8a..dc14056 100644
 +                pw_game_menu_tick(&game_menu, held, pressed, released,
 +                                  touchpad_for_game, &menu_snapshot, &view);
 +                if (set_menu) set_menu(&menu_snapshot);
++                menu_open = menu_snapshot.open != 0;
                  held = view.held;
                  pressed = view.pressed;
                  released = view.released;
@@ -1834,7 +1835,7 @@ index 55a1a8a..dc14056 100644
              }
              if (osk_status == PW_OK) {
                  PwOskView view;
-@@ -1506,28 +2857,55 @@ int main(int argc, char **argv)
+@@ -1534,13 +2885,35 @@ int main(int argc, char **argv)
                  game_pad.l2 = game_pad.r2 = 0;
              }
              seen = &game_pad;
@@ -1872,15 +1873,14 @@ index 55a1a8a..dc14056 100644
  #if PW_WINE64_SCRIPT
              scripted = script_input.pad_events != 0;
              connected = pw_wine_script_pad(&state, connected, &script_pad, scripted);
- #endif
-             if (pad_read || scripted) set_pad(connected ? &state : NULL);
+@@ -1595,26 +2968,31 @@ int main(int argc, char **argv)
+                                              (uint8_t)((right >> 8) * game_input.rumble / PW_GAME_RUMBLE_MAX));
+             }
          }
 -        if (pad_read) {
 -            size_t count = pw_wine_game_inputs(&game_input, seen->core.pressed_edges,
 -                                               seen->core.released_edges, events,
--                                               sizeof(events) / sizeof(events[0]) - 1);
--            if (game_input.mouse != PW_GAME_STICK_NONE) {
--                const PwPadPs5Stick *stick = game_input.mouse == PW_GAME_STICK_LEFT ?
+-                                               sizeof(events) / sizeof(events[0]) - 5);
 +        if (pad_read && !pc_hide_pad) {
 +            const PwGameInput *active_input = live_mouse_kb
 +                ? &mouse_kb_input
@@ -1888,8 +1888,24 @@ index 55a1a8a..dc14056 100644
 +            size_t count = active_input
 +                ? pw_wine_game_inputs(active_input, seen->core.pressed_edges,
 +                                      seen->core.released_edges, events,
-+                                      sizeof(events) / sizeof(events[0]) - 1)
++                                      sizeof(events) / sizeof(events[0]) - 5)
 +                : 0;
+             /* [input] keyboard_stick: one stick drives the four direction
+              * keys (WASD by default), for games that read the keyboard for
+              * movement and cannot use a stick axis. */
+-            if (game_input.keyboard_stick != PW_GAME_STICK_NONE) {
++            if (active_input && active_input->keyboard_stick != PW_GAME_STICK_NONE && !pc_pad_handoff) {
+                 const PwPadPs5Stick *key_stick =
+-                    game_input.keyboard_stick == PW_GAME_STICK_LEFT ?
++                    active_input->keyboard_stick == PW_GAME_STICK_LEFT ?
+                     &seen->left_stick : &seen->right_stick;
+-                count += pw_wine_keyboard_stick_step(&game_input, key_stick->x, key_stick->y, 1,
++                count += pw_wine_keyboard_stick_step(active_input, key_stick->x, key_stick->y, 1,
+                                                     &keyboard_stick_state, &events[count],
+                                                     sizeof(events) / sizeof(events[0]) - count - 1);
+             }
+-            if (game_input.mouse != PW_GAME_STICK_NONE) {
+-                const PwPadPs5Stick *stick = game_input.mouse == PW_GAME_STICK_LEFT ?
 +            if (active_input && active_input->mouse != PW_GAME_STICK_NONE && !pc_pad_handoff) {
 +                const PwPadPs5Stick *stick = active_input->mouse == PW_GAME_STICK_LEFT ?
                                               &seen->left_stick : &seen->right_stick;
@@ -1899,7 +1915,7 @@ index 55a1a8a..dc14056 100644
                                                        PW_WINE64_TICK_US, &events[count]);
              }
              for (size_t i = 0; i < count; i++) {
-@@ -1610,23 +2988,79 @@ int main(int argc, char **argv)
+@@ -1709,23 +3087,79 @@ int main(int argc, char **argv)
              PS5LOG_LOG("PW_WINE64 display released to vulkan close=%s shown=%llu",
                         pw_result_name(closed), (unsigned long long)shown);
          }
@@ -1981,7 +1997,7 @@ index 55a1a8a..dc14056 100644
          }
          if (!presented) usleep(PW_WINE64_TICK_US);
  
-@@ -1732,6 +3166,7 @@ int main(int argc, char **argv)
+@@ -1834,6 +3268,7 @@ int main(int argc, char **argv)
          }
      }
      PS5LOG_LOG("PW_WINE64 done status=%d stage=%d", status, start.stage);

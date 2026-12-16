@@ -1,20 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Grzegorz <grzegorz2047@gmail.com>
-Date: Mon, 30 Nov 2026 14:42:38 +0100
+From: TrinityXSX <trinityxsx@localhost>
+Date: Wed, 16 Dec 2026 12:32:04 +0100
 Subject: [PATCH] Log direct-memory bytes by mapping kind and unique physical
- union in log_page_tables
 
-Reuse the existing sceKernelVirtualQuery walk in log_page_tables() to share
-pw_page_table_is_radv() with radv_maps and log PW_WINE64 dmem_by_kind with
-both virtual mapping sums (va(...)) and deduplicated physical direct-memory
-ranges by offset (phys_unique=...(cpu_only=... gpu=... radv=... noaccess=...))
-with zero extra syscalls.
 ---
  native/wine64_main.c | 19 ++++++++++++++++++-
  1 file changed, 18 insertions(+), 1 deletion(-)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index cfbee03..a3d7560 100644
+index e91c0c7..34b53de 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -551,7 +551,7 @@ static void log_page_tables(void)

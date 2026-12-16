@@ -1,19 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Grzegorz <grzegorz2047@gmail.com>
-Date: Mon, 30 Nov 2026 07:34:46 +0100
+From: TrinityXSX <trinityxsx@localhost>
+Date: Wed, 16 Dec 2026 12:32:04 +0100
 Subject: [PATCH] Log exact PS5 hardware page-table stats and 2 MiB
- direct-memory headroom
 
-Extend log_page_tables() in native/wine64_main.c to also query the PS5
-kernel's exact CPU/GPU page-table pools via sceKernelGetPageTableStats,
-the largest contiguous 2 MiB direct-memory block via
-sceKernelAvailableDirectMemorySize, and the direct/RADV mapping counts.
 ---
  native/wine64_main.c | 24 ++++++++++++++++++++----
  1 file changed, 20 insertions(+), 4 deletions(-)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 938a367..2de8587 100644
+index 2cb58c3..c551147 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -296,6 +296,9 @@ int32_t sceKernelLoadStartModule(const char *path, size_t argc, const void *argv

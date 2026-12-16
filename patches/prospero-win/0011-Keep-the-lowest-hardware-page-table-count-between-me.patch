@@ -1,28 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TrinityXSX <trinityxsx@users.noreply.github.com>
-Date: Mon, 30 Nov 2026 07:38:41 +0100
+From: TrinityXSX <trinityxsx@localhost>
+Date: Wed, 16 Dec 2026 12:32:04 +0100
 Subject: [PATCH] Keep the lowest hardware page-table count between memory
- ticks
 
-0010 asks sceKernelGetPageTableStats once per memory tick, 300 ticks
-apart. A title that runs out of page tables stops within a second of
-the failing allocation, so the last count logged can be seconds older
-than the moment it ran out.
-
-The count is now also asked every 30 ticks, with the flexible-memory
-check. note_page_table_stats keeps the lowest free count of each side,
-which the memory tick logs after 0010's line (PW_WINE64
-page_tables_low_water), and logs at once the first time either side has
-fewer than 512 free (PW_WINE64 page_tables_low). An answer that fails or
-has no total is left out.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  native/wine64_main.c | 38 ++++++++++++++++++++++++++++++++++++++
  1 file changed, 38 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 2de8587..2a1a5d7 100644
+index c551147..002a9c3 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -374,6 +374,39 @@ static uint64_t now_ns(void)
@@ -76,7 +62,7 @@ index 2de8587..2a1a5d7 100644
  }
  
  /* [runtime] fast_clock: the readers pw_tsc_measure takes. */
-@@ -3184,6 +3221,7 @@ int main(int argc, char **argv)
+@@ -3286,6 +3323,7 @@ int main(int argc, char **argv)
                  static int holders_logged;
                  size_t flexible = 0;
  
