@@ -1,29 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TrinityXSX <trinityxsx@users.noreply.github.com>
-Date: Sun, 29 Nov 2026 23:47:55 +0100
+From: TrinityXSX <trinityxsx@localhost>
+Date: Wed, 16 Dec 2026 12:32:05 +0100
 Subject: [PATCH] Finish an interrupted first-time setup once Lapy has elevated
- the runner
 
-eboot.bin copies the seed to /data/homebrew/PPSA83601 as the sandbox
-user. Where the system owns that folder or files in it (a ProsperoStore
-install extracts there; an FTP upload or an older version can leave UID 0
-files) the copy is refused with EPERM part-way, and since a half-copied
-prefix is never copied again, every later start ended with
-library-incomplete and the home screen.
-
-eboot.bin now hands such a start over to the runner. Once elevated, the
-runner copies whatever the seed's prefix/ and profiles/ have that the
-storage lacks, keeping every existing file (saves, settings), leaves
-runtime-stamp.txt to the runtime sync, gives the folders mode 0777 so the
-sandbox user may write there on later starts, and marks the prefix
-complete (prefix/.trinityxsx-seed-complete) so the walk runs once. A copy
-that still fails says why in TRINITYXSX-PROBLEM.txt.
 ---
  native/wine64_main.c | 104 +++++++++++++++++++++++++++++++++++++++++++
  1 file changed, 104 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 507c632..e909a55 100644
+index 4b4262f..ccf037e 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -1346,6 +1346,109 @@ static int trinityxsx_copy_ucl_tree(const char *src_dir, const char *dst_dir, in

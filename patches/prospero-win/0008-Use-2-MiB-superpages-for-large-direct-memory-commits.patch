@@ -1,18 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Grzegorz <grzegorz2047@gmail.com>
-Date: Mon, 30 Nov 2026 06:37:53 +0100
+From: TrinityXSX <trinityxsx@localhost>
+Date: Wed, 16 Dec 2026 12:32:03 +0100
 Subject: [PATCH] Use 2 MiB superpages for large direct-memory commits on PS5
 
-On PS5, each process shares a fixed pool of 16,384 hardware CPU page tables
-and 16,384 GPU page tables. Previously, pw_wine_dmem_ps5 allocated and mapped
-every direct-memory commit with 16 KiB alignment, so multi-MiB and multi-GiB
-commitments (such as 3+ GiB contiguous windows or coalesced memory pools)
-burned one L1 hardware page table per 2 MiB (thousands of page tables).
-
-Isolate any 2 MiB-aligned interior span in pw_wine_dmem when the run table
-has room, and request 2 MiB physical/map alignment in pw_wine_dmem_ps5 for
-whole 2 MiB multiples with automatic fallback to 16 KiB on fragmentation or
-kernel refusal.
 ---
  tests/test_pw_wine_dmem.c     | 42 ++++++++++++++++++++++++++
  tests/test_pw_wine_dmem_ps5.c | 57 +++++++++++++++++++++++++++++++----

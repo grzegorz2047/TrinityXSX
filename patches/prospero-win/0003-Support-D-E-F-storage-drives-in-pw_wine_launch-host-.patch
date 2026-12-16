@@ -1,10 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@localhost>
-Date: Sun, 29 Nov 2026 02:29:23 +0100
+Date: Wed, 16 Dec 2026 12:32:01 +0100
 Subject: [PATCH] Support D/E/F storage drives in pw_wine_launch host paths
 
-Translate /mnt/ext0, /mnt/ext1, and /mnt/usb0 host paths onto canonical
-D:/, E:/, and F:/ Wine drives instead of Z:.
 ---
  src/pw_wine_launch.c        | 3 +++
  tests/test_pw_wine_launch.c | 9 ++++++++-

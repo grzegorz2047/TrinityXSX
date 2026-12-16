@@ -1,11 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@localhost>
-Date: Sun, 29 Nov 2026 02:29:24 +0100
+Date: Wed, 16 Dec 2026 12:32:01 +0100
 Subject: [PATCH] Extend Touchpad quick menu, HUD telemetry, renderer, and
- spinner
 
-Add Restart Game, diagnostic dump, live Gamepad/Mouse+KB toggle, exit
-confirmations, HUD metrics, and spinner status updates.
 ---
  src/pw_game_menu.c        | 255 ++++++++++++++++++++++++++++++++------
  src/pw_game_menu.h        |  64 ++++++----

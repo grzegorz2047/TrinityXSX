@@ -1,31 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TrinityXSX <trinityxsx@users.noreply.github.com>
-Date: Sun, 29 Nov 2026 23:40:11 +0100
+From: TrinityXSX <trinityxsx@localhost>
+Date: Wed, 16 Dec 2026 12:32:05 +0100
 Subject: [PATCH] Explain startup failures with a notification and
- TRINITYXSX-PROBLEM.txt
 
-A failure while TrinityXSX starts used to end on the PS5 home screen with
-nothing on screen; the reason was only in startup.log, as a code. Now the
-runner shows a PS5 notification and writes TRINITYXSX-PROBLEM.txt in the
-storage root (when /data is visible) in plain language: what happened,
-why it usually happens, what to try. The texts are TrinityXSX's
-standalone/native/trinityxsx_problem.c, built into the runner; the first
-failure of a run is kept, so a later effect does not replace its cause.
-
-- Lapy did not elevate: an explicit "elevation-failed" startup.log line
-  (helper errno, completed) instead of only the Wine failure that
-  follows, and an explanation by error (nothing on port 9021, the helper
-  closed - often a firmware Lapy does not support yet -, a time-out).
-- The profile catalog or the fixed profile cannot be read
-  ("startup-blocked" line).
-- Wine fails to load, set up its environment or start its thread.
-- The library's Wine ends within 15 s of the start.
 ---
  native/wine64_main.c | 34 ++++++++++++++++++++++++++++++++++
  1 file changed, 34 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index a3d7560..507c632 100644
+index 34b53de..4b4262f 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -255,6 +255,19 @@ static void trinityxsx_write_startup(const char *line, size_t length)
@@ -76,7 +59,7 @@ index a3d7560..507c632 100644
      if (status != 0) return -1;
      trinityxsx_sync_runtime_elevated(library_root);
      status = pw_wine_library_load(&library, library_root);
-@@ -2330,6 +2357,8 @@ int main(int argc, char **argv)
+@@ -2342,6 +2369,8 @@ int main(int argc, char **argv)
      pw_osk_ps5_preload(osk_log);
      if (open_library() != 0) {
          PS5LOG_LOG("PW_WINE64 startup blocked reason=library-unavailable root=%s", library_root);
@@ -85,7 +68,7 @@ index a3d7560..507c632 100644
          ps5log_close("library-unavailable");
          return 1;
      }
-@@ -2346,6 +2375,8 @@ int main(int argc, char **argv)
+@@ -2358,6 +2387,8 @@ int main(int argc, char **argv)
          for (uint32_t i = 0; i < catalog_count; i++)
              if (!strcmp(catalog[i].id, fixed_profile)) restart_title(&catalog[i], launch.cycle, "fixed-profile");
          PS5LOG_LOG("PW_WINE64 startup blocked reason=no-fixed-profile profile=%s", fixed_profile);
@@ -94,7 +77,7 @@ index a3d7560..507c632 100644
          ps5log_close("no-fixed-profile");
          return 1;
      }
-@@ -2537,6 +2568,7 @@ int main(int argc, char **argv)
+@@ -2549,6 +2580,7 @@ int main(int argc, char **argv)
      status = pw_wine_start_load(&start, &config, &ops);
      trinityxsx_startup("wine-module-load", status, start.stage);
      trinityxsx_startup("wine-module-entry", start.module, start.module_start_result);
@@ -102,7 +85,7 @@ index a3d7560..507c632 100644
      PS5LOG_LOG("PW_WINE64 load status=%d stage=%d module=0x%x segments=%u module_start=%d "
                 "adopted=%d stats=%d", status, start.stage, (unsigned)start.module,
                 start.segment_count, start.module_start_result, start.adopted != NULL,
-@@ -2689,11 +2721,13 @@ int main(int argc, char **argv)
+@@ -2714,11 +2746,13 @@ int main(int argc, char **argv)
          }
          status = pw_wine_start_environment(&start, &config, &ops);
          trinityxsx_startup("wine-environment", status, start.stage);

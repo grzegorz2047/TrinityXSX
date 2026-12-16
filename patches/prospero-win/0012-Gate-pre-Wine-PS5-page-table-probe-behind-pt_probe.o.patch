@@ -1,16 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Grzegorz <grzegorz2047@gmail.com>
-Date: Mon, 30 Nov 2026 09:01:33 +0100
+From: TrinityXSX <trinityxsx@localhost>
+Date: Wed, 16 Dec 2026 12:32:04 +0100
 Subject: [PATCH] Gate pre-Wine PS5 page-table probe behind pt_probe.on and log
- post-munmap stats
 
-Keep normal startup free of direct-memory probe overhead by running probe_gpu_only_page_tables only when <data_root>/pt_probe.on exists, and log u1/u2/u3 page-table counts after each sceKernelMunmap so map30/fix30 deltas are unambiguously separated from prior unmaps.
 ---
  native/wine64_main.c | 119 +++++++++++++++++++++++++++++++++++++++++++
  1 file changed, 119 insertions(+)
 
 diff --git a/native/wine64_main.c b/native/wine64_main.c
-index 2a1a5d7..cfbee03 100644
+index 002a9c3..e91c0c7 100644
 --- a/native/wine64_main.c
 +++ b/native/wine64_main.c
 @@ -298,6 +298,13 @@ int sceKernelGetModuleInfo(int32_t handle, void *info);
@@ -145,7 +143,7 @@ index 2a1a5d7..cfbee03 100644
  /* How many hardware page tables the process's mappings take, estimated from
   * the mappings (pw_page_tables.h): every 2 MiB block mapped other than as one
   * aligned direct-memory superpage takes one, on the CPU and, with GPU access,
-@@ -2202,6 +2320,7 @@ int main(int argc, char **argv)
+@@ -2214,6 +2332,7 @@ int main(int argc, char **argv)
      status = pw_diagnostics_open(library_root, PW_BUILD_ID,
                                   launch.app ? launch.app->id : "launcher", launch.cycle);
      trinityxsx_startup("library-ready", status, launch.mode);
