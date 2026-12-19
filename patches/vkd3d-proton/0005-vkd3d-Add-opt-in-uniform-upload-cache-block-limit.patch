@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@localhost>
+Date: Sat, 19 Dec 2026 17:00:01 +0000
+Subject: [PATCH] vkd3d: Add opt-in uniform upload cache block limit.
+
+Adds opt-in VKD3D_TRINITY_UNIFORM_CACHE_BLOCKS=8 to cap returned uniform upload blocks at 8 instead of 32 (default off).
+---
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -10654,6 +10654,11 @@
+         }
+     }
+ 
++    /* Limit only the idle uniform-upload cache. Keep live command-list
++     * allocations and indirect-preprocess buffers under their existing rules. */
++    if (vkd3d_env_var_as_uint("VKD3D_TRINITY_UNIFORM_CACHE_BLOCKS", 0) == 8)
++        device->scratch_pools[VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD].scratch_buffer_size = 8;
++
+     /* DGC tends to be pretty spammy with indirect buffers.
+      * Tuned for Starfield which is the "worst case scenario" so far. */
+     device->scratch_pools[VKD3D_SCRATCH_POOL_KIND_INDIRECT_PREPROCESS].scratch_buffer_size =
+
+-- 
+2.47.0

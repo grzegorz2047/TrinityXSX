@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@localhost>
+Date: Sat, 19 Dec 2026 17:00:00 +0000
+Subject: [PATCH] vkd3d: Add opt-in small-chunk suballocator size.
+
+Adds opt-in VKD3D_TRINITY_SMALL_CHUNK_MIB=8 to reduce eligible <2 MiB suballocation blocks from 16 MiB to 8 MiB (default off).
+---
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1950,6 +1950,12 @@
+     if ((rc = pthread_mutex_init(&allocator->mutex, NULL)))
+         return hresult_from_errno(rc);
+ 
++    /* Read once per allocator. This policy only changes the backing
++     * allocation for small ranges already eligible for suballocation. */
++    allocator->small_chunk_size = VKD3D_MEMORY_CHUNK_SIZE;
++    if (vkd3d_env_var_as_uint("VKD3D_TRINITY_SMALL_CHUNK_MIB", 0) == 8)
++        allocator->small_chunk_size = 4 * VKD3D_VA_BLOCK_SIZE;
++
+     vkd3d_va_map_init(&allocator->va_map);
+     return S_OK;
+ }
+@@ -1993,7 +1999,7 @@
+     alloc_info.explicit_global_buffer_usage = 0;
+ 
+     if (minimum_size < VKD3D_VA_BLOCK_SIZE)
+-        alloc_info.memory_requirements.size = VKD3D_MEMORY_CHUNK_SIZE;
++        alloc_info.memory_requirements.size = allocator->small_chunk_size;
+     else
+         alloc_info.memory_requirements.size = VKD3D_MEMORY_LARGE_CHUNK_SIZE;
+ 
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -998,6 +998,7 @@
+     struct vkd3d_memory_chunk **chunks;
+     size_t chunks_size;
+     size_t chunks_count;
++    VkDeviceSize small_chunk_size;
+ 
+     struct vkd3d_va_map va_map;
+ 
+
+-- 
+2.47.0
