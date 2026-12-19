@@ -546,6 +546,36 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(build_runner.RELEASE_HASH, pins["PROSPERO_WIN_ZIP_SHA256"])
         self.assertEqual(build_runner.WINE_MONO_VERSION_DEFAULT, pins["WINE_MONO_VERSION"])
 
+    def test_repo_ucl_toml_env_keys_follow_strict_ucl_allowlist(self):
+        import re
+        import tomllib
+
+        repo_root = Path(__file__).resolve().parent.parent
+        key_re = re.compile(r"^UCL_[A-Z0-9_]+$")
+        required_keys = {
+            "UCL_COMPACT_HISTORY_PACK",
+            "UCL_VRAM_POOL_COMPACT",
+            "UCL_SPARSE_COMPACT",
+            "UCL_LIVE_MIP_EVICT",
+            "UCL_PSO_TIGHT_VRAM_EVICT",
+            "UCL_ADAPTIVE_SCRATCH",
+            "UCL_DRIVER_BLOBS_RECLAIM",
+            "UCL_SPLIT_SCRATCH_TOTAL_MB",
+        }
+        for rel in ("configs/game.example.ucl.toml", "configs/minecraft.ucl.toml"):
+            path = repo_root / rel
+            with path.open("rb") as f:
+                data = tomllib.load(f)
+            env = data.get("env")
+            self.assertIsInstance(env, dict, f"{rel} missing [env] table")
+            self.assertTrue(env, f"{rel} [env] table must be non-empty")
+            for k, v in env.items():
+                self.assertRegex(k, key_re, f"{rel} has disallowed [env] key: {k!r}")
+                self.assertIsInstance(v, str, f"{rel} [env] value for {k!r} must be a string")
+                self.assertTrue(v.strip(), f"{rel} [env] value for {k!r} must be non-empty")
+            missing = required_keys - set(env.keys())
+            self.assertFalse(missing, f"{rel} missing required PS5 RAM-slimming keys: {sorted(missing)}")
+
 
 if __name__ == "__main__":
     unittest.main()
