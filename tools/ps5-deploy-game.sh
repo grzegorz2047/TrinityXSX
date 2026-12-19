@@ -93,8 +93,8 @@ desktop = 1920x1080
 mode = xinput
 
 [debug]
-winedebug = err+all
-env = VKD3D_DEBUG=warn
+winedebug = -all
+env = VKD3D_DEBUG=none
 env = VKD3D_LOG_FILE=C:/UCL/vkd3d.log
 EOF
 if [ -n "$dry" ]; then echo "--- profile (dry run, nothing uploaded)"; cat "$profile"; exit 0; fi

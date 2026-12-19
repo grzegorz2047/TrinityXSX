@@ -67,8 +67,8 @@ desktop = 1920x1080
 mode = xinput
 
 [debug]
-winedebug = err+all,+loaddll
-env = VKD3D_DEBUG=warn
+winedebug = -all
+env = VKD3D_DEBUG=none
 env = VKD3D_LOG_FILE=C:/UCL/vkd3d.log
 env = DXVK_LOG_PATH=C:/UCL
 EOF
