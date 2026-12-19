@@ -78,3 +78,17 @@ sw_probes = []
 # "nvngx_dlss.dll" = "@stub"
 
 [stub_returns]
+
+[env]
+# Tight PS5 memory-slimming defaults applied by UCL at startup (prospero-win .profile
+# files restrict custom UCL_* environment variables).
+UCL_PSO_PRELOAD_CAP = "256"
+UCL_PSO_AHEAD = "0"
+UCL_PSO_TIGHT_VRAM_EVICT = "1"
+UCL_LIVE_MIP_EVICT = "1"
+UCL_VRAM_POOL_COMPACT = "1"
+UCL_SPARSE_COMPACT = "1"
+UCL_COMPACT_HISTORY_PACK = "1"
+UCL_ADAPTIVE_SCRATCH = "1"
+UCL_DRIVER_BLOBS_RECLAIM = "1"
+UCL_SPLIT_SCRATCH_TOTAL_MB = "128"
