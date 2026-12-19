@@ -18,8 +18,15 @@ desktop = 1920x1080
 mode = xinput
 
 [debug]
-winedebug = err+all
+winedebug = -all
 env = VKD3D_SHADER_CACHE_PATH=C:/UCL/cache/trinityxsx-library
-env = VKD3D_DEBUG=warn
+env = VKD3D_DEBUG=none
 env = VKD3D_LOG_FILE=C:/UCL/vkd3d-trinityxsx-library.log
 env = DXVK_LOG_PATH=C:/UCL
+env = UCL_PSO_PRELOAD_CAP=256
+env = UCL_PSO_AHEAD=0
+env = UCL_PSO_TIGHT_VRAM_EVICT=1
+env = UCL_LIVE_MIP_EVICT=1
+env = UCL_VRAM_POOL_COMPACT=1
+env = UCL_SPARSE_COMPACT=1
+env = UCL_COMPACT_HISTORY_PACK=1
