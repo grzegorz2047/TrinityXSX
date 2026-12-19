@@ -1,4 +1,6 @@
 ; TrinityXSX catalog inside the existing PS5 Wine runtime.
+; Note: prospero-win [debug] env only accepts prefixes: PW_, DXVK_, VKD3D_, MESA_, GALLIUM_, ZINK_, RADV_, VK_
+; UCL_* variables are rejected (PW_ERR_UNSUPPORTED); configure UCL via ucl.toml or UCL's built-in Wine defaults.
 [application]
 id = trinityxsx-library
 name = TrinityXSX
@@ -23,10 +25,3 @@ env = VKD3D_SHADER_CACHE_PATH=C:/UCL/cache/trinityxsx-library
 env = VKD3D_DEBUG=none
 env = VKD3D_LOG_FILE=C:/UCL/vkd3d-trinityxsx-library.log
 env = DXVK_LOG_PATH=C:/UCL
-env = UCL_PSO_PRELOAD_CAP=256
-env = UCL_PSO_AHEAD=0
-env = UCL_PSO_TIGHT_VRAM_EVICT=1
-env = UCL_LIVE_MIP_EVICT=1
-env = UCL_VRAM_POOL_COMPACT=1
-env = UCL_SPARSE_COMPACT=1
-env = UCL_COMPACT_HISTORY_PACK=1

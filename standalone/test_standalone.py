@@ -61,6 +61,27 @@ class StandaloneTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile_text("Minecraft\nexecutable = other.exe")
 
+    def test_repo_profiles_only_use_prospero_win_allowed_debug_env_prefixes_and_quiet_defaults(self):
+        allowed = ("PW_", "DXVK_", "VKD3D_", "MESA_", "GALLIUM_", "ZINK_", "RADV_", "VK_")
+        configs = Path(__file__).resolve().parent.parent / "configs"
+        profiles = [(p.name, p.read_text(encoding="utf-8")) for p in sorted(configs.glob("*.profile"))]
+        names = {name for name, _ in profiles}
+        self.assertTrue({"trinityxsx-library.profile", "minecraft-beta.profile"}.issubset(names))
+        profiles.append(("stage.profile_text", profile_text("Test Game")))
+        for name, text in profiles:
+            lines = [line.strip() for line in text.splitlines()]
+            for line in lines:
+                if line.startswith("env ="):
+                    entry = line.split("=", 1)[1].strip()
+                    var_name = entry.split("=", 1)[0].strip()
+                    self.assertFalse(var_name.startswith("UCL_"), f"{name}: unsupported UCL_* env {var_name}")
+                    self.assertTrue(
+                        var_name.startswith(allowed),
+                        f"{name}: env {var_name} outside prospero-win allowlist {allowed}",
+                    )
+            self.assertIn("winedebug = -all", lines, f"{name}: expected quiet winedebug = -all")
+            self.assertIn("env = VKD3D_DEBUG=none", lines, f"{name}: expected env = VKD3D_DEBUG=none")
+
     def test_full_stage_keeps_seed_and_profiles_isolated(self):
         runtime = self.root / "runtime"
         runner = self.root / "runner"
