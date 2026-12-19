@@ -29,18 +29,24 @@ if [ -z "$only" ] || [ "$only" = ucl ]; then
       git -C "$dest/ucl" log --oneline -n 1
     fi
   fi
-  # UCL builds the TrinityXSX library from <ucl_root>/library/library.rs (standalone by default).
-  if [ -e "$dest/ucl/crates/ucl/src/lib.rs" ] &&
-     ! grep -q '#\[path = "../../../library/library.rs"\]' "$dest/ucl/crates/ucl/src/lib.rs"; then
-    cat >&2 <<EOF2
-error: $dest/ucl does not load library/ from ../../../library/library.rs.
+  # UCL builds the TrinityXSX library from <ucl_root>/library/mod.rs (or legacy library.rs).
+  ucl_lib_entry=
+  if [ -e "$dest/ucl/crates/ucl/src/lib.rs" ]; then
+    if grep -q '#\[path = "../../../library/mod.rs"\]' "$dest/ucl/crates/ucl/src/lib.rs"; then
+      ucl_lib_entry="mod.rs"
+    elif grep -q '#\[path = "../../../library/library.rs"\]' "$dest/ucl/crates/ucl/src/lib.rs"; then
+      ucl_lib_entry="library.rs"
+    else
+      cat >&2 <<EOF2
+error: $dest/ucl does not load library/ from ../../../library/mod.rs or ../../../library/library.rs.
        Move $dest/ucl aside and rerun tools/setup-sources.sh --only ucl.
 EOF2
-    exit 1
+      exit 1
+    fi
   fi
-  # Point DEST/ucl/library at TrinityXSX's own $root/library so local/CI library/ edits
-  # override UCL's bundled copy without maintaining separate library patches.
-  if [ -d "$dest/ucl" ] && [ -d "$root/library" ]; then
+  # Point DEST/ucl/library at TrinityXSX's own $root/library only when the entrypoint layout
+  # matches (otherwise keep UCL's bundled library/ intact).
+  if [ -n "$ucl_lib_entry" ] && [ -d "$dest/ucl" ] && [ -e "$root/library/$ucl_lib_entry" ]; then
     root_lib_real=$(cd "$root/library" && pwd -P)
     ucl_lib_real=$(cd "$dest/ucl/library" 2>/dev/null && pwd -P || true)
     if [ "$ucl_lib_real" != "$root_lib_real" ]; then
