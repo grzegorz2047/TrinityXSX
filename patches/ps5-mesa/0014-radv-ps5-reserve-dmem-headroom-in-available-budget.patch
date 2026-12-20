@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:55:00 +0100
+Subject: [PATCH] radv/ps5: reserve direct-memory headroom in available budget
+
+Wine MEM_COMMIT allocations share the same PS5 direct-memory pool as RADV.
+Subtract 512 MiB + 5% of the pool from radv_ps5_memory_available_bytes() so
+titles sized from the DXGI budget do not starve CPU-side commits.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index c0875b9..0000000 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -420,6 +420,10 @@ radv_ps5_memory_available_bytes(void)
+       if (sceKernelAvailableDirectMemorySize(0, pool, RADV_PS5_PAGE_BYTES, &start, &largest) != 0)
+          largest = 0;
+       kept = MAX2(pieces, (uint64_t)largest);
++      /* Reserve direct-memory headroom for Wine MEM_COMMIT allocations sharing
++       * the same direct-memory pool (512 MiB + 5% of pool). */
++      const uint64_t headroom = (UINT64_C(512) << 20) + ((uint64_t)pool / 20);
++      kept = kept > headroom ? kept - headroom : 0;
+       kept_at = now;
+    }
+    const uint64_t available = kept;
