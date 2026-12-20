@@ -1,6 +1,6 @@
 # TrinityXSX User Guide (PS5)
 
-Step-by-step instructions to install **TrinityXSX (`PPSA83601`)**, add your own **Xbox Series X|S** and **DRM-free PC / GOG** games, use DualSense controls (including the live Gamepad ⇄ Mouse & Keyboard switcher), understand configuration files, and report results.
+Step-by-step instructions to install **TrinityXSX (`PPSA83601`)**, add your own **Xbox Series X|S**, **preliminary Xbox One (ERA / D3D11.X)**, and **DRM-free PC / GOG** games, use DualSense controls (including the live Gamepad ⇄ Mouse & Keyboard switcher), understand configuration files, and report results.
 
 > **Legal notice:** TrinityXSX includes **no games, no keys, no BIOS, and no console SDK files**. Supply your own unpacked Xbox Series X|S (GDK / Scarlett) game folders or your own DRM-free PC / GOG offline installers.
 
