@@ -501,7 +501,7 @@ index 8baca5a..66c59e3 100644
  }
  
  
-@@ -2521,6 +2813,13 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+@@ -2521,6 +2813,14 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
          if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
      }
  
@@ -512,10 +512,12 @@ index 8baca5a..66c59e3 100644
 +        if (!alloc_pages_vprot( view->base, view->size )) return STATUS_NO_MEMORY;
 +    }
 +    else if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
-     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
+-    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
++    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED ))
++        return errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
      return STATUS_SUCCESS;
  }
-@@ -2764,8 +3063,17 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+@@ -2764,8 +3064,17 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
  
          TRACE( "found view %p, size %p, protect %#x.\n", view->base, (void *)view->size, view->protect );
  
@@ -534,7 +536,7 @@ index 8baca5a..66c59e3 100644
          if (vprot & VPROT_WRITEWATCH)
          {
              kernel_writewatch_register_range( view, base, size );
-@@ -2957,8 +3265,6 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+@@ -2957,8 +3266,6 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
      {
          size = 0;
  
@@ -543,7 +545,7 @@ index 8baca5a..66c59e3 100644
          SERVER_START_REQ( get_mapping_committed_range )
          {
              req->base   = wine_server_client_ptr( view->base );
-@@ -2968,13 +3274,16 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+@@ -2968,13 +3275,16 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
                  size = min( reply->size, max_size );
                  if (reply->committed)
                  {
@@ -562,7 +564,7 @@ index 8baca5a..66c59e3 100644
          if (!size || !(vprot_mask & ~VPROT_COMMITTED)) return size;
      }
      else size = min( view->size - offset, max_size );
-@@ -3028,7 +3337,7 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+@@ -3028,7 +3338,7 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
      }
  
      if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
@@ -571,7 +573,7 @@ index 8baca5a..66c59e3 100644
      if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
      /* the partial host pages get the protection their remaining pages need */
      if (host_page_mask != page_mask && mprotect_range( base, size, 0, 0 )) return STATUS_ACCESS_DENIED;
-@@ -3115,7 +3424,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
+@@ -3115,7 +3425,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
      }
  
      view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
@@ -580,7 +582,7 @@ index 8baca5a..66c59e3 100644
      anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
      return STATUS_SUCCESS;
  }
-@@ -3162,7 +3471,7 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
+@@ -3162,7 +3472,7 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
      status = remove_pages_from_view( view, base, size );
      if (!status)
      {
@@ -589,7 +591,7 @@ index 8baca5a..66c59e3 100644
          if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( base, size );
          if (host_base < host_end) unmap_area( host_base, host_end - host_base );
      }
-@@ -5063,6 +5372,14 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
+@@ -5063,6 +5373,14 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
                         limit_low, limit_high, 0 );
      if (status != STATUS_SUCCESS) goto done;
  
@@ -604,7 +606,7 @@ index 8baca5a..66c59e3 100644
  #ifdef VALGRIND_STACK_REGISTER
      VALGRIND_STACK_REGISTER( view->base, (char *)view->base + view->size );
  #endif
-@@ -5071,14 +5388,14 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
+@@ -5071,14 +5389,14 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
      {
          char *guard = (char *)view->base + view->size - top - host_page_size;
  
@@ -622,7 +624,7 @@ index 8baca5a..66c59e3 100644
          set_page_vprot( (char *)view->base + host_page_size, host_page_size,
                          VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD );
          mprotect_range( view->base, 2 * host_page_size , 0, 0 );
-@@ -5216,25 +5533,76 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct
+@@ -5216,25 +5534,76 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct
  }
  
  
@@ -707,7 +709,7 @@ index 8baca5a..66c59e3 100644
          ret = STATUS_STACK_OVERFLOW;
      }
      if (stack_info->is_wow)
-@@ -5255,9 +5623,12 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct
+@@ -5255,9 +5624,12 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct
   */
  static BOOL is_stack_reserve( struct thread_data *data, char *page, struct thread_stack_info *stack_info )
  {
@@ -721,7 +723,7 @@ index 8baca5a..66c59e3 100644
      if (!is_inside_thread_stack( data, page, stack_info )) return FALSE;
      return page >= stack_info->start + host_page_size && page < stack_info->limit;
  }
-@@ -5276,9 +5647,42 @@ static BOOL is_stack_reserve( struct thread_data *data, char *page, struct threa
+@@ -5276,9 +5648,42 @@ static BOOL is_stack_reserve( struct thread_data *data, char *page, struct threa
   */
  static NTSTATUS grow_thread_stack_to( struct thread_data *data, char *page, struct thread_stack_info *stack_info )
  {
@@ -767,7 +769,7 @@ index 8baca5a..66c59e3 100644
  }
  
  
-@@ -5480,11 +5884,18 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
+@@ -5480,11 +5885,18 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
          mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
          if (get_host_page_vprot( page ) & VPROT_GUARD) grown = grow_thread_stack( data, page, &stack_info );
          else if (is_stack_reserve( data, page, &stack_info )) grown = grow_thread_stack_to( data, page, &stack_info );
@@ -787,7 +789,7 @@ index 8baca5a..66c59e3 100644
          mutex_unlock( &virtual_mutex );
      }
  #if defined(VALGRIND_MAKE_MEM_UNDEFINED)
-@@ -7590,7 +8001,8 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+@@ -7590,7 +8002,8 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
          {
              while (pos < *count && addr < end)
              {
