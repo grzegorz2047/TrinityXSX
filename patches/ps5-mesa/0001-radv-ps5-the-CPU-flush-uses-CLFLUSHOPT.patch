@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mihawk <163614687+mihawk-99@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 19:41:05 -0400
+Subject: [PATCH] radv/ps5: the CPU flush uses CLFLUSHOPT
+
+The winsys flushes every word of every submission from the CPU's caches,
+one serialising CLFLUSH a 64-byte line. CLFLUSHOPT writes back and drops
+the lines the same way without serialising each one, and the closing MFENCE
+orders them before every later store and load, as the submission and a
+read of the GPU's marker need.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 53c323b..031424d 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -178,9 +178,13 @@ radv_ps5_cpu_flush(const void *address, size_t bytes)
+    const uintptr_t line = 64;
+    uintptr_t at = (uintptr_t)address & ~(line - 1);
+    const uintptr_t end = (uintptr_t)address + bytes;
++   /* CLFLUSHOPT (Zen 2 has it): the lines are written back and dropped as
++    * CLFLUSH does, but not one after another; the closing MFENCE orders them
++    * before every later store and load (a submission, or a read of what the
++    * GPU wrote). A submission's words took one serialising CLFLUSH a line. */
+    __builtin_ia32_mfence();
+    for (; at < end; at += line)
+-      __builtin_ia32_clflush((const void *)at);
++      __asm__ volatile("clflushopt %0" : "+m"(*(volatile char *)at));
+    __builtin_ia32_mfence();
+ }
+ 

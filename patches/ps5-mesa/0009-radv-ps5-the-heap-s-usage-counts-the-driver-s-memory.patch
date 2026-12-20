@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mihawk <163614687+mihawk-99@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 18:56:06 -0500
+Subject: [PATCH] radv/ps5: the heap's usage counts the driver's memory once
+
+radv_query_heap_info filled both allocated_vram and allocated_vram_vis with what
+the driver holds, and the budget of a device without dedicated VRAM adds the two:
+VK_EXT_memory_budget reported a heapUsage of 8 GiB with 4 GiB allocated. Lichii's
+texture cache compares that usage with the heap's size and collected as if the
+heap were nearly full (2,000-2,900 images made again every 600 frames in Ocarina
+of Time's Hyrule Field).
+---
+ src/amd/vulkan/radv_physical_device.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index e9fa953..dd545a3 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -3269,7 +3269,8 @@ radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_hea
+     * what the pool has handed out to anyone. */
+    uint64_t pool = 0, available = 0, driver = 0;
+    radv_ps5_winsys_heap_usage(&pool, &available, &driver);
+-   heap_info->allocated_vram = driver;
++   /* Once: the budget of a device without dedicated VRAM adds the two up, and
++    * reported twice what the driver holds as the heap's usage. */
+    heap_info->allocated_vram_vis = driver;
+    heap_info->vram_usage = pool - MIN2(available, pool);
+    heap_info->vram_vis_usage = heap_info->vram_usage;
