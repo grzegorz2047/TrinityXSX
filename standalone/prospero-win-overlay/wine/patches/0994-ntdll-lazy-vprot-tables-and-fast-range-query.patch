@@ -1,0 +1,400 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 11:08:00 +0100
+Subject: [PATCH] ntdll: Backport lazy pages_vprot tables and O(1) missing-table skipping.
+
+Backports six upstream Wine commits to dlls/ntdll/unix/virtual.c (on top of
+pinned Wine 490f6d5dcbb2a5047345b8af88d114bbcaad69a8 and prospero-win patches
+through 0993):
+  - 17e0faedd9 (ntdll: Reset page protections to zero on decommit.)
+  - 63c63c79b5 (ntdll: Add a separate helper to reset page protections.)
+  - ae05386f5c (ntdll: Ignore unallocated page protections when setting protection bits.)
+  - 95660a2a29 (ntdll: Support unallocated page protections in get_vprot_range_size().)
+  - 571d2d4de7 (ntdll: Delay allocating page protection tables only the pages are committed.)
+  - a50195ea52 (ntdll: Skip missing page protection tables in get_vprot_range_size.)
+
+Multi-GiB uncommitted reservations no longer allocate 1 MiB pages_vprot tables
+up front (saving RAM), and get_vprot_range_size() skips absent tables in O(1)
+chunks instead of word-scanning megabytes of zero bytes during VirtualQuery().
+
+Adaptations for existing PS5 patches:
+  - 0986: call subpage_forget() from reset_page_vprot() and set_page_vprot_default().
+  - 0893: keep clear_committed_pages() and trailing partial-host-page mprotect_range()
+    in decommit_pages().
+  - 0604: allocate pages_vprot and write full R/W/COMMITTED protections in
+    virtual_alloc_thread_stack() (top branch), grow_thread_stack() (including
+    the faulting page and checking allocation failure), and grow_thread_stack_to();
+    check view->protect in is_stack_reserve() since uncommitted pages now read 0.
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 8baca5a..548bbe4 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1496,9 +1496,8 @@ static BYTE get_host_page_vprot( const void *addr )
+  *
+  * Return the size of the region with equal masked vprot byte.
+  * Also return the protections for the first page.
+- * The function assumes that base and size are page aligned,
+- * base + size does not wrap around and the range is within view so
+- * vprot bytes are allocated for the range. */
++ * The function assumes that base and size are page aligned.
++ */
+ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vprot )
+ {
+     static const UINT_PTR word_from_byte = (UINT_PTR)0x101010101010101;
+@@ -1516,11 +1515,20 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
+     if (aligned_start_idx > end_idx) aligned_start_idx = end_idx;
+ 
+ #ifdef _WIN64
+-    vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift] + (curr_idx & pages_vprot_mask);
++    if (!(vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift]))
++    {
++        *vprot = 0;
++        curr_idx = (curr_idx & ~pages_vprot_mask) + pages_vprot_mask + 1;
++    }
++    else
++    {
++        vprot_ptr += curr_idx & pages_vprot_mask;
++        *vprot = *vprot_ptr;
++    }
+ #else
+     vprot_ptr = pages_vprot + curr_idx;
+-#endif
+     *vprot = *vprot_ptr;
++#endif
+ 
+     /* Page count page table is at least the multiples of sizeof(UINT_PTR)
+      * so we don't have to worry about crossing the boundary on unaligned idx values. */
+@@ -1530,10 +1538,15 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
+ 
+     vprot_word = word_from_byte * *vprot;
+     mask_word = word_from_byte * mask;
+-    for (; curr_idx < end_idx; curr_idx += sizeof(UINT_PTR), vprot_ptr += sizeof(UINT_PTR))
++    while (curr_idx < end_idx)
+     {
+ #ifdef _WIN64
+-        if (!(curr_idx & pages_vprot_mask)) vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift];
++        if (!(curr_idx & pages_vprot_mask) && !(vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift]))
++        {
++            if (*vprot & mask) return (curr_idx - start_idx) << page_shift;
++            curr_idx += pages_vprot_mask + 1;
++            continue;
++        }
+ #endif
+         if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
+         {
+@@ -1541,6 +1554,8 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
+                 if ((*vprot ^ *vprot_ptr) & mask) break;
+             return (curr_idx - start_idx) << page_shift;
+         }
++        curr_idx += sizeof(UINT_PTR);
++        vprot_ptr += sizeof(UINT_PTR);
+     }
+     return size;
+ }
+@@ -1609,6 +1624,34 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
+ }
+ 
+ 
++/***********************************************************************
++ *           reset_page_vprot
++ *
++ * Reset a range of page protection bytes to zero.
++ */
++static void reset_page_vprot( const void *addr, size_t size )
++{
++    size_t idx = (size_t)addr >> page_shift;
++    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
++
++    subpage_forget( addr, size );
++
++#ifdef _WIN64
++    while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
++    {
++        size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
++        if (pages_vprot[idx >> pages_vprot_shift])
++            memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), 0, dir_size );
++        idx += dir_size;
++    }
++    if (pages_vprot[idx >> pages_vprot_shift])
++        memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), 0, end - idx );
++#else
++    memset( pages_vprot + idx, 0, end - idx );
++#endif
++}
++
++
+ /***********************************************************************
+  *           set_page_vprot_bits
+  *
+@@ -1621,14 +1664,39 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
+ 
+     subpage_forget( addr, size );
+ 
++#ifdef _WIN64
++    for ( ; idx < end; idx++)
++    {
++        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift];
++        if (!ptr || !ptr[idx & pages_vprot_mask]) continue;
++        ptr[idx & pages_vprot_mask] = (ptr[idx & pages_vprot_mask] & ~clear) | set;
++    }
++#else
++    for ( ; idx < end; idx++) if (pages_vprot[idx]) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
++#endif
++}
++
++
++/***********************************************************************
++ *           set_page_vprot_default
++ *
++ * Set a default value for page protection bytes that are not set yet.
++ */
++static void set_page_vprot_default( const void *addr, size_t size, BYTE vprot )
++{
++    size_t idx = (size_t)addr >> page_shift;
++    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
++
++    subpage_forget( addr, size );
++
+ #ifdef _WIN64
+     for ( ; idx < end; idx++)
+     {
+         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+-        *ptr = (*ptr & ~clear) | set;
++        if (!*ptr) *ptr = vprot;
+     }
+ #else
+-    for ( ; idx < end; idx++) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
++    for ( ; idx < end; idx++) if (!pages_vprot[idx]) pages_vprot[idx] = vprot;
+ #endif
+ }
+ 
+@@ -1647,9 +1715,9 @@ static BOOL set_page_vprot_exec_write_protect( const void *addr, size_t size )
+ 
+     for ( ; idx < end; idx++)
+     {
+-        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+-        if (!is_vprot_exec_write( *ptr )) continue;
+-        *ptr |= VPROT_WRITEWATCH;
++        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift];
++        if (!ptr || !is_vprot_exec_write( ptr[idx & pages_vprot_mask] )) continue;
++        ptr[idx & pages_vprot_mask] |= VPROT_WRITEWATCH;
+         ret = TRUE;
+     }
+ #endif
+@@ -2266,7 +2334,7 @@ static void unregister_view( struct file_view *view )
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
+     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+-    set_page_vprot( view->base, view->size, 0 );
++    reset_page_vprot( view->base, view->size );
+     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+     unregister_view( view );
+     free_view( view );
+@@ -2310,10 +2378,6 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
+         delete_view( view );
+     }
+ 
+-    if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
+-
+-    /* Create the view structure */
+-
+     if (!(view = alloc_view()))
+     {
+         FIXME( "out of memory for %p-%p\n", base, (char *)base + size );
+@@ -2324,7 +2388,16 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
+     view->size    = size;
+     view->protect = vprot;
+     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
+-    set_page_vprot( base, size, vprot );
++
++    if (vprot & VPROT_COMMITTED)
++    {
++        if (!alloc_pages_vprot( base, size ))
++        {
++            free_view( view );
++            return STATUS_NO_MEMORY;
++        }
++        set_page_vprot( base, size, vprot );
++    }
+ 
+     register_view( view );
+     kernel_writewatch_register_range( view, view->base, view->size );
+@@ -2487,6 +2560,7 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
+ {
+     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
+     {
++        set_page_vprot_default( base, size, vprot | VPROT_WRITEWATCH );
+         /* each page may need different protections depending on write watch flag */
+         set_page_vprot_bits( base, size, vprot & ~VPROT_WRITEWATCH, ~vprot & ~VPROT_WRITEWATCH );
+     }
+@@ -2521,6 +2595,7 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+         if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
+     }
+ 
++    if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
+     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
+     return STATUS_SUCCESS;
+ }
+@@ -2764,8 +2839,12 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+ 
+         TRACE( "found view %p, size %p, protect %#x.\n", view->base, (void *)view->size, view->protect );
+ 
++        if (vprot & VPROT_COMMITTED)
++        {
++            if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
++            set_vprot( view, base, size, vprot );
++        }
+         view->protect = vprot | VPROT_PLACEHOLDER;
+-        set_vprot( view, base, size, vprot );
+         if (vprot & VPROT_WRITEWATCH)
+         {
+             kernel_writewatch_register_range( view, base, size );
+@@ -2957,8 +3036,6 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+     {
+         size = 0;
+ 
+-        *vprot = get_page_vprot( base );
+-
+         SERVER_START_REQ( get_mapping_committed_range )
+         {
+             req->base   = wine_server_client_ptr( view->base );
+@@ -2966,15 +3043,13 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+             if (!wine_server_call( req ))
+             {
+                 size = min( reply->size, max_size );
+-                if (reply->committed)
+-                {
+-                    *vprot |= VPROT_COMMITTED;
+-                    set_page_vprot_bits( base, size, VPROT_COMMITTED, 0 );
+-                }
++                if (reply->committed && alloc_pages_vprot( base, size ))
++                    set_page_vprot_default( base, size, view->protect | VPROT_COMMITTED );
+             }
+         }
+         SERVER_END_REQ;
+ 
++        *vprot = get_page_vprot( base );
+         if (!size || !(vprot_mask & ~VPROT_COMMITTED)) return size;
+     }
+     else size = min( view->size - offset, max_size );
+@@ -3028,7 +3103,7 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+     }
+ 
+     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
+-    set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
++    reset_page_vprot( base, size );
+     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
+     /* the partial host pages get the protection their remaining pages need */
+     if (host_page_mask != page_mask && mprotect_range( base, size, 0, 0 )) return STATUS_ACCESS_DENIED;
+@@ -3115,7 +3190,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
+     }
+ 
+     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
+-    set_page_vprot( view->base, view->size, 0 );
++    reset_page_vprot( view->base, view->size );
+     anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -3162,7 +3237,7 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
+     status = remove_pages_from_view( view, base, size );
+     if (!status)
+     {
+-        set_page_vprot( base, size, 0 );
++        reset_page_vprot( base, size );
+         if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( base, size );
+         if (host_base < host_end) unmap_area( host_base, host_end - host_base );
+     }
+@@ -4184,7 +4259,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     if (res == STATUS_SUCCESS)
+     {
+         /* file mappings must always be accessible */
+-        mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
++        mprotect_range( view->base, view->size, vprot | VPROT_COMMITTED, 0 );
+ 
+         SERVER_START_REQ( map_view )
+         {
+@@ -5071,14 +5146,20 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
+     {
+         char *guard = (char *)view->base + view->size - top - host_page_size;
+ 
+-        set_page_vprot_bits( guard, top + host_page_size, VPROT_COMMITTED, 0 );
+-        set_page_vprot_bits( guard, host_page_size, VPROT_GUARD, 0 );
++        if (!alloc_pages_vprot( guard, top + host_page_size ))
++        {
++            delete_view( view );
++            status = STATUS_NO_MEMORY;
++            goto done;
++        }
++        set_page_vprot( guard, host_page_size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD );
++        set_page_vprot( guard + host_page_size, top, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+         mprotect_range( guard, top + host_page_size, 0, 0 );
+     }
+     /* setup no access guard page */
+     else if (guard_page)
+     {
+-        set_page_vprot( view->base, host_page_size, 0 );
++        reset_page_vprot( view->base, host_page_size );
+         set_page_vprot( (char *)view->base + host_page_size, host_page_size,
+                         VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD );
+         mprotect_range( view->base, 2 * host_page_size , 0, 0 );
+@@ -5222,18 +5303,20 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct
+ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct thread_stack_info *stack_info )
+ {
+     NTSTATUS ret = 0;
++    BYTE vprot = VPROT_READ | VPROT_WRITE | VPROT_COMMITTED;
+ 
+-    set_page_vprot_bits( page, host_page_size, VPROT_COMMITTED, VPROT_GUARD );
+-    mprotect_range( page, host_page_size, 0, 0 );
++    if (!alloc_pages_vprot( stack_info->start, page - stack_info->start + host_page_size ))
++        return STATUS_NO_MEMORY;
+     if (page >= stack_info->start + host_page_size + stack_info->guaranteed)
+     {
+-        set_page_vprot_bits( page - host_page_size, host_page_size, VPROT_COMMITTED | VPROT_GUARD, 0 );
+-        mprotect_range( page - host_page_size, host_page_size, 0, 0 );
++        set_page_vprot( page, host_page_size, vprot );
++        set_page_vprot( page - host_page_size, host_page_size, vprot | VPROT_GUARD );
++        mprotect_range( page - host_page_size, host_page_size * 2, 0, 0 );
+     }
+     else  /* inside guaranteed space -> overflow exception */
+     {
+         page = stack_info->start + host_page_size;
+-        set_page_vprot_bits( page, stack_info->guaranteed, VPROT_COMMITTED, VPROT_GUARD );
++        set_page_vprot( page, stack_info->guaranteed, vprot );
+         mprotect_range( page, stack_info->guaranteed, 0, 0 );
+         ret = STATUS_STACK_OVERFLOW;
+     }
+@@ -5255,9 +5338,12 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct
+  */
+ static BOOL is_stack_reserve( struct thread_data *data, char *page, struct thread_stack_info *stack_info )
+ {
++    struct file_view *view;
++
+     if (!stack_commit_on_demand()) return FALSE;
+     if (get_host_page_vprot( page ) & VPROT_COMMITTED) return FALSE;
+-    if ((get_page_vprot( page ) & (VPROT_READ | VPROT_WRITE)) != (VPROT_READ | VPROT_WRITE)) return FALSE;
++    if (!(view = find_view( page, host_page_size )) ||
++        (view->protect & (VPROT_READ | VPROT_WRITE)) != (VPROT_READ | VPROT_WRITE)) return FALSE;
+     if (!is_inside_thread_stack( data, page, stack_info )) return FALSE;
+     return page >= stack_info->start + host_page_size && page < stack_info->limit;
+ }
+@@ -5276,7 +5362,8 @@ static BOOL is_stack_reserve( struct thread_data *data, char *page, struct threa
+  */
+ static NTSTATUS grow_thread_stack_to( struct thread_data *data, char *page, struct thread_stack_info *stack_info )
+ {
+-    set_page_vprot_bits( page, stack_info->limit - page, VPROT_COMMITTED, VPROT_GUARD );
++    if (!alloc_pages_vprot( page, stack_info->limit - page )) return STATUS_NO_MEMORY;
++    set_page_vprot( page, stack_info->limit - page, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+     mprotect_range( page, stack_info->limit - page, 0, 0 );
+     return grow_thread_stack( data, page, stack_info );
+ }
+@@ -7590,7 +7677,8 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+         {
+             while (pos < *count && addr < end)
+             {
+-                if (!(get_page_vprot( addr ) & VPROT_WRITEWATCH)) addresses[pos++] = addr;
++                BYTE vprot = get_page_vprot( addr );
++                if (vprot && !(vprot & VPROT_WRITEWATCH)) addresses[pos++] = addr;
+                 addr += page_size;
+             }
+             size = addr - (char *)base;
