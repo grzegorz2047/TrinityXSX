@@ -10,14 +10,22 @@ such pieces with a largest free range of 442 MiB, and the memory budget, read
 from that range, had a texture cache evict what there was room for. The walk
 over the pool's allocations is kept for 100 ms.
 ---
- src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 53 +++++++++++++++++--
- 1 file changed, 50 insertions(+), 3 deletions(-)
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 54 +++++++++++++++++--
+ 1 file changed, 51 insertions(+), 3 deletions(-)
 
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 index 2f50dab..93226ad 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -273,14 +273,61 @@ radv_ps5_memory_pool_bytes(void)
+@@ -16,6 +16,7 @@
+ 
+ #include "c11/threads.h"
+ #include "util/macros.h"
++#include "util/os_time.h"
+ #include "util/simple_mtx.h"
+ #include "util/u_math.h"
+ 
+@@ -273,14 +274,61 @@ radv_ps5_memory_pool_bytes(void)
     return bytes > 0 ? (uint64_t)bytes : 0;
  }
  
