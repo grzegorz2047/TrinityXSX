@@ -548,20 +548,45 @@ jobs:
       - name: Assemble UCL runtime & build PPSA83601.ffpkg
         run: |
           set -euo pipefail
+          CONTENT_VERSION=$(python3 -c 'import json; print(json.load(open("sce_sys/param.json", encoding="utf-8-sig"))["contentVersion"])')
+          echo "Building standalone CI FFPKG with contentVersion=${CONTENT_VERSION}"
           tools/make-ps5-package.sh
           bash tools/build-standalone-ffpkg.sh \
             --ucl-runtime dist/prospero-win/prefix/drive_c/UCL \
             --library-exe ucl/target/release/ucl.exe \
-            --content-version 01.000.016 \
+            --content-version "$CONTENT_VERSION" \
             --wine-cache .work/wine-cache \
             --radv-build out/radv-ps5 \
-            --output dist/ffpkg/PPSA83601.ffpkg
+            --output dist/ffpkg/PPSA83601.ffpkg \
+            --zip-output dist/ffpkg/PPSA83601-ci.zip
+          python3 -I tools/release_guard.py check-zip-sce-sys \
+            --zip dist/ffpkg/PPSA83601-ci.zip \
+            --sce-sys sce_sys
+          python3 - <<'PY'
+          import hashlib, pathlib, zipfile
+          zpath = pathlib.Path("dist/ffpkg/PPSA83601-ci.zip")
+          mpath = pathlib.Path("dist/ffpkg/PPSA83601-ci.manifest.txt")
+          lines = []
+          with zipfile.ZipFile(zpath, "r") as zf:
+              for info in sorted(zf.infolist(), key=lambda i: i.filename):
+                  if info.is_dir():
+                      continue
+                  h = hashlib.sha256()
+                  with zf.open(info, "r") as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b""):
+                          h.update(chunk)
+                  lines.append(f"{h.hexdigest()}  {info.file_size}  {info.filename}\n")
+          mpath.write_text("".join(lines), encoding="utf-8")
+          print(f"Wrote {mpath} ({len(lines)} files)")
+          PY
           (cd dist/ffpkg && zip -6 PPSA83601-ci.ffpkg.zip PPSA83601.ffpkg)
-          rm -f dist/ffpkg/PPSA83601.ffpkg
+          rm -f dist/ffpkg/PPSA83601.ffpkg dist/ffpkg/PPSA83601-ci.zip
           ls -lh dist/ffpkg/
 
       - uses: actions/upload-artifact@v7
         with:
           name: standalone-ffpkg-ci
-          path: dist/ffpkg/PPSA83601-ci.ffpkg.zip
+          path: |
+            dist/ffpkg/PPSA83601-ci.ffpkg.zip
+            dist/ffpkg/PPSA83601-ci.manifest.txt
           if-no-files-found: error
