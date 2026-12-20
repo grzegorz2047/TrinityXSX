@@ -1,0 +1,368 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:41:43 +0100
+Subject: [PATCH] radv/ps5: add opt-in sparse PT discipline, retired drain, and
+ telemetry
+
+All controls default OFF so default behavior is unchanged:
+- RADV_PS5_DRAIN_RETIRED=1: non-blocking drain of GPU-completed retired
+  entries at buffer_create and after submit_lock release in cs_submit.
+  Never touches in-flight entries.
+- RADV_PS5_MAP_FIXED_ALIGN_2M=1: request 2 MiB alignment for fixed
+  direct-memory mappings when address, size, and physical offset are all
+  2 MiB-aligned, falling back to 16 KiB on error.
+- RADV_PS5_SPARSE_ZERO_GPU_ONLY=1: map shared zero block aliases with
+  GPU_READ|GPU_WRITE only inside radv_ps5_vrange_unbind().
+- RADV_PS5_SPARSE_PT_TRACE=1: bounded stderr telemetry with active sparse
+  VA bytes, retired queue counts/bytes, and runtime-resolved
+  sceKernelGetPageTableStats via dlsym(RTLD_DEFAULT, ...).
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_bo.c       |  40 ++++++
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c       |   2 +
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 131 +++++++++++++++++-
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.h |   8 ++
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h   |   2 +
+ 5 files changed, 180 insertions(+), 3 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 9b2ad1d..f854c04 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -34,6 +34,9 @@ struct radv_ps5_retired {
+ };
+ static simple_mtx_t radv_ps5_retired_lock = SIMPLE_MTX_INITIALIZER;
+ static struct util_dynarray radv_ps5_retired;
++static uint64_t radv_ps5_retired_count;
++static uint64_t radv_ps5_retired_sparse_bytes;
++static uint64_t radv_ps5_retired_regular_bytes;
+ 
+ static void
+ radv_ps5_memory_release(struct radv_ps5_memory *memory, bool sparse)
+@@ -49,12 +52,18 @@ radv_ps5_memory_release(struct radv_ps5_memory *memory, bool sparse)
+ static uint64_t
+ radv_ps5_retired_free(struct radv_ps5_queue *queue)
+ {
++   uint64_t released_bytes = 0, rem_count = 0, rem_sparse = 0, rem_reg = 0;
+    simple_mtx_lock(&radv_ps5_retired_lock);
+    const uint64_t completed = radv_ps5_queue_poll(queue);
+    uint64_t newest = 0;
+    unsigned kept = 0;
+    util_dynarray_foreach (&radv_ps5_retired, struct radv_ps5_retired, entry) {
+       if (entry->seq <= completed) {
++         released_bytes += entry->memory.bytes;
++         if (entry->sparse)
++            radv_ps5_retired_sparse_bytes -= entry->memory.bytes;
++         else
++            radv_ps5_retired_regular_bytes -= entry->memory.bytes;
+          radv_ps5_memory_release(&entry->memory, entry->sparse);
+       } else {
+          newest = MAX2(newest, entry->seq);
+@@ -62,10 +71,24 @@ radv_ps5_retired_free(struct radv_ps5_queue *queue)
+       }
+    }
+    radv_ps5_retired.size = kept * sizeof(struct radv_ps5_retired);
++   p_atomic_set(&radv_ps5_retired_count, kept);
++   rem_count = kept;
++   rem_sparse = radv_ps5_retired_sparse_bytes;
++   rem_reg = radv_ps5_retired_regular_bytes;
+    simple_mtx_unlock(&radv_ps5_retired_lock);
++   if (released_bytes)
++      radv_ps5_pt_trace_log("retired_drain", released_bytes, rem_count, rem_sparse, rem_reg);
+    return newest;
+ }
+ 
++void
++radv_ps5_bo_drain_retired(struct radv_ps5_queue *queue)
++{
++   if (!queue || !p_atomic_read(&radv_ps5_retired_count))
++      return;
++   (void)radv_ps5_retired_free(queue);
++}
++
+ static void
+ radv_ps5_memory_retire(struct radv_ps5_queue *queue, struct radv_ps5_memory *memory, bool sparse)
+ {
+@@ -73,10 +96,21 @@ radv_ps5_memory_retire(struct radv_ps5_queue *queue, struct radv_ps5_memory *mem
+    if (seq <= radv_ps5_queue_poll(queue)) {
+       radv_ps5_memory_release(memory, sparse);
+    } else {
++      const uint64_t bytes = memory->bytes;
++      uint64_t rem_count, rem_sparse, rem_reg;
+       simple_mtx_lock(&radv_ps5_retired_lock);
+       const struct radv_ps5_retired entry = {.memory = *memory, .seq = seq, .sparse = sparse};
+       util_dynarray_append(&radv_ps5_retired, entry);
++      if (sparse)
++         radv_ps5_retired_sparse_bytes += bytes;
++      else
++         radv_ps5_retired_regular_bytes += bytes;
++      rem_count = util_dynarray_num_elements(&radv_ps5_retired, struct radv_ps5_retired);
++      p_atomic_set(&radv_ps5_retired_count, rem_count);
++      rem_sparse = radv_ps5_retired_sparse_bytes;
++      rem_reg = radv_ps5_retired_regular_bytes;
+       simple_mtx_unlock(&radv_ps5_retired_lock);
++      radv_ps5_pt_trace_log(sparse ? "retire_sparse" : "retire_regular", bytes, rem_count, rem_sparse, rem_reg);
+    }
+    radv_ps5_retired_free(queue);
+ }
+@@ -106,6 +140,9 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    struct radv_ps5_winsys *const ws = radv_ps5_winsys(rws);
+    *out_bo = NULL;
+ 
++   if (radv_ps5_drain_retired_enabled())
++      radv_ps5_bo_drain_retired(ws->queue);
++
+    /* A sparse resource: a range with nothing bound yet (radv_ps5_vrange_*),
+     * placed for capture and replay as any other buffer is. */
+    if (flags & RADEON_FLAG_VIRTUAL) {
+@@ -248,6 +285,9 @@ radv_ps5_buffer_from_ptr(struct radeon_winsys *rws, void *pointer, uint64_t size
+    struct radv_ps5_winsys *const ws = radv_ps5_winsys(rws);
+    *out_bo = NULL;
+ 
++   if (radv_ps5_drain_retired_enabled())
++      radv_ps5_bo_drain_retired(ws->queue);
++
+    /* Host memory the application owns, at the address the CPU uses, once it
+     * has GPU access. */
+    const uint64_t va = (uint64_t)(uintptr_t)pointer;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 6cd6d47..83eabf2 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -644,6 +644,8 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    }
+    ctx->queue_used[submit->ip_type][submit->queue_index] = true;
+    radv_ps5_sync_signal_seq(signal_count, signals, seq);
++   if (radv_ps5_drain_retired_enabled())
++      radv_ps5_bo_drain_retired(queue);
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index cb35cb4..c0875b9 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -18,9 +18,11 @@
+ #include "util/macros.h"
+ #include "util/os_time.h"
+ #include "util/simple_mtx.h"
++#include "util/u_atomic.h"
+ #include "util/u_math.h"
+ 
+ #if defined(__PROSPERO__)
++#include <dlfcn.h>
+ #include <ps5platform/agc.h>
+ #include <ps5platform/kernel.h>
+ #else
+@@ -153,6 +155,100 @@ static struct radv_ps5_granules radv_ps5_region;
+ static once_flag radv_ps5_once = ONCE_FLAG_INIT;
+ static bool radv_ps5_ready;
+ 
++/* Opt-in R2 sparse PT-extent discipline and telemetry (all default OFF). */
++static once_flag radv_ps5_r2_env_once = ONCE_FLAG_INIT;
++static bool radv_ps5_opt_drain_retired;
++static bool radv_ps5_opt_map_fixed_align_2m;
++static bool radv_ps5_opt_sparse_zero_gpu_only;
++static bool radv_ps5_opt_sparse_pt_trace;
++static uint64_t radv_ps5_sparse_active_bytes;
++static uint64_t radv_ps5_sparse_active_count;
++static uint32_t radv_ps5_pt_trace_events;
++
++static bool
++radv_ps5_parse_env_bool(const char *name)
++{
++   const char *val = getenv(name);
++   if (!val || !*val)
++      return false;
++   return strcmp(val, "1") == 0 || strcmp(val, "true") == 0 || strcmp(val, "yes") == 0 || strcmp(val, "on") == 0;
++}
++
++static void
++radv_ps5_r2_env_init(void)
++{
++   radv_ps5_opt_drain_retired = radv_ps5_parse_env_bool("RADV_PS5_DRAIN_RETIRED");
++   radv_ps5_opt_map_fixed_align_2m = radv_ps5_parse_env_bool("RADV_PS5_MAP_FIXED_ALIGN_2M");
++   radv_ps5_opt_sparse_zero_gpu_only = radv_ps5_parse_env_bool("RADV_PS5_SPARSE_ZERO_GPU_ONLY");
++   radv_ps5_opt_sparse_pt_trace = radv_ps5_parse_env_bool("RADV_PS5_SPARSE_PT_TRACE");
++}
++
++bool
++radv_ps5_drain_retired_enabled(void)
++{
++   call_once(&radv_ps5_r2_env_once, radv_ps5_r2_env_init);
++   return radv_ps5_opt_drain_retired;
++}
++
++bool
++radv_ps5_map_fixed_align_2m_enabled(void)
++{
++   call_once(&radv_ps5_r2_env_once, radv_ps5_r2_env_init);
++   return radv_ps5_opt_map_fixed_align_2m;
++}
++
++bool
++radv_ps5_sparse_zero_gpu_only_enabled(void)
++{
++   call_once(&radv_ps5_r2_env_once, radv_ps5_r2_env_init);
++   return radv_ps5_opt_sparse_zero_gpu_only;
++}
++
++bool
++radv_ps5_sparse_pt_trace_enabled(void)
++{
++   call_once(&radv_ps5_r2_env_once, radv_ps5_r2_env_init);
++   return radv_ps5_opt_sparse_pt_trace;
++}
++
++#if defined(__PROSPERO__)
++typedef int (*radv_ps5_pt_stats_fn)(int *, int *, int *, int *);
++static once_flag radv_ps5_pt_stats_once = ONCE_FLAG_INIT;
++static radv_ps5_pt_stats_fn radv_ps5_pt_stats;
++
++static void
++radv_ps5_pt_stats_init(void)
++{
++   radv_ps5_pt_stats = (radv_ps5_pt_stats_fn)dlsym(RTLD_DEFAULT, "sceKernelGetPageTableStats");
++}
++#endif
++
++void
++radv_ps5_pt_trace_log(const char *tag, uint64_t bytes, uint64_t retired_count,
++                      uint64_t retired_sparse_bytes, uint64_t retired_regular_bytes)
++{
++   if (!radv_ps5_sparse_pt_trace_enabled())
++      return;
++   const uint32_t seq = p_atomic_inc_return(&radv_ps5_pt_trace_events);
++   if (seq > 256 && (seq % 64) != 0)
++      return;
++   int cpu_total = -1, cpu_free = -1, gpu_total = -1, gpu_free = -1, pt_rc = -1;
++#if defined(__PROSPERO__)
++   call_once(&radv_ps5_pt_stats_once, radv_ps5_pt_stats_init);
++   if (radv_ps5_pt_stats)
++      pt_rc = radv_ps5_pt_stats(&cpu_total, &cpu_free, &gpu_total, &gpu_free);
++#endif
++   const uint64_t active_bytes = p_atomic_read(&radv_ps5_sparse_active_bytes);
++   const uint64_t active_count = p_atomic_read(&radv_ps5_sparse_active_count);
++   fprintf(stderr,
++           "radv/ps5-pt: #%u %s bytes=%" PRIu64 " sparse_active=%" PRIu64 " (%" PRIu64 " MiB) "
++           "retired=%" PRIu64 " (sparse=%" PRIu64 " MiB reg=%" PRIu64 " MiB) "
++           "pt_rc=%d cpu_free=%d/%d gpu_free=%d/%d\n",
++           seq, tag, bytes, active_count, active_bytes >> 20, retired_count,
++           retired_sparse_bytes >> 20, retired_regular_bytes >> 20,
++           pt_rc, cpu_free, cpu_total, gpu_free, gpu_total);
++}
++
+ uint64_t
+ radv_ps5_now_ns(void)
+ {
+@@ -566,14 +662,30 @@ radv_ps5_zero_block(void)
+ }
+ 
+ static bool
+-radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical)
++radv_ps5_map_fixed_prot(uint8_t *at, uint64_t bytes, int64_t physical, int32_t prot)
+ {
+    void *address = at;
+-   return sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION, PS5_KERNEL_MAP_FIXED, physical,
++   if (radv_ps5_map_fixed_align_2m_enabled() &&
++       ((uintptr_t)at % RADV_PS5_LARGE_BYTES) == 0 &&
++       (bytes % RADV_PS5_LARGE_BYTES) == 0 &&
++       physical >= 0 && ((uint64_t)physical % RADV_PS5_LARGE_BYTES) == 0) {
++      if (sceKernelMapDirectMemory(&address, bytes, prot, PS5_KERNEL_MAP_FIXED, physical,
++                                   RADV_PS5_LARGE_BYTES) == 0 &&
++          address == at)
++         return true;
++      address = at;
++   }
++   return sceKernelMapDirectMemory(&address, bytes, prot, PS5_KERNEL_MAP_FIXED, physical,
+                                    RADV_PS5_PAGE_BYTES) == 0 &&
+           address == at;
+ }
+ 
++static bool
++radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical)
++{
++   return radv_ps5_map_fixed_prot(at, bytes, physical, RADV_PS5_PROTECTION);
++}
++
+ /* A device-memory buffer the pool has no single free range for is backed by
+  * several, each 2 MiB aligned and mapped at its place in the buffer's
+  * granules: the CPU and the GPU see one range, as they do one allocation, and
+@@ -681,9 +793,12 @@ radv_ps5_vrange_unbind(void *at, uint64_t bytes)
+    const int64_t zero = radv_ps5_zero_block();
+    if (zero < 0 || (uintptr_t)at % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
+       return false;
++   const int32_t prot = radv_ps5_sparse_zero_gpu_only_enabled()
++                           ? (PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE)
++                           : RADV_PS5_PROTECTION;
+    for (uint64_t done = 0; done < bytes;) {
+       const uint64_t piece = MIN2(bytes - done, RADV_PS5_LARGE_BYTES);
+-      if (!radv_ps5_map_fixed((uint8_t *)at + done, piece, zero))
++      if (!radv_ps5_map_fixed_prot((uint8_t *)at + done, piece, zero, prot))
+          return false;
+       done += piece;
+    }
+@@ -735,6 +850,9 @@ radv_ps5_vrange_reserve_window(uint64_t bytes, uint64_t replay_va, struct radv_p
+       return false;
+    }
+    *out = (struct radv_ps5_memory){.cpu = at, .bytes = span, .physical = -1};
++   p_atomic_add(&radv_ps5_sparse_active_bytes, span);
++   p_atomic_inc(&radv_ps5_sparse_active_count);
++   radv_ps5_pt_trace_log("vrange_reserve_win", span, 0, 0, 0);
+    return true;
+ }
+ 
+@@ -769,6 +887,9 @@ radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t
+       return false;
+    }
+    *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
++   p_atomic_add(&radv_ps5_sparse_active_bytes, span);
++   p_atomic_inc(&radv_ps5_sparse_active_count);
++   radv_ps5_pt_trace_log("vrange_reserve", span, 0, 0, 0);
+    return true;
+ }
+ 
+@@ -777,8 +898,12 @@ radv_ps5_vrange_release(struct radv_ps5_memory *range)
+ {
+    if (!range->cpu)
+       return;
++   const uint64_t span = range->bytes;
+    sceKernelMunmap(range->cpu, range->bytes);
+    radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
++   p_atomic_add(&radv_ps5_sparse_active_bytes, -(int64_t)span);
++   p_atomic_dec(&radv_ps5_sparse_active_count);
++   radv_ps5_pt_trace_log("vrange_release", span, 0, 0, 0);
+    *range = (struct radv_ps5_memory){.physical = -1};
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index 3479ee9..e3ceb9b 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -127,6 +127,14 @@ void radv_ps5_memory_unmap_at(void *address, uint64_t bytes, bool reserve);
+  * 0 or the system software's error. */
+ int radv_ps5_set_hs_offchip_param(uint32_t granularity, uint32_t buffering);
+ 
++/* Opt-in R2 sparse PT-extent discipline and telemetry toggles (all default OFF). */
++bool radv_ps5_drain_retired_enabled(void);
++bool radv_ps5_map_fixed_align_2m_enabled(void);
++bool radv_ps5_sparse_zero_gpu_only_enabled(void);
++bool radv_ps5_sparse_pt_trace_enabled(void);
++void radv_ps5_pt_trace_log(const char *tag, uint64_t bytes, uint64_t retired_count,
++                           uint64_t retired_sparse_bytes, uint64_t retired_regular_bytes);
++
+ uint64_t radv_ps5_now_ns(void);
+ void radv_ps5_sleep_us(unsigned microseconds);
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index fa7ecd2..44cff54 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -162,6 +162,8 @@ struct radv_ps5_ctx {
+ 
+ /* Completion: the sequence the GPU has run up to, read from the marker. */
+ uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *queue);
++/* Non-blocking drain of retired buffers/sparse ranges whose GPU sequence completed. */
++void radv_ps5_bo_drain_retired(struct radv_ps5_queue *queue);
+ /* Waits until the GPU has run seq, or until abs_timeout_ns (os_time_get_nano's
+  * clock); false on timeout. */
+ bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns);
