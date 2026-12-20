@@ -46,7 +46,7 @@ Includes audit hardening:
  1 file changed, 365 insertions(+), 47 deletions(-)
 
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index 8baca5a..e7e489b 100644
+index 8baca5a..4cd4cba 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
 @@ -1496,9 +1496,8 @@ static BYTE get_host_page_vprot( const void *addr )
@@ -344,7 +344,7 @@ index 8baca5a..e7e489b 100644
 +{
 +    char *base_host = ROUND_ADDR( base, host_page_mask );
 +    char *start = ROUND_ADDR( base, page_mask ), *end = (char *)base + size;
-+    char *cur = base_host, *touched_end = base_host + ROUND_SIZE( base, touched_size, host_page_mask );
++    char *cur = base_host, *touched_end = base_host + ROUND_SIZE( 0, touched_size, host_page_mask );
 +    char *run_start = base_host;
 +    BOOL run_release = FALSE;
 +    struct file_view *run_view = NULL;
@@ -704,7 +704,7 @@ index 8baca5a..e7e489b 100644
 +            return STATUS_NO_MEMORY;
 +        if (mprotect_range_prospective( page - host_page_size, host_page_size, 0, VPROT_APPLY_STACK_GUARD ))
 +        {
-+            rollback_prospective_range( page, span, 0, VPROT_APPLY_STACK_COMMIT, span );
++            rollback_prospective_range( page, span, 0, VPROT_APPLY_STACK_COMMIT, ROUND_SIZE( page, span, host_page_mask ) );
 +            return STATUS_NO_MEMORY;
 +        }
 +        commit_stack_pages( page, span, FALSE );
