@@ -215,7 +215,7 @@ jobs:
         if: steps.out.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          export PATH="$PWD/.work/mesa-venv/bin:/usr/lib/llvm-18/bin:$PATH"
           bash tools/build-radv-ps5.sh \
             --output-dir out/radv-ps5 \
             --work .work/radv-ps5 \
