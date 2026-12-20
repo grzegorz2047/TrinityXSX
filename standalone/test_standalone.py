@@ -543,8 +543,66 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(build_runner.PROSPERO_WIN_TAG, pins["PROSPERO_WIN_TAG"])
         self.assertEqual(build_runner.SOURCE_REVISION, pins["PROSPERO_WIN_REV"])
         self.assertEqual(build_runner.WINE_REVISION, pins["WINE_REV"])
+        self.assertEqual(build_runner.PS5_VULKAN_REVISION, pins["PS5_VULKAN_REV"])
+        self.assertEqual(build_runner.PS5_MESA_REVISION, pins["PS5_MESA_REV"])
+        self.assertEqual(build_runner.PS5_PAYLOAD_SDK_REVISION, pins["PS5_PAYLOAD_SDK_REV"])
         self.assertEqual(build_runner.RELEASE_HASH, pins["PROSPERO_WIN_ZIP_SHA256"])
         self.assertEqual(build_runner.WINE_MONO_VERSION_DEFAULT, pins["WINE_MONO_VERSION"])
+
+    def test_rebuilt_radv_validates_report_imports_and_hash(self):
+        import hashlib
+        import json
+        from standalone.native import build_runner
+
+        radv_dir = self.root / "radv-build"
+        radv_dir.mkdir(parents=True)
+        payload = b"\x7fELF-fake-radv"
+        digest = hashlib.sha256(payload).hexdigest()
+        (radv_dir / "libvulkan.prx").write_bytes(payload)
+
+        def write_report(**overrides):
+            report = {
+                "ps5_vulkan": build_runner.PS5_VULKAN_REVISION,
+                "ps5_mesa_base": build_runner.PS5_MESA_REVISION,
+                "ps5_payload_sdk": build_runner.PS5_PAYLOAD_SDK_REVISION,
+                "patches": ["0001-test.patch"],
+                "libvulkan": {
+                    "built": True,
+                    "unresolved": [],
+                    "errors": [],
+                    "title_unbound": [],
+                    "webkit_unbound": [],
+                    "raw_syscalls": [],
+                    "sha256": digest,
+                },
+            }
+            for key, value in overrides.items():
+                if key in report["libvulkan"]:
+                    report["libvulkan"][key] = value
+                else:
+                    report[key] = value
+            (radv_dir / "radv-report.json").write_text(json.dumps(report), encoding="utf-8")
+
+        write_report()
+        path, got_digest, patches = build_runner.rebuilt_radv(radv_dir)
+        self.assertEqual(path, radv_dir / "libvulkan.prx")
+        self.assertEqual(got_digest, digest)
+        self.assertEqual(patches, ["0001-test.patch"])
+
+        for bad in (
+            {"sha256": "0" * 64},
+            {"title_unbound": ["sceFoo"]},
+            {"webkit_unbound": ["getaddrinfo"]},
+            {"unresolved": ["missing_sym"]},
+            {"raw_syscalls": ["bad_fn"]},
+            {"built": False},
+            {"ps5_mesa_base": "deadbeef" * 5},
+            {"ps5_payload_sdk": "cafebabe" * 5},
+            {"ps5_vulkan": "12345678" * 5},
+        ):
+            write_report(**bad)
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad}"):
+                build_runner.rebuilt_radv(radv_dir)
 
     def test_repo_ucl_toml_env_keys_follow_strict_ucl_allowlist(self):
         import re

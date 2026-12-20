@@ -38,6 +38,9 @@ _PINS = _load_pins()
 PROSPERO_WIN_TAG = _PINS.get("PROSPERO_WIN_TAG", "v0.3.0")
 SOURCE_REVISION = _PINS.get("PROSPERO_WIN_REV", "404cac6ebbb236d2486d2796fd28b9bd39f2caa6")
 WINE_REVISION = _PINS.get("WINE_REV", "490f6d5dcbb2a5047345b8af88d114bbcaad69a8")
+PS5_VULKAN_REVISION = _PINS.get("PS5_VULKAN_REV", "")
+PS5_MESA_REVISION = _PINS.get("PS5_MESA_REV", "")
+PS5_PAYLOAD_SDK_REVISION = _PINS.get("PS5_PAYLOAD_SDK_REV", "")
 RELEASE_HASH = _PINS.get("PROSPERO_WIN_ZIP_SHA256", "b17c5daf19e5053edfbc1ce2588db403ae553592cced39ca92a337bfe1f8eb41")
 WINE_MONO_VERSION_DEFAULT = _PINS.get("WINE_MONO_VERSION", "11.3.0")
 DATA_ROOT = f"/data/homebrew/{TITLE_ID}"
@@ -55,6 +58,7 @@ NTDLL_SUBPAGE_PATCH = "0986-ntdll-keep-a-host-page-whole-when-accesses-beside-an
 WIN32U_MODULE = "win/wine/lib/wine/x86_64-unix/win32u.prx"
 WIN32U_MENU_PAUSE_PATCH = "0987-win32u-ps5-pause-vulkan-present-while-title-menu-open.patch"
 WIN32U_TOAST_PATCH = "0992-win32u-ps5-vulkan-toast-overlay.patch"
+VULKAN_MODULE = "win/wine/lib/wine/x86_64-unix/libvulkan.prx"
 SOURCES = (
     "native/wine64_main.c", "native/pw_diagnostics.c", "native/pw_audio_ps5.c",
     "native/pw_data_mount.c", "native/pw_lapy_elevation.c",
@@ -128,6 +132,32 @@ def rebuilt_win32u(wine_build: Path) -> tuple[Path, str, bool, bool] | None:
     return path, digest, WIN32U_MENU_PAUSE_PATCH in patches, WIN32U_TOAST_PATCH in patches
 
 
+def rebuilt_radv(radv_build: Path) -> tuple[Path, str, list[str]]:
+    report_path = radv_build / "radv-report.json"
+    if not report_path.is_file():
+        raise ValueError("Expected radv-report.json in --radv-build directory")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if (
+        report.get("ps5_mesa_base") != PS5_MESA_REVISION
+        or report.get("ps5_vulkan") != PS5_VULKAN_REVISION
+        or report.get("ps5_payload_sdk") != PS5_PAYLOAD_SDK_REVISION
+    ):
+        raise ValueError("Expected pinned PS5_Mesa, PS5_Vulkan, and PS5_PayloadSDK revisions for libvulkan.prx")
+    module = report.get("libvulkan", {})
+    checks = ("unresolved", "errors", "title_unbound", "webkit_unbound", "raw_syscalls")
+    if not module.get("built") or any(module.get(check) != [] for check in checks):
+        raise ValueError("Expected a linked libvulkan.prx with a clean title import report")
+    path = radv_build / "libvulkan.prx"
+    if not path.is_file():
+        raise ValueError("Expected libvulkan.prx in --radv-build directory")
+    with path.open("rb") as stream:
+        digest = file_digest(stream, "sha256").hexdigest()
+    if module.get("sha256") != digest:
+        raise ValueError("libvulkan.prx does not match radv-report.json SHA-256")
+    patches = list(report.get("patches", []))
+    return path, digest, patches
+
+
 def extract_wine_mono(archive_path: Path, dest_dir: Path) -> tuple[int, str]:
     """Extract a wine-mono-<ver>-x86.tar.xz archive into `dest_dir`, skipping MSI support
     helpers and materializing symlinks/hardlinks as real files for UFS2/ZIP compatibility."""
@@ -184,6 +214,7 @@ def build(
     source: Path, foundation: Path, sdk: Path, llvm: Path, tool: Path, release: Path, output: Path,
     *, wine_build: Path | None = None, lapy_elf: Path | None = None,
     wine_mono: Path | None = None, wine_mono_version: str = WINE_MONO_VERSION_DEFAULT,
+    radv_build: Path | None = None,
 ) -> None:
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
@@ -197,6 +228,7 @@ def build(
     server = rebuilt_server(wine_build) if wine_build else None
     ntdll_mod = rebuilt_ntdll(wine_build) if wine_build else None
     win32u_mod = rebuilt_win32u(wine_build) if wine_build else None
+    radv_mod = rebuilt_radv(radv_build) if radv_build else None
     if server and server[2] and "WINE_PS5_SERVER_STARTUP_LOG" not in runner_source:
         raise ValueError("Apply the TrinityXSX server startup diagnostic patch to the runner source")
 
@@ -282,6 +314,8 @@ def build(
             shutil.copyfile(ntdll_mod[0], runner / NTDLL_MODULE)
         if win32u_mod:
             shutil.copyfile(win32u_mod[0], runner / WIN32U_MODULE)
+        if radv_mod:
+            shutil.copyfile(radv_mod[0], runner / VULKAN_MODULE)
         if lapy_elf is not None:
             lapy_bytes = lapy_elf.read_bytes()
             if not lapy_bytes.startswith(b"\x7fELF"):
@@ -326,6 +360,13 @@ def build(
                 if win32u_mod[3]:
                     sources.write(f"Patch: standalone/prospero-win-overlay/wine/patches/{WIN32U_TOAST_PATCH}\n")
                 sources.write(f"win32u.prx SHA-256: {win32u_mod[1]}\n")
+            if radv_mod:
+                sources.write(f"TrinityXSX PS5 RADV: PS5_Mesa {PS5_MESA_REVISION}\n")
+                sources.write(f"  PS5_Vulkan: {PS5_VULKAN_REVISION}\n")
+                sources.write(f"  PS5_PayloadSDK: {PS5_PAYLOAD_SDK_REVISION}\n")
+                for patch_name in radv_mod[2]:
+                    sources.write(f"  Patch: patches/ps5-mesa/{patch_name}\n")
+                sources.write(f"libvulkan.prx SHA-256: {radv_mod[1]}\n")
             if mono_info:
                 sources.write(f"Wine Mono {wine_mono_version}: {mono_info[0]} files, SHA-256: {mono_info[1]}\n")
         runner.rename(output)
@@ -340,12 +381,14 @@ def main() -> None:
     parser.add_argument("--lapy-elf", type=Path, help="MIT lapy.elf one-shot helper built for PPSA83601")
     parser.add_argument("--wine-mono", type=Path, help="wine-mono-<ver>-x86.tar.xz archive to bundle in win/wine/share/wine/mono")
     parser.add_argument("--wine-mono-version", default=WINE_MONO_VERSION_DEFAULT, help="Wine Mono version directory suffix")
+    parser.add_argument("--radv-build", type=Path, help="PS5 RADV build directory containing radv-report.json and libvulkan.prx")
     args = parser.parse_args()
     try:
         build(*(getattr(args, name).resolve() for name in names), wine_build=args.wine_build,
               lapy_elf=args.lapy_elf.resolve() if args.lapy_elf else None,
               wine_mono=args.wine_mono.resolve() if args.wine_mono else None,
-              wine_mono_version=args.wine_mono_version)
+              wine_mono_version=args.wine_mono_version,
+              radv_build=args.radv_build.resolve() if args.radv_build else None)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"build_runner: {error}\n")
     print(f"Built runner: {args.output.resolve()}")

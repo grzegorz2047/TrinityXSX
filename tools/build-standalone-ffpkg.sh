@@ -15,6 +15,7 @@ zip_output=""
 content_version="01.000.016"
 work="$root/.work/standalone-ffpkg"
 wine_cache="$root/.work/wine-cache"
+radv_build=""
 llvm_bin=""
 jobs=$(nproc 2>/dev/null || echo 4)
 
@@ -27,6 +28,7 @@ while [ $# -gt 0 ]; do
     --content-version) content_version=$2; shift 2 ;;
     --work) work=$2; shift 2 ;;
     --wine-cache) wine_cache=$2; shift 2 ;;
+    --radv-build) radv_build=$2; shift 2 ;;
     --llvm-bin) llvm_bin=$2; shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -290,13 +292,19 @@ download_checked "https://github.com/wine-mono/wine-mono/releases/download/wine-
 
 runner_dir="$work/runner-standalone"
 rm -rf "$runner_dir"
+radv_args=()
+if [ -n "$radv_build" ]; then
+  radv_build=$(cd "$radv_build" && pwd)
+  radv_args=(--radv-build "$radv_build")
+fi
 echo "==> Building patched TrinityXSX runner (with Wine Mono ${WINE_MONO_VERSION})"
 PYTHONPATH="$root" python3 -m standalone.native.build_runner \
   "$pw_src" "$foundation" "$sdk" "$llvm_bin" "$app_native_tool" "$pw_zip" "$runner_dir" \
   --wine-build "$cached_wine" \
   --lapy-elf "$lapy_elf" \
   --wine-mono "$wine_mono_tar" \
-  --wine-mono-version "$WINE_MONO_VERSION"
+  --wine-mono-version "$WINE_MONO_VERSION" \
+  "${radv_args[@]}"
 
 # 11. Stage PPSA83601 data seed (prefix + profiles + UCL runtime + ucl-library.exe)
 data_seed="$work/PPSA83601-seed"

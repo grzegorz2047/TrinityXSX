@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@example.invalid>
+Date: Sun, 20 Dec 2026 11:37:07 +0100
+Subject: [PATCH] radv/ps5: log mesh scratch ring allocation size on stderr
+
+---
+ src/amd/vulkan/radv_queue.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+index d068eee..0c78116 100644
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -25,6 +25,8 @@
+ #include "ac_debug.h"
+ #include "ac_descriptors.h"
+ 
++#include <stdio.h>
++
+ enum radeon_ctx_priority
+ radv_get_queue_global_priority(const VkDeviceQueueGlobalPriorityCreateInfo *pObj)
+ {
+@@ -952,6 +954,9 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
+          goto fail;
+       radv_rmv_log_command_buffer_bo_create(device, mesh_scratch_ring_bo, 0, 0,
+                                             AC_MESH_SCRATCH_RING_BYTES);
++      fprintf(stderr, "radv/ps5: mesh_scratch_ring allocated %zu bytes (entries=%u stride=%u max_entry=%u)\n",
++              (size_t)AC_MESH_SCRATCH_RING_BYTES, (unsigned)AC_MESH_SCRATCH_NUM_ENTRIES,
++              (unsigned)AC_MESH_SCRATCH_ENTRY_BYTES, (unsigned)AC_MESH_SCRATCH_MAX_ENTRY_BYTES);
+    }
+ 
+    if (!queue->ring_info.ge_rings && needs->ge_rings) {

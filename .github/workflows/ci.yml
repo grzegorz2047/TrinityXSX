@@ -18,6 +18,7 @@ on:
       - tools/fetch-deps.sh
       - tools/make-ps5-package.sh
       - tools/build-standalone-ffpkg.sh
+      - tools/build-radv-ps5.sh
       - tools/build-innoextract.sh
       - tools/innoextract/**
       - tools/netinput-sender/**
@@ -49,6 +50,7 @@ on:
       - tools/fetch-deps.sh
       - tools/make-ps5-package.sh
       - tools/build-standalone-ffpkg.sh
+      - tools/build-radv-ps5.sh
       - tools/build-innoextract.sh
       - tools/innoextract/**
       - tools/netinput-sender/**
@@ -123,6 +125,7 @@ jobs:
         run: |
           python3 -m py_compile tools/sync_upstream.py tools/rebase_patches.py tools/release_guard.py tools/ps5_deploy_runtime.py standalone/native/build_launcher.py standalone/native/build_prefix_seed.py
           bash -n tools/build-standalone-ffpkg.sh
+          bash -n tools/build-radv-ps5.sh
           bash -n tools/setup-sources.sh
           bash -n tools/apply-prospero-win.sh
 
@@ -164,6 +167,65 @@ jobs:
            cc -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -DPW_WINE_HEAP_SLOTS=16 \
              tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_heap.c -o test && ./test)
           rm -rf "$tmp"
+
+      - name: Verify patches/ps5-mesa apply cleanly to pinned PS5_Mesa
+        run: |
+          set -euo pipefail
+          . ./pins.env
+          tmp=$(mktemp -d)
+          git init -q "$tmp/mesa"
+          git -C "$tmp/mesa" config core.autocrlf false
+          git -C "$tmp/mesa" config user.name "CI"
+          git -C "$tmp/mesa" config user.email "ci@example.invalid"
+          git -C "$tmp/mesa" fetch -q --depth 1 "$PS5_MESA_REPO" "$PS5_MESA_REV"
+          git -C "$tmp/mesa" checkout -q FETCH_HEAD
+          for p in patches/ps5-mesa/*.patch; do
+            echo "Applying $p"
+            git -C "$tmp/mesa" am -q --3way "$PWD/$p"
+          done
+          rm -rf "$tmp"
+
+  radv-ps5:
+    name: PS5 RADV (libvulkan.prx)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore cached PS5 RADV output
+        id: out
+        uses: actions/cache@v6
+        with:
+          path: out/radv-ps5
+          key: radv-ps5-v1-${{ hashFiles('pins.env', 'patches/ps5-mesa/**', 'tools/build-radv-ps5.sh') }}
+
+      - name: Install PS5 RADV cross-build & host mesa_clc toolchain
+        if: steps.out.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 llvm-18-dev libclang-18-dev libclang-cpp18-dev \
+            libclc-18-dev libclc-18 libllvmspirvlib-18-dev spirv-tools \
+            ninja-build rsync cmake bison flex pkg-config python3-venv \
+            zlib1g-dev zip unzip wget xz-utils
+          python3 -m venv .work/mesa-venv
+          .work/mesa-venv/bin/pip install --quiet 'meson>=1.4.0' mako pyyaml packaging
+
+      - name: Build & audit libvulkan.prx
+        if: steps.out.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          bash tools/build-radv-ps5.sh \
+            --output-dir out/radv-ps5 \
+            --work .work/radv-ps5 \
+            --meson "$PWD/.work/mesa-venv/bin/meson"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: radv-ps5
+          path: out/radv-ps5/
+          if-no-files-found: error
 
   ucl:
     name: UCL (Windows, no GPU)
@@ -430,7 +492,7 @@ jobs:
   standalone-ffpkg:
     name: Standalone PPSA83601.ffpkg (optional / dispatch)
     if: github.event_name == 'workflow_dispatch' && inputs.build_ffpkg == true
-    needs: [ucl, vkd3d-proton, innoextract, standalone]
+    needs: [ucl, vkd3d-proton, innoextract, standalone, radv-ps5]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -477,6 +539,11 @@ jobs:
         with:
           name: vkd3d-proton
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: radv-ps5
+          path: out/radv-ps5
+
       - name: Assemble UCL runtime & build PPSA83601.ffpkg
         run: |
           set -euo pipefail
@@ -486,6 +553,7 @@ jobs:
             --library-exe ucl/target/release/ucl.exe \
             --content-version 01.000.016 \
             --wine-cache .work/wine-cache \
+            --radv-build out/radv-ps5 \
             --output dist/ffpkg/PPSA83601.ffpkg
           (cd dist/ffpkg && zip -6 PPSA83601-ci.ffpkg.zip PPSA83601.ffpkg)
           rm -f dist/ffpkg/PPSA83601.ffpkg
