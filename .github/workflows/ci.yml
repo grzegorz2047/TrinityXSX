@@ -558,13 +558,13 @@ jobs:
             --wine-cache .work/wine-cache \
             --radv-build out/radv-ps5 \
             --output dist/ffpkg/PPSA83601.ffpkg \
-            --zip-output dist/ffpkg/PPSA83601-ci.zip
+            --zip-output dist/ffpkg/PPSA83601.zip
           python3 -I tools/release_guard.py check-zip-sce-sys \
-            --zip dist/ffpkg/PPSA83601-ci.zip \
+            --zip dist/ffpkg/PPSA83601.zip \
             --sce-sys sce_sys
           python3 - <<'PY'
           import hashlib, pathlib, zipfile
-          zpath = pathlib.Path("dist/ffpkg/PPSA83601-ci.zip")
+          zpath = pathlib.Path("dist/ffpkg/PPSA83601.zip")
           mpath = pathlib.Path("dist/ffpkg/PPSA83601-ci.manifest.txt")
           lines = []
           with zipfile.ZipFile(zpath, "r") as zf:
@@ -580,7 +580,7 @@ jobs:
           print(f"Wrote {mpath} ({len(lines)} files)")
           PY
           (cd dist/ffpkg && zip -6 PPSA83601-ci.ffpkg.zip PPSA83601.ffpkg)
-          rm -f dist/ffpkg/PPSA83601.ffpkg dist/ffpkg/PPSA83601-ci.zip
+          rm -f dist/ffpkg/PPSA83601.ffpkg dist/ffpkg/PPSA83601.zip
           ls -lh dist/ffpkg/
 
       - uses: actions/upload-artifact@v7

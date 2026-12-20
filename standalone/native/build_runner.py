@@ -132,6 +132,13 @@ def rebuilt_win32u(wine_build: Path) -> tuple[Path, str, bool, bool] | None:
     return path, digest, WIN32U_MENU_PAUSE_PATCH in patches, WIN32U_TOAST_PATCH in patches
 
 
+def expected_ps5_mesa_patches() -> list[str]:
+    patch_dir = Path(__file__).resolve().parents[2] / "patches/ps5-mesa"
+    if not patch_dir.is_dir():
+        return []
+    return sorted(p.name for p in patch_dir.glob("*.patch"))
+
+
 def rebuilt_radv(radv_build: Path) -> tuple[Path, str, list[str]]:
     report_path = radv_build / "radv-report.json"
     if not report_path.is_file():
@@ -155,6 +162,9 @@ def rebuilt_radv(radv_build: Path) -> tuple[Path, str, list[str]]:
     if module.get("sha256") != digest:
         raise ValueError("libvulkan.prx does not match radv-report.json SHA-256")
     patches = list(report.get("patches", []))
+    expected = expected_ps5_mesa_patches()
+    if expected and patches != expected:
+        raise ValueError(f"radv-report.json patches {patches} do not match repo patches/ps5-mesa {expected}")
     return path, digest, patches
 
 
@@ -315,7 +325,10 @@ def build(
         if win32u_mod:
             shutil.copyfile(win32u_mod[0], runner / WIN32U_MODULE)
         if radv_mod:
-            shutil.copyfile(radv_mod[0], runner / VULKAN_MODULE)
+            vulkan_target = runner / VULKAN_MODULE
+            if not vulkan_target.is_file():
+                raise ValueError(f"Expected bundled {VULKAN_MODULE} before replacing with rebuilt RADV")
+            shutil.copyfile(radv_mod[0], vulkan_target)
         if lapy_elf is not None:
             lapy_bytes = lapy_elf.read_bytes()
             if not lapy_bytes.startswith(b"\x7fELF"):

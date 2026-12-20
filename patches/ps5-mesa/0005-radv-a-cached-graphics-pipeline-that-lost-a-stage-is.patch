@@ -54,10 +54,10 @@ index 3daf511..35f06ae 100644
     return true;
  }
 diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
-index c3aaf4d..0478601 100644
+index 272c425..3a03741 100644
 --- a/src/amd/vulkan/radv_pipeline_graphics.c
 +++ b/src/amd/vulkan/radv_pipeline_graphics.c
-@@ -384,6 +384,11 @@ radv_pipeline_needed_dynamic_state(const struct radv_device *device, const struc
+@@ -383,6 +383,11 @@ radv_pipeline_needed_dynamic_state(const struct radv_device *device, const struc
                    RADV_DYNAMIC_PRIMITIVE_RESTART_ENABLE | RADV_DYNAMIC_PRIMITIVE_TOPOLOGY);
     }
  

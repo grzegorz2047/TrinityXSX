@@ -11,10 +11,10 @@ walk, asked for with every memory budget query).
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-index 93226ad..a3734c3 100644
+index 03ae6a9..cb35cb4 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -287,7 +287,7 @@ int32_t sceKernelDirectMemoryQuery(int64_t offset, int32_t flags, void *info, si
+@@ -288,7 +288,7 @@ int32_t sceKernelDirectMemoryQuery(int64_t offset, int32_t flags, void *info, si
   * 2.8 GiB in such pieces while its largest free range was 442 MiB, and a
   * texture cache sized from that evicted what it had room for. The walk is a
   * system call per allocation of the pool (thousands): its answer is kept for
@@ -23,7 +23,7 @@ index 93226ad..a3734c3 100644
  uint64_t
  radv_ps5_memory_available_bytes(void)
  {
-@@ -298,7 +298,7 @@ radv_ps5_memory_available_bytes(void)
+@@ -299,7 +299,7 @@ radv_ps5_memory_available_bytes(void)
        return 0;
     const uint64_t now = os_time_get_nano();
     simple_mtx_lock(&lock);

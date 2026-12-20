@@ -560,12 +560,15 @@ class StandaloneTests(unittest.TestCase):
         digest = hashlib.sha256(payload).hexdigest()
         (radv_dir / "libvulkan.prx").write_bytes(payload)
 
+        expected_patches = build_runner.expected_ps5_mesa_patches()
+        self.assertTrue(expected_patches)
+
         def write_report(**overrides):
             report = {
                 "ps5_vulkan": build_runner.PS5_VULKAN_REVISION,
                 "ps5_mesa_base": build_runner.PS5_MESA_REVISION,
                 "ps5_payload_sdk": build_runner.PS5_PAYLOAD_SDK_REVISION,
-                "patches": ["0001-test.patch"],
+                "patches": list(expected_patches),
                 "libvulkan": {
                     "built": True,
                     "unresolved": [],
@@ -587,7 +590,7 @@ class StandaloneTests(unittest.TestCase):
         path, got_digest, patches = build_runner.rebuilt_radv(radv_dir)
         self.assertEqual(path, radv_dir / "libvulkan.prx")
         self.assertEqual(got_digest, digest)
-        self.assertEqual(patches, ["0001-test.patch"])
+        self.assertEqual(patches, expected_patches)
 
         for bad in (
             {"sha256": "0" * 64},
@@ -599,6 +602,7 @@ class StandaloneTests(unittest.TestCase):
             {"ps5_mesa_base": "deadbeef" * 5},
             {"ps5_payload_sdk": "cafebabe" * 5},
             {"ps5_vulkan": "12345678" * 5},
+            {"patches": ["0001-wrong.patch"]},
         ):
             write_report(**bad)
             with self.assertRaises(ValueError, msg=f"expected ValueError for {bad}"):

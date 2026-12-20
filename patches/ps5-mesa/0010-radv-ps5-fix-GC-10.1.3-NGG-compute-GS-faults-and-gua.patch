@@ -90,7 +90,7 @@ index 4f61d50..af3da6c 100644
                               !s->options->has_param_exports, s->options->force_vrs,
                               b->shader->info.outputs_written | VARYING_BIT_POS, &s->out, NULL);
 diff --git a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c b/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
-index 5733b07..18360c2 100644
+index 1809ccb..b7f5a20 100644
 --- a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
 +++ b/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
 @@ -979,7 +979,8 @@ emit_ms_vertex(nir_builder *b, nir_def *index, nir_def *row, bool exports, bool
@@ -265,10 +265,10 @@ index 4521114..7f92810 100644
     uint32_t gfx9_fence_idx;
     uint64_t gfx9_eop_bug_va;
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
-index 3ed3602..658b2f7 100644
+index 1e30423..92f246f 100644
 --- a/src/amd/vulkan/radv_device.c
 +++ b/src/amd/vulkan/radv_device.c
-@@ -1409,6 +1409,9 @@ radv_destroy_device(struct radv_device *device, const VkAllocationCallbacks *pAl
+@@ -1407,6 +1407,9 @@ radv_destroy_device(struct radv_device *device, const VkAllocationCallbacks *pAl
     if (device->hw_vcn_enc_ctx)
        device->ws->ctx_destroy(device->hw_vcn_enc_ctx);
  
@@ -278,7 +278,7 @@ index 3ed3602..658b2f7 100644
     mtx_destroy(&device->overallocation_mutex);
     simple_mtx_destroy(&device->ctx_roll_mtx);
     simple_mtx_destroy(&device->pstate_mtx);
-@@ -1416,6 +1419,7 @@ radv_destroy_device(struct radv_device *device, const VkAllocationCallbacks *pAl
+@@ -1414,6 +1417,7 @@ radv_destroy_device(struct radv_device *device, const VkAllocationCallbacks *pAl
     simple_mtx_destroy(&device->rt_handles_mtx);
     simple_mtx_destroy(&device->pso_cache_stats_mtx);
     simple_mtx_destroy(&device->blit_queue_mtx);
@@ -286,7 +286,7 @@ index 3ed3602..658b2f7 100644
  
     radv_destroy_shader_arenas(device);
     if (device->capture_replay_arena_vas)
-@@ -1485,6 +1489,7 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
+@@ -1483,6 +1487,7 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
     simple_mtx_init(&device->rt_handles_mtx, mtx_plain);
     simple_mtx_init(&device->pso_cache_stats_mtx, mtx_plain);
     simple_mtx_init(&device->blit_queue_mtx, mtx_plain);
@@ -444,10 +444,10 @@ index e3846c6..7884ee5 100644
     }
     radv_pipeline_stage_finish(&cs_stage);
 diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
-index 0478601..c8e4a8c 100644
+index 3a03741..d3c00f6 100644
 --- a/src/amd/vulkan/radv_pipeline_graphics.c
 +++ b/src/amd/vulkan/radv_pipeline_graphics.c
-@@ -3038,6 +3038,15 @@ radv_graphics_pipeline_hash(const struct radv_device *device, const struct radv_
+@@ -3010,6 +3010,15 @@ radv_graphics_pipeline_hash(const struct radv_device *device, const struct radv_
           _mesa_blake3_update(&ctx, stage->shader_blake3, sizeof(stage->shader_blake3));
           _mesa_blake3_update(&ctx, &stage->key, sizeof(stage->key));
        }
@@ -463,7 +463,7 @@ index 0478601..c8e4a8c 100644
     }
  
     _mesa_blake3_final(&ctx, hash);
-@@ -3143,6 +3152,20 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
+@@ -3115,6 +3124,20 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
     radv_graphics_shaders_create(device, cache, skip_shaders_cache, pipeline->base.shaders, binaries, debug,
                                  &pipeline->base.gs_copy_shader, gs_copy_binary, &gs_copy_debug);
  
@@ -484,7 +484,7 @@ index 0478601..c8e4a8c 100644
     if (gs_compute.used) {
        /* Its compute shaders are not in the shaders cache: the pipeline is not
         * either. */
-@@ -3170,7 +3193,7 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
+@@ -3142,7 +3165,7 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
        free(gs_compute.vs_nir);
     }
  
@@ -494,7 +494,7 @@ index 0478601..c8e4a8c 100644
     }
  
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-index 0d0382c..65ffa8c 100644
+index 3741222..c94ec74 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 @@ -284,18 +284,26 @@ radv_ps5_take_gc_10_1_3_traits(struct radeon_info *info, bool compiler_compat_mo

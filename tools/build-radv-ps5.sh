@@ -134,10 +134,11 @@ shopt -s nullglob
 for patch in "$root"/patches/ps5-mesa/*.patch; do
   name=$(basename "$patch")
   echo "==> Applying patches/ps5-mesa/$name"
-  git -C "$mesa_dir" am -q --3way "$patch" || git -C "$mesa_dir" am --abort >/dev/null 2>&1 || {
+  if ! git -C "$mesa_dir" am -q --3way --committer-date-is-author-date "$patch"; then
+    git -C "$mesa_dir" am --abort >/dev/null 2>&1 || true
     echo "Failed to apply $patch" >&2
     exit 1
-  }
+  fi
   patch_names+=("$name")
 done
 shopt -u nullglob

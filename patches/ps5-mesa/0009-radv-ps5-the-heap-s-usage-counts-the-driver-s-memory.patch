@@ -14,10 +14,10 @@ of Time's Hyrule Field).
  1 file changed, 2 insertions(+), 1 deletion(-)
 
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index c0826e5..869bce2 100644
+index e9fa953..dd545a3 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -3271,7 +3271,8 @@ radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_hea
+@@ -3269,7 +3269,8 @@ radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_hea
      * what the pool has handed out to anyone. */
     uint64_t pool = 0, available = 0, driver = 0;
     radv_ps5_winsys_heap_usage(&pool, &available, &driver);

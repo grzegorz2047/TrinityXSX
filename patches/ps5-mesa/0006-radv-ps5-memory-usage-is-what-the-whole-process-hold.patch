@@ -16,10 +16,10 @@ process holds; the budget becomes the driver's memory plus what is free.
  1 file changed, 15 insertions(+), 2 deletions(-)
 
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-index ba3e181..0d0382c 100644
+index 6319a33..3741222 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-@@ -437,9 +437,22 @@ radv_ps5_winsys_query_value(struct radeon_winsys *rws, enum radeon_value_id valu
+@@ -433,9 +433,22 @@ radv_ps5_winsys_query_value(struct radeon_winsys *rws, enum radeon_value_id valu
     switch (value) {
     case RADEON_ALLOCATED_VRAM:
     case RADEON_ALLOCATED_VRAM_VIS:
