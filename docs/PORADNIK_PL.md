@@ -1,6 +1,6 @@
 # Poradnik użytkownika TrinityXSX (PS5)
 
-Prosta instrukcja krok po kroku: jak zainstalować **TrinityXSX (`PPSA83601`)**, jak wgrywać własne gry **Xbox Series X|S** oraz **PC / GOG (DRM-free)**, jak obsługiwać sterowanie DualSense (w tym przełącznik Pad ⇄ Mysz i klawiatura), gdzie są pliki konfiguracyjne oraz jak zgłaszać błędy.
+Prosta instrukcja krok po kroku: jak zainstalować **TrinityXSX (`PPSA83601`)**, jak wgrywać własne gry **Xbox Series X|S**, **wstępnie obsługiwane Xbox One (ERA / D3D11.X)** oraz **PC / GOG (DRM-free)**, jak obsługiwać sterowanie DualSense (w tym przełącznik Pad ⇄ Mysz i klawiatura), gdzie są pliki konfiguracyjne oraz jak zgłaszać błędy.
 
 > **Ważne:** TrinityXSX **nie zawiera żadnych gier, kluczy, BIOS-u ani plików SDK Sony**. Musisz użyć własnej, rozpakowanej kopii gry z Xbox Series X|S (GDK / Scarlett) lub własnych, wolnych od DRM gier PC / instalatorów offline z GOG.
 
