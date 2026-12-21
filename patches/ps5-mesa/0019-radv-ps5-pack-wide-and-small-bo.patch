@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Mon, 21 Dec 2026 21:25:00 +0100
+Subject: [PATCH] radv/ps5: pack wider sparse ranges and small direct buffers
+
+RADV_PS5_PACK_WIDE=1 extends RADV_PS5_PACK_SPARSE=1 to fractional
+granule ranges up to 16 MiB. Keep large whole-granule mappings intact.
+RADV_PS5_PACK_SMALL_BO=1 allows sub-2 MiB direct buffers to share VA
+granules with other direct buffers, retaining individual physical
+allocations and the existing queue retirement path. Both default off.
+
+Assisted-by: Codex (OpenAI GPT-6)
+---
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 8acfe92722c25ac3ee36c41211b0cef15cc4c7f2..9cd1176d23a8d2204e571913493fad433c652cf8 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -163,9 +163,12 @@
+ static bool radv_ps5_opt_sparse_zero_gpu_only;
+ static bool radv_ps5_opt_sparse_pt_trace;
+ static bool radv_ps5_opt_pack_sparse;
++static bool radv_ps5_opt_pack_wide;
++static bool radv_ps5_opt_pack_small_bo;
+ static uint64_t radv_ps5_sparse_active_bytes;
+ static uint64_t radv_ps5_sparse_active_count;
+ static uint32_t radv_ps5_pt_trace_events;
++static uint32_t radv_ps5_wide_hits, radv_ps5_small_bo_hits, radv_ps5_small_bo_retries;
+ 
+ static bool
+ radv_ps5_parse_env_bool(const char *name)
+@@ -184,6 +187,8 @@
+    radv_ps5_opt_sparse_zero_gpu_only = radv_ps5_parse_env_bool("RADV_PS5_SPARSE_ZERO_GPU_ONLY");
+    radv_ps5_opt_sparse_pt_trace = radv_ps5_parse_env_bool("RADV_PS5_SPARSE_PT_TRACE");
+    radv_ps5_opt_pack_sparse = radv_ps5_parse_env_bool("RADV_PS5_PACK_SPARSE");
++   radv_ps5_opt_pack_wide = radv_ps5_parse_env_bool("RADV_PS5_PACK_WIDE");
++   radv_ps5_opt_pack_small_bo = radv_ps5_parse_env_bool("RADV_PS5_PACK_SMALL_BO");
+ }
+ 
+ bool
+@@ -253,10 +258,11 @@
+    fprintf(stderr,
+            "radv/ps5-pt: #%u %s bytes=%" PRIu64 " sparse_active=%" PRIu64 " (%" PRIu64 " MiB) "
+            "retired=%" PRIu64 " (sparse=%" PRIu64 " MiB reg=%" PRIu64 " MiB) "
+-           "pt_rc=%d cpu_free=%d/%d gpu_free=%d/%d\n",
++           "pt_rc=%d cpu_free=%d/%d gpu_free=%d/%d wide_hits=%u small_bo_hits=%u small_bo_retries=%u\n",
+            seq, tag, bytes, active_count, active_bytes >> 20, retired_count,
+            retired_sparse_bytes >> 20, retired_regular_bytes >> 20,
+-           pt_rc, cpu_free, cpu_total, gpu_free, gpu_total);
++           pt_rc, cpu_free, cpu_total, gpu_free, gpu_total, p_atomic_read(&radv_ps5_wide_hits),
++           p_atomic_read(&radv_ps5_small_bo_hits), p_atomic_read(&radv_ps5_small_bo_retries));
+ }
+ 
+ uint64_t
+@@ -519,6 +525,37 @@
+ 
+ static bool radv_ps5_memory_alloc_chunked(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out);
+ 
++#include "radv_ps5_sparse_pack.h"
++
++/* Direct buffers keep their own physical allocation. Only share the VA
++ * granules, in a pool separate from sparse ranges that use fixed remaps. */
++static simple_mtx_t radv_ps5_small_bo_lock = SIMPLE_MTX_INITIALIZER;
++static struct radv_ps5_sparse_pool radv_ps5_small_bo_pool;
++
++static void
++radv_ps5_small_bo_give(const struct radv_ps5_memory *memory)
++{
++   struct radv_ps5_memory slot = *memory;
++   slot.bytes = align64(memory->bytes, PS5_PACK_SLOT);
++   simple_mtx_lock(&radv_ps5_small_bo_lock);
++   radv_ps5_pack_give(&radv_ps5_small_bo_pool, &radv_ps5_region, &slot);
++   simple_mtx_unlock(&radv_ps5_small_bo_lock);
++}
++
++static bool
++radv_ps5_small_bo_take(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *slot)
++{
++   if (bytes >= RADV_PS5_LARGE_BYTES || alignment > PS5_PACK_SLOT)
++      return false;
++   call_once(&radv_ps5_r2_env_once, radv_ps5_r2_env_init);
++   if (!radv_ps5_opt_pack_small_bo)
++      return false;
++   simple_mtx_lock(&radv_ps5_small_bo_lock);
++   const bool took = radv_ps5_pack_take(&radv_ps5_small_bo_pool, &radv_ps5_region, bytes, slot);
++   simple_mtx_unlock(&radv_ps5_small_bo_lock);
++   return took;
++}
++
+ bool
+ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+ {
+@@ -539,6 +576,30 @@
+     * the device-memory region, at the address asked for. */
+    void *hint = NULL;
+    uint32_t granule = 0, granules = 0;
++   if (!window32 && radv_ps5_small_bo_take(bytes, alignment, out)) {
++      /* A hint must never replace a neighbouring live mapping. On rejection
++       * retry the ordinary placement with the same direct allocation. */
++      void *placed = out->cpu;
++      const int32_t rc = sceKernelMapDirectMemory(&placed, bytes, RADV_PS5_PROTECTION, 0, physical, alignment);
++      if (!rc && placed == out->cpu) {
++         out->physical = physical;
++         out->bytes = bytes;
++         if (radv_ps5_opt_sparse_pt_trace)
++            p_atomic_inc(&radv_ps5_small_bo_hits);
++         return true;
++      }
++      if (!rc && placed && sceKernelMunmap(placed, bytes) != 0) {
++         /* A displaced mapping could overlap the slot. Keep it quarantined. */
++         fprintf(stderr, "radv/ps5: displaced small BO unmap failed, retaining slot\n");
++         *out = (struct radv_ps5_memory){.physical = -1};
++         sceKernelReleaseDirectMemory(physical, bytes);
++         return false;
++      }
++      radv_ps5_small_bo_give(out);
++      *out = (struct radv_ps5_memory){.physical = -1};
++      if (radv_ps5_opt_sparse_pt_trace)
++         p_atomic_inc(&radv_ps5_small_bo_retries);
++   }
+    if (!window32) {
+       granules = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_LARGE_BYTES);
+       granule = radv_ps5_granules_take(&radv_ps5_region, granules,
+@@ -988,8 +1049,6 @@
+    return true;
+ }
+ 
+-#include "radv_ps5_sparse_pack.h"
+-
+ static simple_mtx_t radv_ps5_sparse_lock = SIMPLE_MTX_INITIALIZER;
+ static struct radv_ps5_sparse_pool radv_ps5_sparse_pool;
+ 
+@@ -1023,6 +1082,8 @@
+    }
+    p_atomic_add(&radv_ps5_sparse_active_bytes, out->bytes);
+    p_atomic_inc(&radv_ps5_sparse_active_count);
++   if (radv_ps5_opt_sparse_pt_trace && bytes > PS5_PACK_SMALL_MAX)
++      p_atomic_inc(&radv_ps5_wide_hits);
+    radv_ps5_pt_trace_log("vrange_reserve_packed", out->bytes, 0, 0, 0);
+    return true;
+ }
+@@ -1038,7 +1099,7 @@
+    if (window32)
+       return alignment <= RADV_PS5_LARGE_BYTES && radv_ps5_vrange_reserve_window(bytes, replay_va, out);
+    if (radv_ps5_pack_sparse_enabled() && plain &&
+-       radv_ps5_pack_eligible(bytes, alignment, window32, replayable, replay_va) &&
++       radv_ps5_pack_eligible(bytes, alignment, window32, replayable, replay_va, radv_ps5_opt_pack_wide) &&
+        radv_ps5_packed_reserve(bytes, out))
+       return true;
+    alignment = MAX2(alignment, RADV_PS5_LARGE_BYTES);
+@@ -1133,7 +1194,12 @@
+    if (unmapped != 0)
+       fprintf(stderr, "radv/ps5: sceKernelMunmap(%p, %" PRIu64 ") failed: 0x%08x\n", (void *)memory->cpu,
+               memory->bytes, (unsigned)unmapped);
+-   radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
++   if (memory->pool_id) {
++      if (!unmapped)
++         radv_ps5_small_bo_give(memory);
++   } else {
++      radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
++   }
+    if (memory->physical >= 0)
+       sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
+    *memory = (struct radv_ps5_memory){.physical = -1};
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index 09f6d223c5a629000a5dd5ed870d2cd27f7fe488..2adfc21af38f8ae1cfc3ff0be75a6cc5c80c42e8 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -60,7 +60,7 @@
+    uint32_t granule;
+    uint32_t granules;
+    bool window_replay;
+-   /* Nonzero for a sparse subrange. The pool owns the parent granules. */
++   /* Nonzero for a packed subrange. Sparse and direct buffers use separate pools. */
+    uint16_t pool_id;
+ };
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sparse_pack.h b/src/amd/vulkan/winsys/ps5/radv_ps5_sparse_pack.h
+index 3df7a91a12c87d659efcf8f24188d6592f6954ce..586572210fefed44fb9c7c49d094088298fefbbb 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sparse_pack.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sparse_pack.h
+@@ -8,12 +8,13 @@
+  * Include after the platform granule allocator and page constants.
+  */
+ #define PS5_PACK_SLOT UINT64_C(65536)
+-#define PS5_PACK_MAX (UINT64_C(4) << 20)
++#define PS5_PACK_SMALL_MAX (UINT64_C(4) << 20)
++#define PS5_PACK_MAX (UINT64_C(16) << 20)
+ #define PS5_PACK_GRANULES 16u
+ #define PS5_PACK_SLOTS (PS5_PACK_GRANULES * RADV_PS5_LARGE_BYTES / PS5_PACK_SLOT)
+ #define PS5_PACK_LIMIT 512u
+ 
+-_Static_assert(PS5_PACK_MAX <= 64 * PS5_PACK_SLOT, "one run must fit in two words");
++_Static_assert(PS5_PACK_MAX <= PS5_PACK_SLOTS * PS5_PACK_SLOT, "one run must fit in an arena");
+ _Static_assert(PS5_PACK_SLOTS % 64 == 0, "bitmap contains whole words");
+ _Static_assert(PS5_PACK_SLOT % RADV_PS5_PAGE_BYTES == 0 && RADV_PS5_LARGE_BYTES % PS5_PACK_SLOT == 0, "page size");
+ _Static_assert(PS5_PACK_LIMIT <= UINT16_MAX, "pool ID width");
+@@ -30,9 +31,13 @@
+ };
+ 
+ static inline bool
+-radv_ps5_pack_eligible(uint64_t bytes, uint64_t alignment, bool window32, bool replayable, uint64_t replay_va)
++radv_ps5_pack_eligible(uint64_t bytes, uint64_t alignment, bool window32, bool replayable, uint64_t replay_va,
++                       bool wide)
+ {
+-   return bytes && bytes <= PS5_PACK_MAX && alignment && alignment <= PS5_PACK_SLOT &&
++   /* Keep large whole-granule mappings naturally aligned. */
++   const bool fits = bytes <= PS5_PACK_SMALL_MAX ||
++                     (wide && bytes <= PS5_PACK_MAX && bytes % RADV_PS5_LARGE_BYTES);
++   return bytes && fits && alignment && alignment <= PS5_PACK_SLOT &&
+           !(alignment & (alignment - 1)) && !window32 && !replayable && !replay_va;
+ }
+ 
+@@ -43,11 +48,21 @@
+    return value ? (unsigned)__builtin_ctzll(value) : 64u;
+ }
+ 
+-/* At most 64 contiguous slots, including runs across word boundaries. Skip
+- * every set bit before the next candidate. The last word has no successor. */
++/* Runs longer than one word must cross a word boundary. Carry the free
++ * suffix forward through empty words and append each next free prefix. */
+ static inline unsigned
+ radv_ps5_pack_find(const struct radv_ps5_sparse_arena *a, unsigned need)
+ {
++   if (need > 64) {
++      unsigned run = 0;
++      for (unsigned i = 0; i < PS5_PACK_SLOTS / 64; ++i) {
++         const uint64_t bits = a->bits[i];
++         if (run + radv_ps5_pack_zeroes(bits) >= need)
++            return 64 * i - run;
++         run = bits ? (unsigned)__builtin_clzll(bits) : run + 64;
++      }
++      return PS5_PACK_SLOTS;
++   }
+    unsigned cursor = 0;
+    while (cursor + need <= PS5_PACK_SLOTS) {
+       const unsigned word = cursor / 64, shift = cursor % 64;
