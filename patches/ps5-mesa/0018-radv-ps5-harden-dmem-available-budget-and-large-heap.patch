@@ -1,24 +1,25 @@
-From 7fda3a87bc800dde495c4f446bbdd4fa05ac3f01 Mon Sep 17 00:00:00 2001
+From 14319875521baf533d062c9d77bac01215f1df8e Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@example.invalid>
 Date: Mon, 21 Dec 2026 14:54:50 +0100
 Subject: [PATCH] radv/ps5: harden dmem available budget walk and enable large
  heap arenas
 
 Validate sceKernelDirectMemoryQuery() status and range bounds in
-radv_ps5_memory_available_bytes(), accept the clean {0, 0} end-of-walk
-sentinel after at least one valid entry, clamp free 2 MiB pieces against
-pool - allocated_sum, and log rate-limited dmem_budget telemetry (with
-bad_at/bad_start/bad_end on invalid walks) on stderr.
+radv_ps5_memory_available_bytes(), accept clean end-of-walk conditions on
+PS5 ({0, 0} or an entry in a high direct-memory segment at/above pool),
+clamp free 2 MiB pieces against pool - allocated_sum, and log rate-limited
+dmem_budget telemetry (with bad_at/bad_start/bad_end on invalid walks) on
+stderr.
 
 Also call ps5_heap_large_from() once during console platform init
 (default 256 KiB, overridable via RADV_PS5_HEAP_LARGE_FROM; 0 disables)
 when PS5_PayloadSDK exposes PS5_HEAP_LARGE.
 ---
- src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 89 +++++++++++++++++--
- 1 file changed, 82 insertions(+), 7 deletions(-)
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 90 +++++++++++++++++--
+ 1 file changed, 83 insertions(+), 7 deletions(-)
 
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-index 937eeaa..81f44cd 100644
+index 937eeaa..8acfe92 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 @@ -24,6 +24,7 @@
@@ -50,7 +51,7 @@ index 937eeaa..81f44cd 100644
  }
  
  bool
-@@ -405,35 +420,95 @@ radv_ps5_memory_available_bytes(void)
+@@ -405,35 +420,96 @@ radv_ps5_memory_available_bytes(void)
     const uint64_t now = os_time_get_nano();
     simple_mtx_lock(&lock);
     if (kept_at == 0 || now - kept_at >= UINT64_C(1000000000)) {
@@ -77,8 +78,9 @@ index 937eeaa..81f44cd 100644
 +               walk_valid = false;
 +            break;
 +         }
-+         if (walked && info.start == 0 && info.end == 0) {
-+            /* Clean end-of-walk sentinel on PS5 when no allocation exists >= at. */
++         if (walked && ((info.start == 0 && info.end == 0) || info.start >= pool)) {
++            /* Clean end-of-walk on PS5: either {0, 0} or an entry in a high
++             * direct-memory segment at/above pool (e.g. 0x1000000000). */
 +            break;
 +         }
 +         if (info.start < 0 || info.end <= info.start || info.end <= at || info.end > pool) {
