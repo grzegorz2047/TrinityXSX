@@ -1,23 +1,24 @@
-From 3f9501d7de9f32472766d1569bd51df16891c2bf Mon Sep 17 00:00:00 2001
+From 7fda3a87bc800dde495c4f446bbdd4fa05ac3f01 Mon Sep 17 00:00:00 2001
 From: TrinityXSX <trinityxsx@example.invalid>
 Date: Mon, 21 Dec 2026 14:54:50 +0100
 Subject: [PATCH] radv/ps5: harden dmem available budget walk and enable large
  heap arenas
 
 Validate sceKernelDirectMemoryQuery() status and range bounds in
-radv_ps5_memory_available_bytes(), clamp free 2 MiB pieces against
-pool - allocated_sum, and log rate-limited dmem_budget telemetry on
-stderr to diagnose budget mismatches.
+radv_ps5_memory_available_bytes(), accept the clean {0, 0} end-of-walk
+sentinel after at least one valid entry, clamp free 2 MiB pieces against
+pool - allocated_sum, and log rate-limited dmem_budget telemetry (with
+bad_at/bad_start/bad_end on invalid walks) on stderr.
 
 Also call ps5_heap_large_from() once during console platform init
 (default 256 KiB, overridable via RADV_PS5_HEAP_LARGE_FROM; 0 disables)
 when PS5_PayloadSDK exposes PS5_HEAP_LARGE.
 ---
- src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 71 +++++++++++++++++--
- 1 file changed, 64 insertions(+), 7 deletions(-)
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 89 +++++++++++++++++--
+ 1 file changed, 82 insertions(+), 7 deletions(-)
 
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-index 937eeaa..58d4dc3 100644
+index 937eeaa..81f44cd 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 @@ -24,6 +24,7 @@
@@ -49,7 +50,7 @@ index 937eeaa..58d4dc3 100644
  }
  
  bool
-@@ -405,35 +420,77 @@ radv_ps5_memory_available_bytes(void)
+@@ -405,35 +420,95 @@ radv_ps5_memory_available_bytes(void)
     const uint64_t now = os_time_get_nano();
     simple_mtx_lock(&lock);
     if (kept_at == 0 || now - kept_at >= UINT64_C(1000000000)) {
@@ -61,6 +62,9 @@ index 937eeaa..58d4dc3 100644
        bool walked = false;
 +      bool walk_valid = true;
 +      int32_t end_rc = 0;
++      int64_t bad_at = 0;
++      int64_t bad_start = 0;
++      int64_t bad_end = 0;
 +      unsigned allocs = 0;
        for (unsigned allocations = 0; at < pool && allocations < 4000000; allocations++) {
           struct radv_ps5_direct_query info = {0};
@@ -73,9 +77,16 @@ index 937eeaa..58d4dc3 100644
 +               walk_valid = false;
 +            break;
 +         }
++         if (walked && info.start == 0 && info.end == 0) {
++            /* Clean end-of-walk sentinel on PS5 when no allocation exists >= at. */
++            break;
++         }
 +         if (info.start < 0 || info.end <= info.start || info.end <= at || info.end > pool) {
 +            walk_valid = false;
 +            end_rc = -1;
++            bad_at = at;
++            bad_start = info.start;
++            bad_end = info.end;
              break;
 +         }
           walked = true;
@@ -127,6 +138,14 @@ index 937eeaa..58d4dc3 100644
 +                 allocs,
 +                 (unsigned)end_rc,
 +                 walk_valid ? 1 : 0);
++         if (!walk_valid) {
++            fprintf(stderr,
++                    "radv/ps5: dmem_budget invalid walk bad_at=0x%llx bad_start=0x%llx bad_end=0x%llx pool=0x%llx\n",
++                    (unsigned long long)bad_at,
++                    (unsigned long long)bad_start,
++                    (unsigned long long)bad_end,
++                    (unsigned long long)pool);
++         }
 +         last_log_ns = now;
 +         if (need_invalid_log)
 +            logged_invalid = true;
