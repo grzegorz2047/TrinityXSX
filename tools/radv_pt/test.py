@@ -64,7 +64,10 @@ def measure(exe, settings, inputs, trace=False):
     if p.returncode or not p.stdout.endswith("PASS\n"):
         raise RuntimeError(f"{exe.name} {settings} {p.stdout} {p.stderr}")
     if trace:
-        assert re.search(r"wide_hits=[1-9]\d* small_bo_hits=[1-9]\d* small_bo_retries=2\b", p.stderr)
+        assert re.search(
+            r"pt_sym=0\(unavailable\) pt_rc=-1\b.*wide_hits=[1-9]\d* small_bo_hits=[1-9]\d* small_bo_retries=2\(rc=1,disp=1\)",
+            p.stderr,
+        )
     else:
         assert "radv/ps5-pt:" not in p.stderr
     rows = [list(map(int, row.split()[1:])) for row in p.stdout.splitlines()[:-1]]
