@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:30:20 +0100
+Subject: [PATCH] radv/ps5: P2 hardening (bounded retired wait, teardown drain,
+ chunk rollback/cap, PS flush)
+
+Addresses Opus review findings M4-M8:
+- M4: bound radv_ps5_retired_wait to 2 s instead of OS_TIMEOUT_INFINITE.
+- M5: add radv_ps5_bo_drain_retired_all and call it from radv_ps5_winsys_destroy.
+- M6: unbind already-bound prefix when chunked radv_ps5_vrange_bind fails partway.
+- M7: raise RADV_PS5_MAX_CHUNKS from 256 to 1024.
+- M8: add RADV_CMD_FLAG_PS_PARTIAL_FLUSH on direct gs_compute_heap scratch reset.
+---
+ src/amd/vulkan/radv_cmd_buffer.c              |  5 +++--
+ src/amd/vulkan/winsys/ps5/radv_ps5_bo.c       | 14 ++++++++++++--
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 14 +++++++++++---
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c   |  2 ++
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h   |  2 ++
+ 5 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index a4a5bd9..ecf5939 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -15041,8 +15041,9 @@ radv_gs_compute_draw_view(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+       if (!heap_va)
+          return;
+       if (state->gs_compute_heap_gpu_used || (uint64_t)state->gs_compute_heap_cursor + scratch_total > heap_size) {
+-         cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_VS_PARTIAL_FLUSH | RADV_CMD_FLAG_CS_PARTIAL_FLUSH |
+-                                         RADV_CMD_FLAG_WB_L2 | RADV_CMD_FLAG_INV_L2 | RADV_CMD_FLAG_INV_VCACHE |
++         cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_PS_PARTIAL_FLUSH | RADV_CMD_FLAG_VS_PARTIAL_FLUSH |
++                                         RADV_CMD_FLAG_CS_PARTIAL_FLUSH | RADV_CMD_FLAG_WB_L2 |
++                                         RADV_CMD_FLAG_INV_L2 | RADV_CMD_FLAG_INV_VCACHE |
+                                          RADV_CMD_FLAG_INV_SCACHE;
+          radv_emit_cache_flush(cmd_buffer);
+          state->gs_compute_heap_cursor = 0;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 7329f6b..44e438a 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -116,17 +116,27 @@ radv_ps5_memory_retire(struct radv_ps5_queue *queue, struct radv_ps5_memory *mem
+ }
+ 
+ /* After an allocation failed: waits for the GPU to finish with the memory held
+- * for it and gives it back; false if nothing was held. */
++ * for it and gives it back; false if nothing was held or on timeout. */
+ static bool
+ radv_ps5_retired_wait(struct radv_ps5_queue *queue)
+ {
+    const uint64_t newest = radv_ps5_retired_free(queue);
+-   if (!newest || !radv_ps5_queue_wait_seq(queue, newest, OS_TIMEOUT_INFINITE))
++   const uint64_t deadline = os_time_get_nano() + UINT64_C(2000000000);
++   if (!newest || !radv_ps5_queue_wait_seq(queue, newest, deadline))
+       return false;
+    radv_ps5_retired_free(queue);
+    return true;
+ }
+ 
++void
++radv_ps5_bo_drain_retired_all(struct radv_ps5_queue *queue)
++{
++   if (!queue)
++      return;
++   for (unsigned tries = 0; tries < 4 && radv_ps5_retired_wait(queue); tries++) {
++   }
++}
++
+ /* Memory reports (VK_EXT_device_memory_report) name a buffer by an id that is
+  * never 0 and never reused. */
+ static uint64_t radv_ps5_next_obj_id;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 3d6523f..937eeaa 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -716,7 +716,7 @@ radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical)
+  * the GPU share ends up in many free ranges when a title gives memory back as
+  * it goes, and an image of 341 MiB found none large enough while 1.4 GiB of
+  * the pool was free. */
+-#define RADV_PS5_MAX_CHUNKS 256u
++#define RADV_PS5_MAX_CHUNKS 1024u
+ 
+ /* A chunk goes at its place only if nothing is mapped there: a fixed mapping
+  * replaces whatever another allocation left in the range, whose own range
+@@ -868,11 +868,19 @@ radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *mem
+          if (from < chunk->offset || from >= chunk->offset + chunk->bytes)
+             continue;
+          const uint64_t piece = MIN2(bytes - done, chunk->offset + chunk->bytes - from);
+-         if (!radv_ps5_map_fixed((uint8_t *)at + done, piece, chunk->physical + (int64_t)(from - chunk->offset)))
++         if (!radv_ps5_map_fixed((uint8_t *)at + done, piece, chunk->physical + (int64_t)(from - chunk->offset))) {
++            if (done)
++               radv_ps5_vrange_unbind(at, done);
+             return false;
++         }
+          done += piece;
+       }
+-      return done == bytes;
++      if (done != bytes) {
++         if (done)
++            radv_ps5_vrange_unbind(at, done);
++         return false;
++      }
++      return true;
+    }
+    if (memory->physical < 0 || offset > memory->bytes || bytes > memory->bytes - offset ||
+        (uintptr_t)at % RADV_PS5_PAGE_BYTES || offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index c94ec74..d8c35e6 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -536,6 +536,8 @@ radv_ps5_ctx_set_pstate(struct radeon_winsys_ctx *rctx, uint32_t pstate)
+ static void
+ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
+ {
++   struct radv_ps5_winsys *const ws = radv_ps5_winsys(rws);
++   radv_ps5_bo_drain_retired_all(ws->queue);
+    free(rws);
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 44cff54..8489a27 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -164,6 +164,8 @@ struct radv_ps5_ctx {
+ uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *queue);
+ /* Non-blocking drain of retired buffers/sparse ranges whose GPU sequence completed. */
+ void radv_ps5_bo_drain_retired(struct radv_ps5_queue *queue);
++/* Bounded blocking drain of retired buffers/sparse ranges on winsys teardown. */
++void radv_ps5_bo_drain_retired_all(struct radv_ps5_queue *queue);
+ /* Waits until the GPU has run seq, or until abs_timeout_ns (os_time_get_nano's
+  * clock); false on timeout. */
+ bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns);
+-- 
+2.48.1.windows.1
+
