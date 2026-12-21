@@ -73,7 +73,7 @@ fetch_commit() {
     git -C "$dir" fetch -q --depth 1 origin "$rev"
   fi
   git -C "$dir" checkout -q --force "$rev"
-  git -C "$dir" clean -q -fdx
+  git -C "$dir" clean -q -fdx -e .deps
 }
 
 # 1. Fetch pinned upstream repositories (PS5_Vulkan, PS5_Mesa, PS5_PayloadSDK)
