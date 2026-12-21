@@ -145,16 +145,21 @@ shopt -u nullglob
 patched_mesa_rev=$(git -C "$mesa_dir" rev-parse HEAD)
 echo "==> Patched PS5_Mesa revision: $patched_mesa_rev (${#patch_names[@]} patches)"
 
-# 5. Patch workdir copy of PS5_Vulkan scripts:
+# 5. Patch workdir copy of PS5_Vulkan and prospero-win link scripts:
 #    - allow PS5_MESA_REVISION override in build-radv.sh
 #    - conditionally bind localeconv/strcasestr/mkstemp/link/symlink from libps5platform.a
 #      in radv-link.sh, intentionally EXCLUDING readlink because pw_vulkan_radv.c defines it.
-python3 - "$radv/tools/build-radv.sh" "$radv/tools/radv-link.sh" "$PS5_MESA_REV" <<'PY'
+#    - in link_radv_prx.sh, exclude PS5 system exports (libkernel.so, libSceLibcInternal.so,
+#      libSceVideoOut.so) from mesa_optional_zero.ld so weak references such as
+#      pthread_mutexattr_init / pthread_mutexattr_destroy import from libkernel.sprx instead
+#      of being hidden as 0, and drop --warn-unresolved-symbols so -z defs fails hard.
+python3 - "$radv/tools/build-radv.sh" "$radv/tools/radv-link.sh" "$pw_src/tools/link_radv_prx.sh" "$PS5_MESA_REV" <<'PY'
 import pathlib, sys
 
 build_radv = pathlib.Path(sys.argv[1])
 radv_link = pathlib.Path(sys.argv[2])
-base_rev = sys.argv[3]
+link_prx = pathlib.Path(sys.argv[3])
+base_rev = sys.argv[4]
 
 txt = build_radv.read_text(encoding="utf-8")
 old = f"mesa_revision={base_rev}"
@@ -182,6 +187,48 @@ if "platform_symbols=" not in ltxt:
         raise SystemExit(f"Expected marker in {radv_link}")
     ltxt = ltxt.replace(marker, inject + marker, 1)
     radv_link.write_text(ltxt, encoding="utf-8")
+
+ptxt = link_prx.read_text(encoding="utf-8")
+old_zero = (
+    '"$sdk/bin/llvm-nm" -g "$archive" | awk \'$1 == "w" {print $2}\' | LC_ALL=C sort -u |\n'
+    '    awk \'{print "PROVIDE_HIDDEN(" $0 " = 0);"}\' > "$work/build/mesa_optional_zero.ld"'
+)
+new_zero = '''python3 - "$sdk" "$archive" "$work/build/mesa_optional_zero.ld" "$work/build/mesa_optional_excluded.txt" <<'PYZERO'
+import pathlib, subprocess, sys
+sdk = pathlib.Path(sys.argv[1])
+archive = pathlib.Path(sys.argv[2])
+ld_out = pathlib.Path(sys.argv[3])
+excl_out = pathlib.Path(sys.argv[4])
+nm = str(sdk / "bin/llvm-nm")
+readelf = str(sdk / "bin/llvm-readelf")
+weak = set()
+for line in subprocess.check_output([nm, "-g", str(archive)], text=True).splitlines():
+    parts = line.split()
+    if len(parts) >= 2 and parts[0] == "w":
+        weak.add(parts[1])
+sys_exports = set()
+for lib in ("libkernel.so", "libSceLibcInternal.so", "libSceVideoOut.so"):
+    p = sdk / "target/lib" / lib
+    if not p.is_file():
+        continue
+    out = subprocess.check_output([readelf, "--dyn-syms", "-W", str(p)], text=True)
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) >= 8 and f[6] != "UND" and f[4] in ("GLOBAL", "WEAK"):
+            sys_exports.add(f[7].split("@")[0])
+excluded = sorted(weak & sys_exports)
+zeroed = sorted(weak - sys_exports)
+excl_out.write_text("".join(s + "\\n" for s in excluded), encoding="utf-8")
+ld_out.write_text("".join(f"PROVIDE_HIDDEN({s} = 0);\\n" for s in zeroed), encoding="utf-8")
+print(f"mesa_optional_zero.ld: {len(zeroed)} zeroed, {len(excluded)} system exports preserved: {', '.join(excluded)}")
+PYZERO'''
+if "mesa_optional_excluded.txt" not in ptxt:
+    if old_zero not in ptxt:
+        raise SystemExit(f"Expected mesa_optional_zero generator in {link_prx}")
+    ptxt = ptxt.replace(old_zero, new_zero, 1)
+if "--warn-unresolved-symbols " in ptxt:
+    ptxt = ptxt.replace("--warn-unresolved-symbols ", "")
+link_prx.write_text(ptxt, encoding="utf-8")
 PY
 
 # 6. Build release libvulkan_radeon.ps5.a
@@ -241,6 +288,10 @@ link_text = link_log.read_text(errors="replace") if link_log.is_file() else ""
 entry = {
     "built": module.is_file(),
     "unresolved": sorted(set(re.findall(r"undefined symbol: (\S+)", link_text))),
+    "unresolved_imports": [],
+    "zeroed_optional_count": 0,
+    "excluded_from_zero": [],
+    "zeroed_system_symbols": [],
     "errors": sorted(set(re.findall(r"error: (.+)", link_text))),
     "title_unbound": [],
     "webkit_unbound": [],
@@ -249,6 +300,29 @@ entry = {
     "data_imports": [],
 }
 
+provided = (
+    title_exports
+    | exports("libSceVideoOut.so")
+    | exports("libSceAgc.so", prx / "radv/stubs")
+    | exports("libSceAgcDriver.so", prx / "radv/stubs")
+)
+
+zero_ld = prx / "radv/build/mesa_optional_zero.ld"
+excl_txt = prx / "radv/build/mesa_optional_excluded.txt"
+zeroed_set = set()
+if zero_ld.is_file():
+    for line in zero_ld.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^\s*PROVIDE_HIDDEN\((\S+)\s*=\s*0\);\s*$", line)
+        if m:
+            zeroed_set.add(m.group(1))
+entry["zeroed_optional_count"] = len(zeroed_set)
+entry["zeroed_system_symbols"] = sorted(zeroed_set & provided)
+if excl_txt.is_file():
+    entry["excluded_from_zero"] = sorted(
+        s.strip() for s in excl_txt.read_text(encoding="utf-8", errors="replace").splitlines() if s.strip()
+    )
+
+imports = set()
 if shared.is_file():
     dynamic = subprocess.run([readelf, "-d", str(shared)], capture_output=True, text=True, check=True).stdout
     entry["needed"] = re.findall(r"Shared library: \[([^\]]+)\]", dynamic)
@@ -262,6 +336,7 @@ if shared.is_file():
         f[7].split("@")[0] for f in (line.split() for line in symbols.splitlines())
         if len(f) >= 8 and f[6] == "UND"
     }
+    entry["unresolved_imports"] = sorted(imports - provided)
     entry["title_unbound"] = sorted((imports & kernel_sys_exports) - title_exports)
     entry["webkit_unbound"] = sorted((imports & webkit_exports) - title_exports)
     listing = subprocess.run([objdump, "-d", "--no-show-raw-insn", str(shared)],
@@ -298,9 +373,14 @@ print(json.dumps(report, indent=2))
 failed = []
 if not entry["built"]:
     failed.append("libvulkan.prx not built")
-for check in ("unresolved", "errors", "title_unbound", "webkit_unbound", "raw_syscalls"):
+for check in ("unresolved", "unresolved_imports", "zeroed_system_symbols", "errors", "title_unbound", "webkit_unbound", "raw_syscalls"):
     if entry[check]:
         failed.append(f"{check}={entry[check]}")
+for required_import in ("pthread_mutexattr_init", "pthread_mutexattr_destroy"):
+    if required_import in zeroed_set:
+        failed.append(f"{required_import} was zeroed in mesa_optional_zero.ld")
+    if required_import not in imports:
+        failed.append(f"{required_import} missing from dynamic imports")
 if failed:
     raise SystemExit("RADV PRX audit FAILED: " + "; ".join(failed))
 PY
