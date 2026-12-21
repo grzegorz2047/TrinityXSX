@@ -194,13 +194,13 @@ old_zero = (
     '    awk \'{print "PROVIDE_HIDDEN(" $0 " = 0);"}\' > "$work/build/mesa_optional_zero.ld"'
 )
 new_zero = '''python3 - "$sdk" "$archive" "$work/build/mesa_optional_zero.ld" "$work/build/mesa_optional_excluded.txt" <<'PYZERO'
-import pathlib, subprocess, sys
+import pathlib, shutil, subprocess, sys
 sdk = pathlib.Path(sys.argv[1])
 archive = pathlib.Path(sys.argv[2])
 ld_out = pathlib.Path(sys.argv[3])
 excl_out = pathlib.Path(sys.argv[4])
 nm = str(sdk / "bin/llvm-nm")
-readelf = str(sdk / "bin/llvm-readelf")
+readelf = shutil.which("llvm-readelf-18") or shutil.which("llvm-readelf") or str(sdk / "bin/llvm-readelf")
 weak = set()
 for line in subprocess.check_output([nm, "-g", str(archive)], text=True).splitlines():
     parts = line.split()
