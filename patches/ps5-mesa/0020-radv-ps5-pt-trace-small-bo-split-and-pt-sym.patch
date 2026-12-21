@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@example.invalid>
+Date: Tue, 22 Dec 2026 00:45:21 +0100
+Subject: [PATCH] radv/ps5: split small_bo_retries and report pt_sym
+ availability in PT trace
+
+Trace-only diagnostic refinement for RADV_PS5_SPARSE_PT_TRACE=1:
+- Split small_bo_retries into rc != 0 failures vs rc == 0 displaced
+  placements so callers can tell whether sceKernelMapDirectMemory rejected
+  the hint or placed the mapping elsewhere.
+- Report pt_sym=0(unavailable) / pt_sym=1(ok|err) separately from pt_rc so
+  an unresolved page-table stats symbol is not confused with a query error.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 28 +++++++++++++------
+ 1 file changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 9cd1176..4a9b913 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -168,7 +168,8 @@ static bool radv_ps5_opt_pack_small_bo;
+ static uint64_t radv_ps5_sparse_active_bytes;
+ static uint64_t radv_ps5_sparse_active_count;
+ static uint32_t radv_ps5_pt_trace_events;
+-static uint32_t radv_ps5_wide_hits, radv_ps5_small_bo_hits, radv_ps5_small_bo_retries;
++static uint32_t radv_ps5_wide_hits, radv_ps5_small_bo_hits;
++static uint32_t radv_ps5_small_bo_rc_fail, radv_ps5_small_bo_displaced;
+ 
+ static bool
+ radv_ps5_parse_env_bool(const char *name)
+@@ -247,22 +248,29 @@ radv_ps5_pt_trace_log(const char *tag, uint64_t bytes, uint64_t retired_count,
+    const uint32_t seq = p_atomic_inc_return(&radv_ps5_pt_trace_events);
+    if (seq > 256 && (seq % 64) != 0)
+       return;
+-   int cpu_total = -1, cpu_free = -1, gpu_total = -1, gpu_free = -1, pt_rc = -1;
++   int cpu_total = -1, cpu_free = -1, gpu_total = -1, gpu_free = -1, pt_rc = -1, pt_sym = 0;
+ #if defined(__PROSPERO__)
+    call_once(&radv_ps5_pt_stats_once, radv_ps5_pt_stats_init);
+-   if (radv_ps5_pt_stats)
++   if (radv_ps5_pt_stats) {
++      pt_sym = 1;
+       pt_rc = radv_ps5_pt_stats(&cpu_total, &cpu_free, &gpu_total, &gpu_free);
++   }
+ #endif
++   const char *pt_state = pt_sym ? (pt_rc == 0 ? "ok" : "err") : "unavailable";
+    const uint64_t active_bytes = p_atomic_read(&radv_ps5_sparse_active_bytes);
+    const uint64_t active_count = p_atomic_read(&radv_ps5_sparse_active_count);
++   const uint32_t rc_fail = p_atomic_read(&radv_ps5_small_bo_rc_fail);
++   const uint32_t disp = p_atomic_read(&radv_ps5_small_bo_displaced);
+    fprintf(stderr,
+            "radv/ps5-pt: #%u %s bytes=%" PRIu64 " sparse_active=%" PRIu64 " (%" PRIu64 " MiB) "
+            "retired=%" PRIu64 " (sparse=%" PRIu64 " MiB reg=%" PRIu64 " MiB) "
+-           "pt_rc=%d cpu_free=%d/%d gpu_free=%d/%d wide_hits=%u small_bo_hits=%u small_bo_retries=%u\n",
++           "pt_sym=%d(%s) pt_rc=%d cpu_free=%d/%d gpu_free=%d/%d wide_hits=%u small_bo_hits=%u "
++           "small_bo_retries=%u(rc=%u,disp=%u)\n",
+            seq, tag, bytes, active_count, active_bytes >> 20, retired_count,
+            retired_sparse_bytes >> 20, retired_regular_bytes >> 20,
+-           pt_rc, cpu_free, cpu_total, gpu_free, gpu_total, p_atomic_read(&radv_ps5_wide_hits),
+-           p_atomic_read(&radv_ps5_small_bo_hits), p_atomic_read(&radv_ps5_small_bo_retries));
++           pt_sym, pt_state, pt_rc, cpu_free, cpu_total, gpu_free, gpu_total,
++           p_atomic_read(&radv_ps5_wide_hits), p_atomic_read(&radv_ps5_small_bo_hits),
++           rc_fail + disp, rc_fail, disp);
+ }
+ 
+ uint64_t
+@@ -597,8 +605,12 @@ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct
+       }
+       radv_ps5_small_bo_give(out);
+       *out = (struct radv_ps5_memory){.physical = -1};
+-      if (radv_ps5_opt_sparse_pt_trace)
+-         p_atomic_inc(&radv_ps5_small_bo_retries);
++      if (radv_ps5_opt_sparse_pt_trace) {
++         if (rc != 0)
++            p_atomic_inc(&radv_ps5_small_bo_rc_fail);
++         else
++            p_atomic_inc(&radv_ps5_small_bo_displaced);
++      }
+    }
+    if (!window32) {
+       granules = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_LARGE_BYTES);
