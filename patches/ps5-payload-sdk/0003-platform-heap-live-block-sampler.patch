@@ -1,0 +1,498 @@
+From 52caf828df8e191d7a69bb6d9eb96579263852f2 Mon Sep 17 00:00:00 2001
+From: JorgeHSantana <38670645+JorgeHSantana@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 12:09:49 +0000
+Subject: [PATCH] platform: the title heap samples who holds its blocks
+
+A title's heap grew from 684 to 1,185 MiB in five minutes of play and nothing said which code held the blocks: the
+counters give totals only. ps5_heap_sample_start(every) records one block in each `every` bytes handed out with the
+chain of frame pointers that asked for it, and forgets it when it is freed, so what is recorded at a moment is a sample
+of what is live at that moment. ps5_heap_sample_groups gives the largest stacks.
+
+- a free looks at up to eight words of one table (no lock); a record is written under a lock, once per `every` bytes
+- the stack is walked only inside the calling thread's own stack (pthread_attr_get_np), so a frame without a frame
+  pointer shortens the chain and cannot fault
+- no thread-local storage: this library is built with emulated TLS, whose first use in a thread allocates
+- the library keeps its frame pointers (-fno-omit-frame-pointer)
+
+Test: tests/test_platform.c, seven checks (two places that allocate are two stacks; the freed one leaves nothing; a
+block that grew counts at its new size; nothing sampled before the start or after the stop). Host: heap 48 of 48.
+Console (PS5 Pro, 13.60): 150 s of a title with one record each 128 KiB, about 3,000 live records in 300 stacks, none
+without room, no crash, the same frame rate as without it (51 fps in both).
+
+Assisted-by: Claude Code (Claude Fable 5.2)
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ platform/Makefile                   |   4 +-
+ platform/include/ps5platform/heap.h |  44 +++++
+ platform/src/heap.c                 | 264 +++++++++++++++++++++++++++-
+ platform/tests/test_platform.c      |  55 ++++++
+ 4 files changed, 360 insertions(+), 7 deletions(-)
+
+diff --git a/platform/Makefile b/platform/Makefile
+index fe5bc362..9474be84 100644
+--- a/platform/Makefile
++++ b/platform/Makefile
+@@ -27,7 +27,7 @@ include ../Makefile.inc
+ CFLAGS := -target x86_64-sie-ps5 -fPIC -fno-plt -fno-stack-protector -femulated-tls
+ CFLAGS += -fvisibility-nodllstorageclass=default
+ CFLAGS += -isystem ../include/freebsd -Iinclude
+-CFLAGS += -std=c11 -O2 -Wall -Wextra -Werror
++CFLAGS += -std=c11 -O2 -Wall -Wextra -Werror -fno-omit-frame-pointer
+ 
+ SRCS := $(wildcard src/*.c)
+ OBJS := $(SRCS:src/%.c=build/ps5/%.o)
+@@ -46,7 +46,7 @@ HEAP_OBJ := build/ps5/dlmalloc/mspace.o
+ HEAP_HEADERS := src/dlmalloc/malloc.c
+ 
+ HOST_CC ?= cc
+-HOST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iinclude -Isrc -pthread
++HOST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -Iinclude -Isrc -pthread
+ HOST_SRCS := $(filter-out src/probe.c,$(SRCS)) tests/host_kernel.c tests/host_libc.c tests/test_platform.c
+ HOST_REGEX_OBJS := $(REGEX_SRCS:src/regex/%.c=build/host/regex/%.o)
+ HOST_HEAP_OBJ := build/host/dlmalloc/mspace.o
+diff --git a/platform/include/ps5platform/heap.h b/platform/include/ps5platform/heap.h
+index 2a6615e6..ab095a95 100644
+--- a/platform/include/ps5platform/heap.h
++++ b/platform/include/ps5platform/heap.h
+@@ -100,6 +100,50 @@ size_t ps5_heap_usable_size(const void *pointer);
+ /* Whether a pointer is the heap's. */
+ bool ps5_heap_owns(const void *pointer);
+ 
++/* Which code holds the heap's blocks. One block in each `every` bytes handed
++ * out is recorded with the stack that asked for it, and forgotten when it is
++ * freed: what is recorded at a moment is a sample of what is live at that
++ * moment, each record standing for the bytes handed out since the one
++ * before. The stack is the chain of frame pointers within the thread's own
++ * stack, so code built without them shortens it. Off until started; a free
++ * then costs a look at up to eight words. */
++#define PS5_HEAP_SAMPLE 1
++#define PS5_HEAP_SAMPLE_DEPTH 20
++
++/* The live records of one stack. */
++struct ps5_heap_sample_group {
++   /* The bytes its records stand for, and how many they are. */
++   size_t bytes;
++   unsigned samples;
++   /* When its oldest and newest live records were made, in seconds from the
++    * start of the sampling. */
++   unsigned first_second, last_second;
++   /* Return addresses, the innermost first. */
++   unsigned depth;
++   uintptr_t pcs[PS5_HEAP_SAMPLE_DEPTH];
++};
++
++struct ps5_heap_sample_totals {
++   size_t every;
++   /* Every live record, grouped or not. */
++   size_t bytes;
++   unsigned samples;
++   /* The stacks told apart; records past the table of them are counted in
++    * the totals alone. */
++   unsigned groups;
++   /* Blocks that should have been recorded and found no room. */
++   unsigned long long dropped;
++   unsigned seconds;
++};
++
++/* false when the tables cannot be had. Starting again forgets what was
++ * recorded. */
++bool ps5_heap_sample_start(size_t every);
++void ps5_heap_sample_stop(void);
++/* The `most` largest groups, the largest first; how many were written. */
++unsigned ps5_heap_sample_groups(struct ps5_heap_sample_group *groups, unsigned most,
++                                struct ps5_heap_sample_totals *totals);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/platform/src/heap.c b/platform/src/heap.c
+index 3b2f088b..7632d832 100644
+--- a/platform/src/heap.c
++++ b/platform/src/heap.c
+@@ -20,6 +20,9 @@
+  * thread goes to the arena the block came from. Arenas map and return
+  * segments under a lock of the table's own.
+  */
++#if defined(__linux__) && !defined(_GNU_SOURCE)
++#define _GNU_SOURCE /* the host tests: glibc's pthread_getattr_np */
++#endif
+ #include "ps5platform/heap.h"
+ 
+ #include "placement.h"
+@@ -28,6 +31,9 @@
+ #include <errno.h>
+ #include <limits.h>
+ #include <pthread.h>
++#if !defined(__linux__)
++#include <pthread_np.h>
++#endif
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/types.h>
+@@ -358,40 +364,288 @@ ps5p_heap_count_fallback(void)
+    __atomic_fetch_add(&libc_fallbacks, 1, __ATOMIC_RELAXED);
+ }
+ 
++/* -------------------------------------------------------- the sampling */
++
++#define SAMPLE_SLOTS ((size_t)1 << 16)
++/* A free looks at this many keys at most: one cache line. */
++#define SAMPLE_PROBE 8
++#define SAMPLE_GROUPS ((size_t)1 << 12)
++#define SAMPLE_EMPTY ((uintptr_t)0)
++/* A slot whose block was freed: taken again by a later record, and not the
++ * end of a free's search. */
++#define SAMPLE_USED ((uintptr_t)1)
++
++struct sample {
++   size_t bytes;
++   uint32_t second;
++   uint32_t depth;
++   uintptr_t pcs[PS5_HEAP_SAMPLE_DEPTH];
++};
++
++/* 0 while off. */
++static size_t sample_every;
++/* Handed out since the last record. */
++static size_t sample_pending;
++/* The blocks recorded, apart from their records so that a free's search stays
++ * in one cache line. A record is written before its key is. */
++static uintptr_t *sample_keys;
++static struct sample *samples;
++static struct ps5_heap_sample_group *sample_groups;
++static unsigned long long sample_dropped;
++static time_t sample_started;
++/* Over the records' writes and the groups. A free takes no lock. */
++static pthread_mutex_t sample_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static size_t
++sample_slot(uintptr_t pointer)
++{
++   return (size_t)(((uint64_t)(pointer >> 4) * UINT64_C(0x9e3779b97f4a7c15)) >> 48) & (SAMPLE_SLOTS - 1);
++}
++
++/* The end of the calling thread's stack, 0 when `here` is not in it (a stack
++ * the thread was not made with). The attribute object is the system's own to
++ * allocate, not this heap's. */
++static uintptr_t
++sample_stack_end(uintptr_t here)
++{
++   pthread_attr_t attributes;
++   void *base = NULL;
++   size_t bytes = 0;
++#if defined(__linux__)
++   if (pthread_getattr_np(pthread_self(), &attributes) != 0)
++      return 0;
++#else
++   if (pthread_attr_init(&attributes) != 0)
++      return 0;
++   if (pthread_attr_get_np(pthread_self(), &attributes) != 0) {
++      pthread_attr_destroy(&attributes);
++      return 0;
++   }
++#endif
++   const int got = pthread_attr_getstack(&attributes, &base, &bytes);
++   pthread_attr_destroy(&attributes);
++   if (got != 0 || here < (uintptr_t)base || here >= (uintptr_t)base + bytes)
++      return 0;
++   return (uintptr_t)base + bytes;
++}
++
++static __attribute__((noinline)) void
++sample_take(void *pointer)
++{
++   const size_t every = __atomic_load_n(&sample_every, __ATOMIC_RELAXED);
++   const size_t bytes = __atomic_exchange_n(&sample_pending, 0, __ATOMIC_RELAXED);
++   if (every == 0 || bytes < every) {
++      /* Another thread recorded what was pending. */
++      __atomic_fetch_add(&sample_pending, bytes, __ATOMIC_RELAXED);
++      return;
++   }
++   struct sample taken = {.bytes = bytes};
++   struct timespec now = {0};
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   taken.second = (uint32_t)(now.tv_sec - sample_started);
++   /* A frame is the caller's frame pointer and the return address above it.
++    * Each must lie in this thread's stack, above the one before it. */
++   const uintptr_t *frame = __builtin_frame_address(0);
++   const uintptr_t low = (uintptr_t)frame, high = sample_stack_end(low);
++   while (taken.depth < PS5_HEAP_SAMPLE_DEPTH && (uintptr_t)frame >= low &&
++          (uintptr_t)frame + 2 * sizeof *frame <= high && ((uintptr_t)frame & (sizeof *frame - 1)) == 0) {
++      taken.pcs[taken.depth++] = frame[1];
++      const uintptr_t *const above = (const uintptr_t *)frame[0];
++      if (above <= frame)
++         break;
++      frame = above;
++   }
++   if (taken.depth == 0)
++      taken.pcs[taken.depth++] = (uintptr_t)__builtin_return_address(0);
++
++   pthread_mutex_lock(&sample_lock);
++   size_t slot = sample_slot((uintptr_t)pointer);
++   bool placed = false;
++   for (unsigned i = 0; i < SAMPLE_PROBE && !placed; i++, slot = (slot + 1) & (SAMPLE_SLOTS - 1))
++      if (__atomic_load_n(&sample_keys[slot], __ATOMIC_ACQUIRE) <= SAMPLE_USED) {
++         samples[slot] = taken;
++         __atomic_store_n(&sample_keys[slot], (uintptr_t)pointer, __ATOMIC_RELEASE);
++         placed = true;
++      }
++   sample_dropped += !placed;
++   pthread_mutex_unlock(&sample_lock);
++}
++
++static inline void *
++sample_made(void *pointer, size_t bytes)
++{
++   const size_t every = __atomic_load_n(&sample_every, __ATOMIC_RELAXED);
++   if (every != 0 && pointer != NULL && __atomic_add_fetch(&sample_pending, bytes, __ATOMIC_RELAXED) >= every)
++      sample_take(pointer);
++   return pointer;
++}
++
++static inline void
++sample_freed(const void *pointer)
++{
++   uintptr_t *const keys = __atomic_load_n(&sample_keys, __ATOMIC_ACQUIRE);
++   if (keys == NULL)
++      return;
++   size_t slot = sample_slot((uintptr_t)pointer);
++   for (unsigned i = 0; i < SAMPLE_PROBE; i++, slot = (slot + 1) & (SAMPLE_SLOTS - 1)) {
++      uintptr_t key = __atomic_load_n(&keys[slot], __ATOMIC_ACQUIRE);
++      if (key == SAMPLE_EMPTY)
++         return;
++      if (key == (uintptr_t)pointer) {
++         __atomic_compare_exchange_n(&keys[slot], &key, SAMPLE_USED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++         return;
++      }
++   }
++}
++
++bool
++ps5_heap_sample_start(size_t every)
++{
++   if (every == 0)
++      return false;
++   ps5_heap_sample_stop();
++   /* Made before the lock is taken and while nothing is recorded: these are
++    * the heap's own blocks. */
++   uintptr_t *keys = __atomic_load_n(&sample_keys, __ATOMIC_ACQUIRE);
++   if (keys == NULL) {
++      keys = ps5_heap_calloc(SAMPLE_SLOTS, sizeof *keys);
++      struct sample *const records = ps5_heap_calloc(SAMPLE_SLOTS, sizeof *records);
++      struct ps5_heap_sample_group *const groups = ps5_heap_calloc(SAMPLE_GROUPS, sizeof *groups);
++      if (!keys || !records || !groups) {
++         ps5_heap_free(keys);
++         ps5_heap_free(records);
++         ps5_heap_free(groups);
++         return false;
++      }
++      pthread_mutex_lock(&sample_lock);
++      samples = records;
++      sample_groups = groups;
++      __atomic_store_n(&sample_keys, keys, __ATOMIC_RELEASE);
++      pthread_mutex_unlock(&sample_lock);
++   }
++   struct timespec now = {0};
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   pthread_mutex_lock(&sample_lock);
++   for (size_t slot = 0; slot < SAMPLE_SLOTS; slot++)
++      __atomic_store_n(&keys[slot], SAMPLE_EMPTY, __ATOMIC_RELEASE);
++   sample_dropped = 0;
++   sample_started = now.tv_sec;
++   __atomic_store_n(&sample_pending, 0, __ATOMIC_RELAXED);
++   __atomic_store_n(&sample_every, every, __ATOMIC_RELAXED);
++   pthread_mutex_unlock(&sample_lock);
++   return true;
++}
++
++void
++ps5_heap_sample_stop(void)
++{
++   __atomic_store_n(&sample_every, 0, __ATOMIC_RELAXED);
++}
++
++unsigned
++ps5_heap_sample_groups(struct ps5_heap_sample_group *groups, unsigned most, struct ps5_heap_sample_totals *totals)
++{
++   memset(totals, 0, sizeof *totals);
++   const uintptr_t *const keys = __atomic_load_n(&sample_keys, __ATOMIC_ACQUIRE);
++   if (keys == NULL)
++      return 0;
++   struct timespec now = {0};
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   pthread_mutex_lock(&sample_lock);
++   totals->every = __atomic_load_n(&sample_every, __ATOMIC_RELAXED);
++   totals->dropped = sample_dropped;
++   totals->seconds = (unsigned)(now.tv_sec - sample_started);
++   memset(sample_groups, 0, SAMPLE_GROUPS * sizeof *sample_groups);
++   for (size_t slot = 0; slot < SAMPLE_SLOTS; slot++) {
++      if (__atomic_load_n(&keys[slot], __ATOMIC_ACQUIRE) <= SAMPLE_USED)
++         continue;
++      /* A free may end this record now; it stays readable, and is counted as
++       * of a moment ago. */
++      const struct sample *const taken = &samples[slot];
++      totals->bytes += taken->bytes;
++      totals->samples++;
++      uint64_t hash = taken->depth;
++      for (unsigned i = 0; i < taken->depth; i++)
++         hash = (hash ^ taken->pcs[i]) * UINT64_C(0x100000001b3);
++      size_t at = (size_t)(hash >> 20) & (SAMPLE_GROUPS - 1);
++      for (size_t tries = 0; tries < SAMPLE_GROUPS; tries++, at = (at + 1) & (SAMPLE_GROUPS - 1)) {
++         struct ps5_heap_sample_group *const group = &sample_groups[at];
++         if (group->samples == 0) {
++            if (totals->groups == SAMPLE_GROUPS - 1)
++               break;
++            totals->groups++;
++            group->depth = taken->depth;
++            memcpy(group->pcs, taken->pcs, taken->depth * sizeof taken->pcs[0]);
++            group->first_second = group->last_second = taken->second;
++         } else if (group->depth != taken->depth ||
++                    memcmp(group->pcs, taken->pcs, taken->depth * sizeof taken->pcs[0]) != 0) {
++            continue;
++         }
++         group->bytes += taken->bytes;
++         group->samples++;
++         if (taken->second < group->first_second)
++            group->first_second = taken->second;
++         if (taken->second > group->last_second)
++            group->last_second = taken->second;
++         break;
++      }
++   }
++   unsigned written = 0;
++   for (; written < most; written++) {
++      struct ps5_heap_sample_group *largest = NULL;
++      for (size_t at = 0; at < SAMPLE_GROUPS; at++)
++         if (sample_groups[at].bytes != 0 && (!largest || sample_groups[at].bytes > largest->bytes))
++            largest = &sample_groups[at];
++      if (!largest)
++         break;
++      groups[written] = *largest;
++      largest->bytes = 0;
++   }
++   pthread_mutex_unlock(&sample_lock);
++   return written;
++}
++
+ /* ------------------------------------------------------------ the heap */
+ 
+ void *
+ ps5_heap_malloc(size_t bytes)
+ {
+    const mspace space = title_heap();
+-   return space ? mspace_malloc(space, bytes) : NULL;
++   return space ? sample_made(mspace_malloc(space, bytes), bytes) : NULL;
+ }
+ 
+ void *
+ ps5_heap_calloc(size_t count, size_t bytes)
+ {
+    const mspace space = title_heap();
+-   return space ? mspace_calloc(space, count, bytes) : NULL;
++   return space ? sample_made(mspace_calloc(space, count, bytes), count * bytes) : NULL;
+ }
+ 
+ void *
+ ps5_heap_memalign(size_t alignment, size_t bytes)
+ {
+    const mspace space = title_heap();
+-   return space ? mspace_memalign(space, alignment, bytes) : NULL;
++   return space ? sample_made(mspace_memalign(space, alignment, bytes), bytes) : NULL;
+ }
+ 
+ void *
+ ps5_heap_realloc(void *pointer, size_t bytes)
+ {
+-   return pointer ? mspace_realloc(any_arena(), pointer, bytes) : ps5_heap_malloc(bytes);
++   if (!pointer)
++      return ps5_heap_malloc(bytes);
++   /* As a free and a block made: its record, if it had one, goes with the
++    * old size. */
++   sample_freed(pointer);
++   return sample_made(mspace_realloc(any_arena(), pointer, bytes), bytes);
+ }
+ 
+ void
+ ps5_heap_free(void *pointer)
+ {
+-   if (pointer)
++   if (pointer) {
++      sample_freed(pointer);
+       mspace_free(any_arena(), pointer);
++   }
+ }
+ 
+ size_t
+diff --git a/platform/tests/test_platform.c b/platform/tests/test_platform.c
+index 3aa38029..03b903cc 100644
+--- a/platform/tests/test_platform.c
++++ b/platform/tests/test_platform.c
+@@ -1678,6 +1678,25 @@ heap_taker(void *opaque)
+    return intact ? (void *)1 : NULL;
+ }
+ 
++/* Two places that allocate, told apart by the sampling (test_heap). */
++static __attribute__((noinline)) void *
++sample_site_kept(size_t bytes)
++{
++   unsigned char *const block = __wrap_malloc(bytes);
++   if (block)
++      block[0] = 1;
++   return block;
++}
++
++static __attribute__((noinline)) void *
++sample_site_gone(size_t bytes)
++{
++   unsigned char *const block = __wrap_malloc(bytes);
++   if (block)
++      block[0] = 2;
++   return block;
++}
++
+ static void
+ test_heap(void)
+ {
+@@ -1833,6 +1852,42 @@ test_heap(void)
+    check(stats.segments == whole_segments && stats.mapped_bytes == whole_mapped &&
+             host_direct_allocations() == whole_allocations,
+          "heap: a block that failed part way leaves no piece behind");
++
++   /* The sampling: of two places that allocate the same, the one whose blocks
++    * are freed leaves nothing, and the other is held to account for what it
++    * holds, under its own stack. */
++   enum { SAMPLED = 256, SAMPLED_BYTES = 64 << 10 };
++   static void *sample_kept[SAMPLED], *sample_gone[SAMPLED];
++   struct ps5_heap_sample_group sample_groups[4];
++   struct ps5_heap_sample_totals sample_totals;
++   check(ps5_heap_sample_groups(sample_groups, 4, &sample_totals) == 0 && sample_totals.samples == 0, "heap: nothing is sampled until asked");
++   check(ps5_heap_sample_start(4096), "heap: the sampling starts");
++   for (unsigned i = 0; i < SAMPLED; i++) {
++      sample_kept[i] = sample_site_kept(SAMPLED_BYTES);
++      sample_gone[i] = sample_site_gone(SAMPLED_BYTES);
++   }
++   unsigned sample_got = ps5_heap_sample_groups(sample_groups, 4, &sample_totals);
++   check(sample_got == 2 && sample_totals.groups == 2 && sample_totals.samples == 2 * SAMPLED && sample_totals.dropped == 0,
++         "heap: two places that allocate are two stacks");
++   for (unsigned i = 0; i < SAMPLED; i++)
++      __wrap_free(sample_gone[i]);
++   sample_got = ps5_heap_sample_groups(sample_groups, 4, &sample_totals);
++   const size_t sample_held = (size_t)SAMPLED * SAMPLED_BYTES;
++   check(sample_got == 1 && sample_groups[0].samples == SAMPLED && sample_groups[0].depth >= 2 && sample_groups[0].bytes == sample_totals.bytes &&
++            sample_totals.bytes >= sample_held && sample_totals.bytes < sample_held + sample_held / 8,
++         "heap: the sample holds what is live, under the stack that asked for it");
++   sample_kept[0] = __wrap_realloc(sample_kept[0], (size_t)1 << 20);
++   ps5_heap_sample_groups(sample_groups, 4, &sample_totals);
++   check(sample_totals.bytes >= sample_held - SAMPLED_BYTES + ((size_t)1 << 20) && sample_totals.bytes < sample_held + ((size_t)1 << 20) + sample_held / 8,
++         "heap: a block that grew is sampled at its new size");
++   for (unsigned i = 0; i < SAMPLED; i++)
++      __wrap_free(sample_kept[i]);
++   check(ps5_heap_sample_groups(sample_groups, 4, &sample_totals) == 0 && sample_totals.bytes == 0 && sample_totals.samples == 0,
++         "heap: a freed block leaves the sample");
++   ps5_heap_sample_stop();
++   void *sample_after = sample_site_kept(SAMPLED_BYTES);
++   check(ps5_heap_sample_groups(sample_groups, 4, &sample_totals) == 0, "heap: nothing is sampled once stopped");
++   __wrap_free(sample_after);
+    host_direct_piece_limit(0);
+ 
+    /* libc's blocks stay libc's. */

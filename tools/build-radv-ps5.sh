@@ -112,15 +112,35 @@ if [ ! -x "$prx_native_tool" ]; then
     -lz -o "$prx_native_tool"
 fi
 
-# 3. Install pinned PS5_PayloadSDK fork (includes 55a2de04 burst heap reclaim)
+# 3. Apply patches/ps5-payload-sdk/*.patch and install pinned PS5_PayloadSDK fork
+#    (includes 55a2de04 burst heap reclaim + PR #2 piecewise/large-arena/sampler)
+git -C "$sdk_src" config user.name "TrinityXSX"
+git -C "$sdk_src" config user.email "trinityxsx@example.invalid"
+git -C "$sdk_src" config core.autocrlf false
+sdk_patch_names=()
+shopt -s nullglob
+for patch in "$root"/patches/ps5-payload-sdk/*.patch; do
+  name=$(basename "$patch")
+  echo "==> Applying patches/ps5-payload-sdk/$name"
+  if ! git -C "$sdk_src" am -q --3way --committer-date-is-author-date "$patch"; then
+    git -C "$sdk_src" am --abort >/dev/null 2>&1 || true
+    echo "Failed to apply $patch" >&2
+    exit 1
+  fi
+  sdk_patch_names+=("$name")
+done
+shopt -u nullglob
+patched_sdk_rev=$(git -C "$sdk_src" rev-parse HEAD)
+echo "==> Patched PS5_PayloadSDK revision: $patched_sdk_rev (${#sdk_patch_names[@]} patches)"
+
 deps_cache="$radv/.deps/native"
 sdk="$deps_cache/ps5-payload-sdk"
 mkdir -p "$deps_cache"
-if [ ! -f "$sdk/.ps5-sdk-revision" ] || [ "$(cat "$sdk/.ps5-sdk-revision")" != "$PS5_PAYLOAD_SDK_REV" ]; then
-  echo "==> Installing PS5_PayloadSDK @ ${PS5_PAYLOAD_SDK_REV:0:12}"
+if [ ! -f "$sdk/.ps5-sdk-revision" ] || [ "$(cat "$sdk/.ps5-sdk-revision")" != "$patched_sdk_rev" ]; then
+  echo "==> Installing PS5_PayloadSDK @ ${patched_sdk_rev:0:12}"
   sdk_tree=$(mktemp -d "$work/sdk-tree.XXXXXX")
-  git -C "$sdk_src" archive "$PS5_PAYLOAD_SDK_REV" | tar -x -C "$sdk_tree"
-  bash "$sdk_tree/platform/tools/setup-sdk.sh" "$sdk" "$PS5_PAYLOAD_SDK_REV" "$deps_cache"
+  git -C "$sdk_src" archive "$patched_sdk_rev" | tar -x -C "$sdk_tree"
+  bash "$sdk_tree/platform/tools/setup-sdk.sh" "$sdk" "$patched_sdk_rev" "$deps_cache"
   rm -rf "$sdk_tree"
 fi
 find "$sdk/bin" -maxdepth 1 -type f -exec chmod +x {} +
@@ -251,10 +271,12 @@ echo "==> Linked libvulkan.prx for PS5_Mesa $linked_rev"
 
 # 8. ELF import & raw-syscall audit (mirrors prospero-win tools/build_wine_ps5.sh)
 PATCH_LIST="$(printf '%s\n' "${patch_names[@]}")" \
+SDK_PATCH_LIST="$(printf '%s\n' "${sdk_patch_names[@]}")" \
 PS5_VULKAN_REV="$PS5_VULKAN_REV" \
 PS5_MESA_BASE_REV="$PS5_MESA_REV" \
 PS5_MESA_PATCHED_REV="$patched_mesa_rev" \
 PS5_PAYLOAD_SDK_REV="$PS5_PAYLOAD_SDK_REV" \
+PS5_PAYLOAD_SDK_PATCHED_REV="$patched_sdk_rev" \
 python3 - "$sdk" "$prx_dir" "$output_dir/radv-report.json" <<'PY'
 import hashlib, json, os, pathlib, re, shutil, subprocess, sys
 
@@ -359,11 +381,15 @@ if module.is_file():
     entry["bytes"] = module.stat().st_size
 
 patches = [p for p in os.environ.get("PATCH_LIST", "").splitlines() if p.strip()]
+sdk_patches = [p for p in os.environ.get("SDK_PATCH_LIST", "").splitlines() if p.strip()]
 report = {
     "ps5_vulkan": os.environ["PS5_VULKAN_REV"],
     "ps5_mesa_base": os.environ["PS5_MESA_BASE_REV"],
     "ps5_mesa_patched": os.environ["PS5_MESA_PATCHED_REV"],
     "ps5_payload_sdk": os.environ["PS5_PAYLOAD_SDK_REV"],
+    "ps5_payload_sdk_base": os.environ["PS5_PAYLOAD_SDK_REV"],
+    "ps5_payload_sdk_patched": os.environ["PS5_PAYLOAD_SDK_PATCHED_REV"],
+    "sdk_patches": sdk_patches,
     "patches": patches,
     "libvulkan": entry,
 }

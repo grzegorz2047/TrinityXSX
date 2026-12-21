@@ -1,0 +1,214 @@
+From aaee3c212488d595cc6734be8b0d04bd0bd99a2e Mon Sep 17 00:00:00 2001
+From: JorgeHSantana <38670645+JorgeHSantana@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 14:43:07 +0000
+Subject: [PATCH] platform: the title heap can serve large blocks from arenas
+ of their own
+
+An arena gives a segment back only when nothing is left in it, so a small block that stays holds the room of every
+large one freed beside it. A title that let go of 300 MiB of shader modules kept 730 MiB mapped for 368 MiB in use, and
+after twelve minutes of play 1,426 MiB for 818.
+
+ps5_heap_large_from(bytes): blocks of that size or more come from two arenas after the threads' eight. Off by default
+(0). A block's own arena still resizes and frees it (FOOTERS), so one that grows past the line or shrinks under it
+stays where it is. ps5_heap_stats counts the threads' arenas as before; in_use and the trim cover all ten.
+
+Test: tests/test_platform.c, seven checks. 192 blocks of 256 KiB made between 192 of 48 KiB and then freed: together
+the small ones hold at least half of the large ones' room after a trim; apart, what is left mapped is the small ones'
+own. Host: heap 55 of 55.
+
+Assisted-by: Claude Code (Claude Fable 5.2)
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ platform/include/ps5platform/heap.h | 10 ++++++
+ platform/src/heap.c                 | 39 +++++++++++++++++-----
+ platform/tests/test_platform.c      | 51 +++++++++++++++++++++++++++++
+ 3 files changed, 91 insertions(+), 9 deletions(-)
+
+diff --git a/platform/include/ps5platform/heap.h b/platform/include/ps5platform/heap.h
+index ab095a95..392adfb7 100644
+--- a/platform/include/ps5platform/heap.h
++++ b/platform/include/ps5platform/heap.h
+@@ -100,6 +100,16 @@ size_t ps5_heap_usable_size(const void *pointer);
+ /* Whether a pointer is the heap's. */
+ bool ps5_heap_owns(const void *pointer);
+ 
++/* Blocks of `bytes` or more are served from arenas of their own (0, the
++ * default: from the thread's arena, like the rest). An arena gives a segment
++ * back only when nothing is left in it, so a small block that stays holds
++ * the room of every large one freed beside it: a title that let go of 300 MiB
++ * of shader modules kept 730 MiB mapped for 368 MiB in use. Apart, the large
++ * blocks' segments empty when they go. Blocks made before the call stay
++ * where they are. */
++#define PS5_HEAP_LARGE 1
++void ps5_heap_large_from(size_t bytes);
++
+ /* Which code holds the heap's blocks. One block in each `every` bytes handed
+  * out is recorded with the stack that asked for it, and forgotten when it is
+  * freed: what is recorded at a moment is a sample of what is live at that
+diff --git a/platform/src/heap.c b/platform/src/heap.c
+index 7632d832..e40983bb 100644
+--- a/platform/src/heap.c
++++ b/platform/src/heap.c
+@@ -82,11 +82,18 @@ static uintptr_t range_base;
+ static size_t range_bytes;
+ 
+ #define HEAP_ARENAS 8
++/* After the threads' arenas: the large blocks', when ps5_heap_large_from
++ * names a size. Two, so that two threads making large blocks at once do not
++ * always wait on each other. */
++#define HEAP_LARGE_ARENAS 2
++#define HEAP_ALL_ARENAS (HEAP_ARENAS + HEAP_LARGE_ARENAS)
+ 
+ /* 0 none, 1 in progress, 2 ready, 3 refused. */
+ static int range_state;
+-static mspace arenas[HEAP_ARENAS];
+-static int arena_states[HEAP_ARENAS];
++static mspace arenas[HEAP_ALL_ARENAS];
++static int arena_states[HEAP_ALL_ARENAS];
++/* 0: no arena of their own. */
++static size_t large_from;
+ static unsigned arena_next;
+ static pthread_key_t arena_key;
+ static pthread_once_t arena_key_once = PTHREAD_ONCE_INIT;
+@@ -299,9 +306,10 @@ make_arena_key(void)
+ 
+ /* The calling thread's arena: given at its first allocation (the key's
+  * values are the arena's index plus one), made when first given. An arena
+- * that cannot be made leaves its threads the first one. */
++ * that cannot be made leaves its threads the first one. A large block goes
++ * to one of the large blocks' arenas, by the thread's slot. */
+ static mspace
+-title_heap(void)
++title_heap(size_t bytes)
+ {
+    if (!once(&range_state, make_range, NULL))
+       return NULL;
+@@ -311,6 +319,12 @@ title_heap(void)
+       slot = __atomic_fetch_add(&arena_next, 1, __ATOMIC_RELAXED) % HEAP_ARENAS + 1;
+       pthread_setspecific(arena_key, (void *)slot);
+    }
++   const size_t large = __atomic_load_n(&large_from, __ATOMIC_RELAXED);
++   if (large != 0 && bytes >= large) {
++      const mspace apart = arena(HEAP_ARENAS + ((unsigned)slot - 1) % HEAP_LARGE_ARENAS);
++      if (apart)
++         return apart;
++   }
+    const mspace space = arena((unsigned)slot - 1);
+    return space || slot == 1 ? space : arena(0);
+ }
+@@ -345,7 +359,7 @@ ps5_heap_stats(struct ps5_heap_stats *stats)
+       stats->arenas += __atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2;
+    stats->libc_fallbacks = __atomic_load_n(&libc_fallbacks, __ATOMIC_RELAXED);
+    stats->in_use_bytes = 0;
+-   for (unsigned i = 0; i < HEAP_ARENAS; i++)
++   for (unsigned i = 0; i < HEAP_ALL_ARENAS; i++)
+       if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2)
+          stats->in_use_bytes += ps5p_mspace_in_use(arenas[i]);
+ }
+@@ -353,11 +367,17 @@ ps5_heap_stats(struct ps5_heap_stats *stats)
+ void
+ ps5_heap_trim(void)
+ {
+-   for (unsigned i = 0; i < HEAP_ARENAS; i++)
++   for (unsigned i = 0; i < HEAP_ALL_ARENAS; i++)
+       if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2)
+          ps5p_mspace_trim(arenas[i]);
+ }
+ 
++void
++ps5_heap_large_from(size_t bytes)
++{
++   __atomic_store_n(&large_from, bytes, __ATOMIC_RELAXED);
++}
++
+ void
+ ps5p_heap_count_fallback(void)
+ {
+@@ -610,21 +630,22 @@ ps5_heap_sample_groups(struct ps5_heap_sample_group *groups, unsigned most, stru
+ void *
+ ps5_heap_malloc(size_t bytes)
+ {
+-   const mspace space = title_heap();
++   const mspace space = title_heap(bytes);
+    return space ? sample_made(mspace_malloc(space, bytes), bytes) : NULL;
+ }
+ 
+ void *
+ ps5_heap_calloc(size_t count, size_t bytes)
+ {
+-   const mspace space = title_heap();
++   /* (a product that overflows is refused by the arena, whichever it is) */
++   const mspace space = title_heap(bytes != 0 && count > SIZE_MAX / bytes ? SIZE_MAX : count * bytes);
+    return space ? sample_made(mspace_calloc(space, count, bytes), count * bytes) : NULL;
+ }
+ 
+ void *
+ ps5_heap_memalign(size_t alignment, size_t bytes)
+ {
+-   const mspace space = title_heap();
++   const mspace space = title_heap(bytes);
+    return space ? sample_made(mspace_memalign(space, alignment, bytes), bytes) : NULL;
+ }
+ 
+diff --git a/platform/tests/test_platform.c b/platform/tests/test_platform.c
+index 03b903cc..84aeb99a 100644
+--- a/platform/tests/test_platform.c
++++ b/platform/tests/test_platform.c
+@@ -1853,6 +1853,57 @@ test_heap(void)
+             host_direct_allocations() == whole_allocations,
+          "heap: a block that failed part way leaves no piece behind");
+ 
++   /* Large blocks apart. Together, a small block that stays between two large
++    * ones holds their segment when they are freed (48 KiB here: under the line,
++    * and too many for the holes other checks left); with the large ones in
++    * arenas of their own their segments empty and go back. */
++   enum { MIXED = 192, MIXED_LARGE = 256 << 10, MIXED_SMALL = 48 << 10 };
++   static void *mixed_large[MIXED], *mixed_small[MIXED];
++   size_t mixed_held[2];
++   for (unsigned round = 0; round < 2; round++) {
++      ps5_heap_large_from(round == 0 ? 0 : (size_t)64 << 10);
++      ps5_heap_trim();
++      ps5_heap_stats(&stats);
++      const size_t mixed_before = stats.mapped_bytes;
++      bool mixed_made = true;
++      for (unsigned i = 0; i < MIXED; i++) {
++         mixed_large[i] = __wrap_malloc(MIXED_LARGE);
++         mixed_small[i] = __wrap_malloc(MIXED_SMALL);
++         mixed_made &= mixed_large[i] && mixed_small[i] && ps5_heap_owns(mixed_large[i]);
++         if (mixed_large[i])
++            memset(mixed_large[i], 0x5a, MIXED_LARGE);
++      }
++      check(mixed_made, "heap: large and small blocks are made, apart or together");
++      for (unsigned i = 0; i < MIXED; i++)
++         __wrap_free(mixed_large[i]);
++      ps5_heap_trim();
++      ps5_heap_stats(&stats);
++      mixed_held[round] = stats.mapped_bytes > mixed_before ? stats.mapped_bytes - mixed_before : 0;
++      for (unsigned i = 0; i < MIXED; i++)
++         __wrap_free(mixed_small[i]);
++   }
++   check(mixed_held[0] >= (size_t)MIXED * MIXED_LARGE / 2,
++         "heap: together, the small blocks that stay hold the large ones' room");
++   /* (apart, what is still mapped is the small blocks' own: 192 of 48 KiB) */
++   check(mixed_held[1] <= ((size_t)14 << 20), "heap: apart, the large blocks' room goes back when they are freed");
++   /* A block that grows past the line, or shrinks under it, is its own arena's
++    * to resize and free. */
++   unsigned char *mixed_grown = __wrap_malloc(64);
++   if (mixed_grown)
++      memset(mixed_grown, 0x33, 64);
++   mixed_grown = __wrap_realloc(mixed_grown, (size_t)1 << 20);
++   check(mixed_grown && mixed_grown[0] == 0x33 && mixed_grown[63] == 0x33, "heap: a small block grows past the large line");
++   unsigned char *mixed_shrunk = __wrap_calloc(1, (size_t)1 << 20);
++   check(mixed_shrunk && mixed_shrunk[0] == 0 && mixed_shrunk[((size_t)1 << 20) - 1] == 0, "heap: a large block is zeroed");
++   if (mixed_shrunk)
++      mixed_shrunk[0] = 0x44;
++   mixed_shrunk = __wrap_realloc(mixed_shrunk, 64);
++   check(mixed_shrunk && mixed_shrunk[0] == 0x44, "heap: a large block shrinks under the line");
++   __wrap_free(mixed_grown);
++   __wrap_free(mixed_shrunk);
++   ps5_heap_large_from(0);
++   ps5_heap_trim();
++
+    /* The sampling: of two places that allocate the same, the one whose blocks
+     * are freed leaves nothing, and the other is held to account for what it
+     * holds, under its own stack. */
