@@ -1,0 +1,426 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:14:15 +0100
+Subject: [PATCH] radv/ps5: add opt-in sparse subrange VA packing
+ (RADV_PS5_PACK_SPARSE)
+
+Packs eligible small sparse virtual ranges (<= 4 MiB, alignment <= 64 KiB, non-window, non-replayable) into shared 32 MiB VA arenas behind RADV_PS5_PACK_SPARSE=1 (default OFF) to cut CPU page-table span fragmentation on PS5. Tracks exact mapped bytes for partial rollback and preserves failed-unmap pinning.
+
+Assisted-by: Codex (OpenAI GPT-6)
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_bo.c       |   3 +-
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 114 ++++++++++++--
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.h |   7 +-
+ .../vulkan/winsys/ps5/radv_ps5_sparse_pack.h  | 149 ++++++++++++++++++
+ 4 files changed, 255 insertions(+), 18 deletions(-)
+ create mode 100644 src/amd/vulkan/winsys/ps5/radv_ps5_sparse_pack.h
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index f854c04..7329f6b 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -151,7 +151,8 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+       bool reserved;
+       do {
+-         reserved = radv_ps5_vrange_reserve(size, flags & RADEON_FLAG_32BIT,
++         reserved = radv_ps5_vrange_reserve(size, alignment, flags == RADEON_FLAG_VIRTUAL,
++                                            flags & RADEON_FLAG_32BIT,
+                                             (flags & RADEON_FLAG_REPLAYABLE) || replay_address, replay_address,
+                                             &bo->memory);
+       } while (!reserved && radv_ps5_retired_wait(ws->queue));
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index c5ad47f..3d6523f 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -161,6 +161,7 @@ static bool radv_ps5_opt_drain_retired;
+ static bool radv_ps5_opt_map_fixed_align_2m;
+ static bool radv_ps5_opt_sparse_zero_gpu_only;
+ static bool radv_ps5_opt_sparse_pt_trace;
++static bool radv_ps5_opt_pack_sparse;
+ static uint64_t radv_ps5_sparse_active_bytes;
+ static uint64_t radv_ps5_sparse_active_count;
+ static uint32_t radv_ps5_pt_trace_events;
+@@ -181,6 +182,7 @@ radv_ps5_r2_env_init(void)
+    radv_ps5_opt_map_fixed_align_2m = radv_ps5_parse_env_bool("RADV_PS5_MAP_FIXED_ALIGN_2M");
+    radv_ps5_opt_sparse_zero_gpu_only = radv_ps5_parse_env_bool("RADV_PS5_SPARSE_ZERO_GPU_ONLY");
+    radv_ps5_opt_sparse_pt_trace = radv_ps5_parse_env_bool("RADV_PS5_SPARSE_PT_TRACE");
++   radv_ps5_opt_pack_sparse = radv_ps5_parse_env_bool("RADV_PS5_PACK_SPARSE");
+ }
+ 
+ bool
+@@ -211,6 +213,13 @@ radv_ps5_sparse_pt_trace_enabled(void)
+    return radv_ps5_opt_sparse_pt_trace;
+ }
+ 
++bool
++radv_ps5_pack_sparse_enabled(void)
++{
++   call_once(&radv_ps5_r2_env_once, radv_ps5_r2_env_init);
++   return radv_ps5_opt_pack_sparse;
++}
++
+ #if defined(__PROSPERO__)
+ typedef int (*radv_ps5_pt_stats_fn)(int *, int *, int *, int *);
+ static once_flag radv_ps5_pt_stats_once = ONCE_FLAG_INIT;
+@@ -801,9 +810,11 @@ radv_ps5_memory_alloc_chunked(uint64_t bytes, uint64_t alignment, struct radv_ps
+    return true;
+ }
+ 
+-bool
+-radv_ps5_vrange_unbind(void *at, uint64_t bytes)
++static bool
++radv_ps5_vrange_unbind_counted(void *at, uint64_t bytes, uint64_t *mapped_out)
+ {
++   if (mapped_out)
++      *mapped_out = 0;
+    const int64_t zero = radv_ps5_zero_block();
+    if (zero < 0 || (uintptr_t)at % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
+       return false;
+@@ -822,16 +833,26 @@ radv_ps5_vrange_unbind(void *at, uint64_t bytes)
+             prot = RADV_PS5_PROTECTION;
+             if (radv_ps5_map_fixed_prot((uint8_t *)at + done, piece, zero, prot)) {
+                done += piece;
++               if (mapped_out)
++                  *mapped_out = done;
+                continue;
+             }
+          }
+          return false;
+       }
+       done += piece;
++      if (mapped_out)
++         *mapped_out = done;
+    }
+    return true;
+ }
+ 
++bool
++radv_ps5_vrange_unbind(void *at, uint64_t bytes)
++{
++   return radv_ps5_vrange_unbind_counted(at, bytes, NULL);
++}
++
+ bool
+ radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
+ {
+@@ -883,34 +904,86 @@ radv_ps5_vrange_reserve_window(uint64_t bytes, uint64_t replay_va, struct radv_p
+    return true;
+ }
+ 
++#include "radv_ps5_sparse_pack.h"
++
++static simple_mtx_t radv_ps5_sparse_lock = SIMPLE_MTX_INITIALIZER;
++static struct radv_ps5_sparse_pool radv_ps5_sparse_pool;
++
++/* A failed unmap must not publish the same VA to another resource. Keep
++ * the slot pinned on this exceptional path, including failed rollbacks. */
++static void
++radv_ps5_packed_release(struct radv_ps5_memory *range, uint64_t mapped)
++{
++   if (mapped && sceKernelMunmap(range->cpu, mapped) != 0) {
++      fprintf(stderr, "radv/ps5: sparse subrange unmap failed, retaining %" PRIu64 " bytes of VA\n", range->bytes);
++   } else {
++      simple_mtx_lock(&radv_ps5_sparse_lock);
++      radv_ps5_pack_give(&radv_ps5_sparse_pool, &radv_ps5_region, range);
++      simple_mtx_unlock(&radv_ps5_sparse_lock);
++   }
++   *range = (struct radv_ps5_memory){.physical = -1};
++}
++
++static bool
++radv_ps5_packed_reserve(uint64_t bytes, struct radv_ps5_memory *out)
++{
++   simple_mtx_lock(&radv_ps5_sparse_lock);
++   const bool took = radv_ps5_pack_take(&radv_ps5_sparse_pool, &radv_ps5_region, bytes, out);
++   simple_mtx_unlock(&radv_ps5_sparse_lock);
++   if (!took)
++      return false;
++   uint64_t mapped = 0;
++   if (!radv_ps5_vrange_unbind_counted(out->cpu, out->bytes, &mapped)) {
++      radv_ps5_packed_release(out, mapped);
++      return false;
++   }
++   p_atomic_add(&radv_ps5_sparse_active_bytes, out->bytes);
++   p_atomic_inc(&radv_ps5_sparse_active_count);
++   radv_ps5_pt_trace_log("vrange_reserve_packed", out->bytes, 0, 0, 0);
++   return true;
++}
++
+ bool
+-radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
+-                        struct radv_ps5_memory *out)
++radv_ps5_vrange_reserve(uint64_t bytes, uint64_t alignment, bool plain, bool window32, bool replayable,
++                        uint64_t replay_va, struct radv_ps5_memory *out)
+ {
+    *out = (struct radv_ps5_memory){.physical = -1};
++   if (bytes > RADV_PS5_REGION_BYTES || alignment > RADV_PS5_REGION_BYTES ||
++       (alignment && (alignment & (alignment - 1))))
++      return false;
+    if (window32)
+-      return radv_ps5_vrange_reserve_window(bytes, replay_va, out);
++      return alignment <= RADV_PS5_LARGE_BYTES && radv_ps5_vrange_reserve_window(bytes, replay_va, out);
++   if (radv_ps5_pack_sparse_enabled() && plain &&
++       radv_ps5_pack_eligible(bytes, alignment, window32, replayable, replay_va) &&
++       radv_ps5_packed_reserve(bytes, out))
++      return true;
++   alignment = MAX2(alignment, RADV_PS5_LARGE_BYTES);
++   const uint32_t align_granules = (uint32_t)(alignment / RADV_PS5_LARGE_BYTES);
+    const uint32_t granules = (uint32_t)DIV_ROUND_UP(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
+    /* Placed as radv_ps5_memory_alloc_replayable places buffers. */
+    uint32_t granule;
+    if (replay_va) {
+-      if (replay_va < RADV_PS5_REGION_BASE || (replay_va - RADV_PS5_REGION_BASE) % RADV_PS5_LARGE_BYTES ||
++      if (replay_va < RADV_PS5_REGION_BASE || (replay_va - RADV_PS5_REGION_BASE) % alignment ||
+           (replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES > UINT32_MAX)
+          return false;
+       granule = (uint32_t)((replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES);
+       if (!radv_ps5_granules_take_at(&radv_ps5_region, granule, granules))
+          return false;
+    } else {
+-      granule = replayable ? radv_ps5_granules_take_top(&radv_ps5_region, granules, 1)
+-                           : radv_ps5_granules_take(&radv_ps5_region, granules, 1);
++      granule = replayable ? radv_ps5_granules_take_top(&radv_ps5_region, granules, align_granules)
++                           : radv_ps5_granules_take(&radv_ps5_region, granules, align_granules);
+       if (granule == UINT32_MAX)
+          return false;
+    }
+    uint8_t *const va = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
+    const uint64_t span = (uint64_t)granules * RADV_PS5_LARGE_BYTES;
+-   if (!radv_ps5_vrange_unbind(va, span)) {
+-      sceKernelMunmap(va, span);
+-      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++   uint64_t mapped = 0;
++   if (!radv_ps5_vrange_unbind_counted(va, span, &mapped)) {
++      const int rc = mapped ? sceKernelMunmap(va, mapped) : 0;
++      if (!rc)
++         radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      else
++         fprintf(stderr, "radv/ps5: sparse rollback failed, retaining %u granules\n", granules);
+       return false;
+    }
+    *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
+@@ -926,8 +999,17 @@ radv_ps5_vrange_release(struct radv_ps5_memory *range)
+    if (!range->cpu)
+       return;
+    const uint64_t span = range->bytes;
+-   sceKernelMunmap(range->cpu, range->bytes);
+-   radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
++   if (range->pool_id) {
++      p_atomic_add(&radv_ps5_sparse_active_bytes, -(int64_t)span);
++      p_atomic_dec(&radv_ps5_sparse_active_count);
++      radv_ps5_pt_trace_log("vrange_release_packed", span, 0, 0, 0);
++      radv_ps5_packed_release(range, span);
++      return;
++   }
++   if (sceKernelMunmap(range->cpu, range->bytes) == 0)
++      radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
++   else
++      fprintf(stderr, "radv/ps5: sparse unmap failed, retaining %u granules\n", range->granules);
+    p_atomic_add(&radv_ps5_sparse_active_bytes, -(int64_t)span);
+    p_atomic_dec(&radv_ps5_sparse_active_count);
+    radv_ps5_pt_trace_log("vrange_release", span, 0, 0, 0);
+@@ -1207,9 +1289,11 @@ radv_ps5_memory_grant_gpu(void *address, uint64_t bytes)
+ /* Sparse ranges in the model: plain memory, which binds leave alone (the
+  * model runs no GPU work to read through them). */
+ bool
+-radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
+-                        struct radv_ps5_memory *out)
++radv_ps5_vrange_reserve(uint64_t bytes, uint64_t alignment, bool plain, bool window32, bool replayable,
++                        uint64_t replay_va, struct radv_ps5_memory *out)
+ {
++   (void)alignment;
++   (void)plain;
+    const uint64_t span = align64(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
+    return replayable ? radv_ps5_memory_alloc_replayable(span, RADV_PS5_LARGE_BYTES, window32, replay_va, out)
+                      : radv_ps5_memory_alloc(span, RADV_PS5_LARGE_BYTES, window32, out);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index e3ceb9b..09f6d22 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -60,6 +60,8 @@ struct radv_ps5_memory {
+    uint32_t granule;
+    uint32_t granules;
+    bool window_replay;
++   /* Nonzero for a sparse subrange. The pool owns the parent granules. */
++   uint16_t pool_id;
+ };
+ 
+ /* Initialises AGC once per process. It has to run from the title's own
+@@ -95,8 +97,8 @@ bool radv_ps5_memory_grant_gpu(void *address, uint64_t bytes);
+  * are bound into it. Addresses, sizes and offsets are whole pages. */
+ /* Placed for capture and replay as radv_ps5_memory_alloc_replayable places
+  * buffers when replayable or replay_va is set. */
+-bool radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
+-                             struct radv_ps5_memory *out);
++bool radv_ps5_vrange_reserve(uint64_t bytes, uint64_t alignment, bool plain, bool window32, bool replayable,
++                             uint64_t replay_va, struct radv_ps5_memory *out);
+ void radv_ps5_vrange_release(struct radv_ps5_memory *range);
+ bool radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset);
+ bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
+@@ -132,6 +134,7 @@ bool radv_ps5_drain_retired_enabled(void);
+ bool radv_ps5_map_fixed_align_2m_enabled(void);
+ bool radv_ps5_sparse_zero_gpu_only_enabled(void);
+ bool radv_ps5_sparse_pt_trace_enabled(void);
++bool radv_ps5_pack_sparse_enabled(void);
+ void radv_ps5_pt_trace_log(const char *tag, uint64_t bytes, uint64_t retired_count,
+                            uint64_t retired_sparse_bytes, uint64_t retired_regular_bytes);
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sparse_pack.h b/src/amd/vulkan/winsys/ps5/radv_ps5_sparse_pack.h
+new file mode 100644
+index 0000000..3df7a91
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sparse_pack.h
+@@ -0,0 +1,149 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_SPARSE_PACK_H
++#define RADV_PS5_SPARSE_PACK_H
++
++/* Reserve neighbouring slots in the same address region, NOT physical memory.
++ * A slot is at least one sparse tile. Only the exact allocated span is ever
++ * mapped. A large reservation still gets the existing whole-granule path.
++ * Include after the platform granule allocator and page constants.
++ */
++#define PS5_PACK_SLOT UINT64_C(65536)
++#define PS5_PACK_MAX (UINT64_C(4) << 20)
++#define PS5_PACK_GRANULES 16u
++#define PS5_PACK_SLOTS (PS5_PACK_GRANULES * RADV_PS5_LARGE_BYTES / PS5_PACK_SLOT)
++#define PS5_PACK_LIMIT 512u
++
++_Static_assert(PS5_PACK_MAX <= 64 * PS5_PACK_SLOT, "one run must fit in two words");
++_Static_assert(PS5_PACK_SLOTS % 64 == 0, "bitmap contains whole words");
++_Static_assert(PS5_PACK_SLOT % RADV_PS5_PAGE_BYTES == 0 && RADV_PS5_LARGE_BYTES % PS5_PACK_SLOT == 0, "page size");
++_Static_assert(PS5_PACK_LIMIT <= UINT16_MAX, "pool ID width");
++
++struct radv_ps5_sparse_arena {
++   uint64_t bits[PS5_PACK_SLOTS / 64];
++   uint32_t first;
++   uint32_t used;
++};
++
++struct radv_ps5_sparse_pool {
++   struct radv_ps5_sparse_arena arenas[PS5_PACK_LIMIT];
++   unsigned count;
++};
++
++static inline bool
++radv_ps5_pack_eligible(uint64_t bytes, uint64_t alignment, bool window32, bool replayable, uint64_t replay_va)
++{
++   return bytes && bytes <= PS5_PACK_MAX && alignment && alignment <= PS5_PACK_SLOT &&
++          !(alignment & (alignment - 1)) && !window32 && !replayable && !replay_va;
++}
++
++/* Return the length of the initial free run, up to 64 bits. */
++static inline unsigned
++radv_ps5_pack_zeroes(uint64_t value)
++{
++   return value ? (unsigned)__builtin_ctzll(value) : 64u;
++}
++
++/* At most 64 contiguous slots, including runs across word boundaries. Skip
++ * every set bit before the next candidate. The last word has no successor. */
++static inline unsigned
++radv_ps5_pack_find(const struct radv_ps5_sparse_arena *a, unsigned need)
++{
++   unsigned cursor = 0;
++   while (cursor + need <= PS5_PACK_SLOTS) {
++      const unsigned word = cursor / 64, shift = cursor % 64;
++      uint64_t bits = a->bits[word] >> shift;
++      if (shift && (word + 1) * 64 < PS5_PACK_SLOTS)
++         bits |= a->bits[word + 1] << (64 - shift);
++      const unsigned run = radv_ps5_pack_zeroes(bits);
++      if (run >= need)
++         return cursor;
++      cursor += run + 1;
++      if (run < 63)
++         cursor += MIN2(63 - run, radv_ps5_pack_zeroes(~(bits >> (run + 1))));
++   }
++   return PS5_PACK_SLOTS;
++}
++
++static inline void
++radv_ps5_pack_mark(struct radv_ps5_sparse_arena *a, unsigned slot, unsigned n, bool take)
++{
++   for (unsigned i = slot; i < slot + n; ++i) {
++      const uint64_t bit = UINT64_C(1) << (i % 64);
++      assert(!!(a->bits[i / 64] & bit) != take);
++      if (take)
++         a->bits[i / 64] |= bit;
++      else
++         a->bits[i / 64] &= ~bit;
++   }
++   if (take)
++      a->used += n;
++   else
++      a->used -= n;
++}
++
++/* Caller holds the pool lock. Nested locking only goes pool -> region.
++ * No system call happens while holding either allocator lock. pool_id is
++ * one based. A live subrange pins all parent granules against ordinary BOs. */
++static inline bool
++radv_ps5_pack_take(struct radv_ps5_sparse_pool *pool, struct radv_ps5_granules *region, uint64_t bytes,
++                   struct radv_ps5_memory *out)
++{
++   if (!bytes || bytes > PS5_PACK_MAX)
++      return false;
++   const unsigned n = (unsigned)DIV_ROUND_UP(bytes, PS5_PACK_SLOT);
++   unsigned i = 0, vacant = PS5_PACK_LIMIT, slot = 0;
++   for (; i < pool->count; ++i) {
++      struct radv_ps5_sparse_arena *a = &pool->arenas[i];
++      if (!a->used) {
++         if (vacant == PS5_PACK_LIMIT)
++            vacant = i;
++         continue;
++      }
++      if (PS5_PACK_SLOTS - a->used < n)
++         continue;
++      slot = radv_ps5_pack_find(a, n);
++      if (slot < PS5_PACK_SLOTS)
++         break;
++   }
++   if (i == pool->count) {
++      if (vacant != PS5_PACK_LIMIT)
++         i = vacant;
++      if (i == PS5_PACK_LIMIT)
++         return false;
++      const uint32_t first = radv_ps5_granules_take(region, PS5_PACK_GRANULES, 1);
++      if (first == UINT32_MAX)
++         return false;
++      if (i == pool->count)
++         pool->count++;
++      pool->arenas[i].first = first;
++      slot = 0;
++   }
++   struct radv_ps5_sparse_arena *a = &pool->arenas[i];
++   radv_ps5_pack_mark(a, slot, n, true);
++   const uint64_t va = region->base + a->first * RADV_PS5_LARGE_BYTES + slot * PS5_PACK_SLOT;
++   *out = (struct radv_ps5_memory){
++      .cpu = (uint8_t *)(uintptr_t)va, .bytes = n * PS5_PACK_SLOT, .physical = -1, .pool_id = (uint16_t)(i + 1),
++   };
++   return true;
++}
++
++/* Only after the last mapping of this exact subrange has been removed. */
++static inline void
++radv_ps5_pack_give(struct radv_ps5_sparse_pool *pool, struct radv_ps5_granules *region,
++                   const struct radv_ps5_memory *range)
++{
++   assert(range->pool_id && range->pool_id <= pool->count);
++   struct radv_ps5_sparse_arena *a = &pool->arenas[range->pool_id - 1];
++   const uint64_t base = region->base + a->first * RADV_PS5_LARGE_BYTES;
++   const uint64_t offset = (uint64_t)(uintptr_t)range->cpu - base;
++   assert(!(offset % PS5_PACK_SLOT) && !(range->bytes % PS5_PACK_SLOT));
++   assert(offset + range->bytes <= PS5_PACK_SLOTS * PS5_PACK_SLOT);
++   radv_ps5_pack_mark(a, (unsigned)(offset / PS5_PACK_SLOT), (unsigned)(range->bytes / PS5_PACK_SLOT), false);
++   if (!a->used) {
++      radv_ps5_granules_give(region, a->first, PS5_PACK_GRANULES);
++      while (pool->count && !pool->arenas[pool->count - 1].used)
++         --pool->count;
++   }
++}
++
++#endif
+-- 
+2.48.1.windows.1
+

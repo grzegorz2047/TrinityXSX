@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sun, 20 Dec 2026 21:40:00 +0100
+Subject: [PATCH] ntdll: Query commitment of one private page under the VM lock
+
+Keep standard region queries intact. Private PS5 x64 clients can ask for
+the state of one page without scanning protection bytes to the end of
+a multi-gigabyte view. Sections and other addresses keep the usual path.
+
+Assisted-by: Codex (OpenAI GPT-6)
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 70d941aaa2fbdab0041f193315fb9cab9540ead5..6910a0590afca653c3a40f719fe331294399b32c 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -7235,6 +7235,37 @@
+ }
+ 
+ 
++#if defined(__PROSPERO__) && defined(_WIN64)
++/* Private current-process query for callers that only test MEM_COMMIT.
++ * Read the same byte as fill_basic_memory_info without walking to the end of
++ * the run. Never infer section commitment from local vprot alone. */
++static NTSTATUS query_private_page_state( HANDLE process, LPCVOID addr, PVOID buffer,
++                                          SIZE_T len, SIZE_T *res_len )
++{
++    unsigned int result[4] = { 0x50575053u, 1, 16, 0 };
++    char *start, *end, *base = ROUND_ADDR( addr, page_mask );
++    struct file_view *view;
++    BOOL fake;
++    sigset_t sigset;
++
++    if (process != NtCurrentProcess()) return STATUS_INVALID_HANDLE;
++    if (len != sizeof(result)) return STATUS_INFO_LENGTH_MISMATCH;
++    if (!buffer) return STATUS_ACCESS_VIOLATION;
++    if (is_beyond_limit( base, 1, working_set_limit )) return STATUS_INVALID_PARAMETER;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    view = get_memory_region_size( base, &start, &end, &fake );
++    if (view && is_view_valloc( view ) && !(view->protect & SEC_IMAGE))
++        result[3] = (get_page_vprot( base ) & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++
++    if (!result[3]) return STATUS_NOT_SUPPORTED;
++    memcpy( buffer, result, sizeof(result) );
++    if (res_len) *res_len = sizeof(result);
++    return STATUS_SUCCESS;
++}
++#endif
++
+ /***********************************************************************
+  *             NtQueryVirtualMemory   (NTDLL.@)
+  *             ZwQueryVirtualMemory   (NTDLL.@)
+@@ -7247,6 +7278,11 @@
+ 
+     TRACE("(%p, %p, info_class=%d, %p, %ld, %p)\n",
+           process, addr, info_class, buffer, len, res_len);
++
++#if defined(__PROSPERO__) && defined(_WIN64)
++    if ((unsigned int)info_class == 0x50575601u)
++        return query_private_page_state( process, addr, buffer, len, res_len );
++#endif
+ 
+     switch(info_class)
+     {

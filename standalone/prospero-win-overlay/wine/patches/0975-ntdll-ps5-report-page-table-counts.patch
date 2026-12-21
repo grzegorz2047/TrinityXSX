@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sun, 20 Dec 2026 21:19:10 +0100
+Subject: [PATCH] ntdll: Report hardware page table counts to the PS5 title.
+
+Direct memory can still be available when page table allocation fails.
+Provide a read-only, current-process query under a private Wine class,
+following the title menu query in 0973. Keep the hardware result separate
+from NTSTATUS. A successful sample with zero free entries is valid.
+
+The fixed-width snapshot contains no pointers. A client must check the
+returned length, magic, version, byte size and hardware status before use.
+Ordinary host Wine retains its unsupported-class path.
+
+Assisted-by: Codex (OpenAI GPT-6)
+---
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 1b2e7a6c10ba211a932b9e009f0f3592671e4555..50cfbfc1fea365159c6eaa409232d1fb12de57d1 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -1134,6 +1134,27 @@
+ #include "../pw_title_menu.h"
+ 
+ #ifdef __PROSPERO__
++extern int sceKernelGetPageTableStats( int *cpu_total, int *cpu_free, int *gpu_total, int *gpu_free );
++
++/* ProcessWinePageTableStats version 1. One layout for PE32, PE64 and the Unix side. */
++struct pw_page_table_stats
++{
++    unsigned int magic, version, byte_size;
++    int rc, cpu_total, cpu_free, gpu_total, gpu_free;
++};
++C_ASSERT( sizeof(struct pw_page_table_stats) == 32 );
++
++static void query_page_table_stats( void *info )
++{
++    struct pw_page_table_stats stats = { 0x50575054u, 1, sizeof(stats), 0, -1, -1, -1, -1 };
++    int saved_errno = errno;
++
++    stats.rc = sceKernelGetPageTableStats( &stats.cpu_total, &stats.cpu_free, &stats.gpu_total, &stats.gpu_free );
++    errno = saved_errno;
++    if (stats.rc) stats.cpu_total = stats.cpu_free = stats.gpu_total = stats.gpu_free = -1;
++    memcpy( info, &stats, sizeof(stats) );
++}
++
+ /* wine/ps5/pw_wine_sink.c: the menu the title wants drawn. */
+ extern void pw_wine_menu( struct pw_title_menu *menu );
+ #endif
+@@ -1178,6 +1199,7 @@
+     static unsigned int queried[4];
+     unsigned int bit;
+ 
++    if (class == ProcessWinePageTableStats) return FALSE;  /* periodic sample */
+     if (class == PW_TITLE_MENU_PROCESS_INFO) return FALSE;  /* every frame, by design */
+     if ((unsigned int)class >= 32 * ARRAY_SIZE(queried)) return TRUE;
+     bit = 1u << (class % 32);
+@@ -1205,6 +1227,15 @@
+         else if (!info) ret = STATUS_ACCESS_VIOLATION;
+         else ret = ps5_qpc_anchor( info );
+         break;
++#ifdef __PROSPERO__
++    case ProcessWinePageTableStats:
++        len = sizeof(struct pw_page_table_stats);
++        if (handle != NtCurrentProcess()) ret = STATUS_INVALID_HANDLE;
++        else if (size != len) ret = STATUS_INFO_LENGTH_MISMATCH;
++        else if (!info) ret = STATUS_ACCESS_VIOLATION;
++        else query_page_table_stats( info );
++        break;
++#endif
+     case PW_TITLE_MENU_PROCESS_INFO:
+         len = sizeof(struct pw_title_menu);
+         if (handle != NtCurrentProcess()) ret = STATUS_INVALID_HANDLE;
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 28cc75173084a4b0089cd800600e5d7693bd7cb9..4ae661f2710f57b50345f3fd5fe5721ee7c76b02 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -588,6 +588,7 @@
+         /* Pointer-free and identical layout on both sides. Older providers
+          * reject this class and the client retains the ordinary QPC path. */
+         return NtQueryInformationProcess( handle, class, ptr, len, retlen );
++    case ProcessWinePageTableStats:
+     case PW_TITLE_MENU_PROCESS_INFO:
+         /* The same: pointer-free, one layout for PE32 and the Unix side. */
+         return NtQueryInformationProcess( handle, class, ptr, len, retlen );
+diff --git a/include/winternl.h b/include/winternl.h
+index 28b52fe36abedd7a1514a7aa1c8bdb7005bed80c..66f3a52927595291c9c1cff5fb80704356429985 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -2015,6 +2015,7 @@
+     ProcessWineGrantAdminToken = 1002,
+     ProcessWineQpcAnchor = 0x50575101,
+     ProcessWineTitleMenu = 0x50574D01,
++    ProcessWinePageTableStats = 0x50575001,
+ #endif
+ } PROCESSINFOCLASS;
+ 
