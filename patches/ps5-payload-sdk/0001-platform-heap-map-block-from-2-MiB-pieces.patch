@@ -1,0 +1,198 @@
+From 59a1fcd9110e5ff417ffae758f11a52bbdf4ab74 Mon Sep 17 00:00:00 2001
+From: JorgeHSantana <38670645+JorgeHSantana@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 13:36:45 +0000
+Subject: [PATCH] platform: the title heap maps a block from 2 MiB pieces when
+ no one piece of direct memory is long enough
+
+A title with 913 MiB free in 281 pieces, the largest 48 MiB, was refused every
+block past that: its shader translations ended in std::bad_alloc.
+
+Assisted-by: Claude Code (Claude Fable 5.2)
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ platform/src/heap.c            | 53 +++++++++++++++++++++++++++++++++-
+ platform/tests/host_kernel.c   | 16 ++++++++++
+ platform/tests/host_kernel.h   |  4 +++
+ platform/tests/test_platform.c | 43 +++++++++++++++++++++++++++
+ 4 files changed, 115 insertions(+), 1 deletion(-)
+
+diff --git a/platform/src/heap.c b/platform/src/heap.c
+index de869a98..2361c8ff 100644
+--- a/platform/src/heap.c
++++ b/platform/src/heap.c
+@@ -101,6 +101,57 @@ reserve_range(void)
+    return false;
+ }
+ 
++/* Direct memory is handed out in physically contiguous pieces, and a long
++ * session leaves the pool in hundreds of them: a title with 913 MiB free in
++ * 281 pieces, the largest 48 MiB, was refused every block past that and its
++ * shader translations ended in std::bad_alloc. When no one piece is long
++ * enough, the span is mapped from pieces of an arena's granularity, each a
++ * segment of its own next to the last: what the arena's own 2 MiB growth
++ * leaves, so heap_unmap_locked returns the span whole or from any 2 MiB
++ * boundary a trim asks for, as it does for those. */
++#define HEAP_PIECE ((size_t)2 << 20)
++
++static void *
++heap_map_pieces_locked(unsigned slot, size_t offset, size_t bytes)
++{
++   const unsigned first = slot;
++   size_t done = 0;
++   while (done < bytes && segment_count < HEAP_MAX_SEGMENTS) {
++      const size_t piece = bytes - done < HEAP_PIECE ? bytes - done : HEAP_PIECE;
++      int64_t start = -1;
++      if (ps5p_allocate_direct(piece, &start) != 0)
++         break;
++      void *const at = (void *)(range_base + offset + done);
++      void *mapped = at;
++      if (sceKernelMapDirectMemory(&mapped, piece, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start, HEAP_UNIT) != 0 ||
++          mapped != at) {
++         sceKernelReleaseDirectMemory(start, piece);
++         break;
++      }
++      memmove(&segments[slot + 1], &segments[slot], (segment_count - slot) * sizeof(segments[0]));
++      segments[slot] = (struct heap_segment){.offset = offset + done, .bytes = piece, .direct_start = start};
++      slot++;
++      segment_count++;
++      mapped_bytes += piece;
++      done += piece;
++   }
++   if (done == bytes) {
++      if (mapped_bytes > peak_bytes)
++         peak_bytes = mapped_bytes;
++      return (void *)(range_base + offset);
++   }
++   for (unsigned i = first; i < slot; i++) {
++      void *at = (void *)(range_base + segments[i].offset);
++      sceKernelMunmap(at, segments[i].bytes);
++      sceKernelReserveVirtualRange(&at, segments[i].bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE);
++      sceKernelReleaseDirectMemory(segments[i].direct_start, segments[i].bytes);
++      mapped_bytes -= segments[i].bytes;
++   }
++   memmove(&segments[first], &segments[slot], (segment_count - slot) * sizeof(segments[0]));
++   segment_count -= slot - first;
++   return (void *)-1;
++}
++
+ static void *
+ heap_map_locked(size_t bytes)
+ {
+@@ -120,7 +171,7 @@ heap_map_locked(size_t bytes)
+ 
+    int64_t start = -1;
+    if (ps5p_allocate_direct(bytes, &start) != 0)
+-      return (void *)-1;
++      return bytes > HEAP_PIECE ? heap_map_pieces_locked(slot, offset, bytes) : (void *)-1;
+    void *const at = (void *)(range_base + offset);
+    void *mapped = at;
+    if (sceKernelMapDirectMemory(&mapped, bytes, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start,
+diff --git a/platform/tests/host_kernel.c b/platform/tests/host_kernel.c
+index 28f67af4..b7ebb103 100644
+--- a/platform/tests/host_kernel.c
++++ b/platform/tests/host_kernel.c
+@@ -104,12 +104,26 @@ host_payload_mode(bool on)
+    pthread_mutex_unlock(&lock);
+ }
+ 
++/* A fragmented pool without filling 16 GiB to make one: no piece longer than
++ * this is found or given (0: no limit). */
++static size_t piece_limit;
++
++void
++host_direct_piece_limit(size_t bytes)
++{
++   pthread_mutex_lock(&lock);
++   piece_limit = bytes;
++   pthread_mutex_unlock(&lock);
++}
++
+ static int32_t
+ allocate_direct(int64_t search_start, int64_t search_end, size_t length, size_t alignment,
+                 int64_t *physical_start)
+ {
+    if (failing(HOST_CALL_ALLOCATE))
+       return FAILED;
++   if (piece_limit && length > piece_limit)
++      return (int32_t)0x8002000c;
+    if (length == 0 || length % UNIT != 0 || alignment % UNIT != 0 || search_end <= search_start)
+       return (int32_t)0x80020016;
+    pthread_mutex_lock(&lock);
+@@ -199,6 +213,8 @@ sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end, siz
+    pthread_mutex_unlock(&lock);
+    *physical_start = best_start * UNIT;
+    *available = (size_t)(best * UNIT);
++   if (piece_limit && *available > piece_limit)
++      *available = piece_limit;
+    return 0;
+ }
+ 
+diff --git a/platform/tests/host_kernel.h b/platform/tests/host_kernel.h
+index 4e0df832..62254323 100644
+--- a/platform/tests/host_kernel.h
++++ b/platform/tests/host_kernel.h
+@@ -23,6 +23,10 @@ void host_fail(int call, int nth);
+ void host_payload_mode(bool on);
+ /* Direct-memory allocations outstanding. */
+ long long host_direct_allocations(void);
++#include <stddef.h>
++/* No piece of direct memory longer than this is found or given, as in a
++ * fragmented pool (0: no limit). */
++void host_direct_piece_limit(size_t bytes);
+ /* What sceKernelDebugOutText has written, as one string. */
+ void host_klog_text(char *out, unsigned long size);
+ 
+diff --git a/platform/tests/test_platform.c b/platform/tests/test_platform.c
+index c8f459b2..de867eb4 100644
+--- a/platform/tests/test_platform.c
++++ b/platform/tests/test_platform.c
+@@ -1774,6 +1774,49 @@ test_heap(void)
+    for (int i = 0; i < BURST; i += 32)
+       __wrap_free(burst[i]);
+ 
++   /* A fragmented pool: with no piece of direct memory past 8 MiB, a 100 MiB
++    * block is mapped from several, written end to end, and returned whole. */
++   ps5_heap_trim();
++   ps5_heap_stats(&stats);
++   const unsigned whole_segments = stats.segments;
++   const size_t whole_mapped = stats.mapped_bytes;
++   const unsigned long long whole_fallbacks = stats.libc_fallbacks;
++   const long long whole_allocations = host_direct_allocations();
++   host_direct_piece_limit((size_t)8 << 20);
++   unsigned char *pieced = __wrap_malloc((size_t)100 << 20);
++   ps5_heap_stats(&stats);
++   check(pieced && ps5_heap_owns(pieced) && stats.libc_fallbacks == whole_fallbacks,
++         "heap: a block longer than any free piece of direct memory is still the heap's");
++   check(stats.segments >= whole_segments + 13 && stats.mapped_bytes >= whole_mapped + ((size_t)100 << 20),
++         "heap: it is mapped from several pieces");
++   bool pieced_holds = pieced != NULL;
++   if (pieced) {
++      for (size_t at = 0; at < ((size_t)100 << 20); at += 4096)
++         pieced[at] = (unsigned char)(at >> 12);
++      for (size_t at = 0; at < ((size_t)100 << 20); at += 4096)
++         pieced_holds &= pieced[at] == (unsigned char)(at >> 12);
++   }
++   check(pieced_holds, "heap: the pieces are one block, end to end");
++   __wrap_free(pieced);
++   ps5_heap_stats(&stats);
++   check(stats.segments == whole_segments && stats.mapped_bytes == whole_mapped &&
++            host_direct_allocations() == whole_allocations,
++         "heap: freeing it returns every piece");
++   /* And when a piece fails part way, the pieces before it go back: the
++    * allocator asks again and is served, and once that block is freed and
++    * trimmed nothing of either try is left. */
++   host_fail(HOST_CALL_MAP, 3);
++   void *again = __wrap_malloc((size_t)100 << 20);
++   host_fail(HOST_CALL_NONE, 0);
++   check(again && ps5_heap_owns(again), "heap: a piece that fails to map is tried again");
++   __wrap_free(again);
++   ps5_heap_trim();
++   ps5_heap_stats(&stats);
++   check(stats.segments == whole_segments && stats.mapped_bytes == whole_mapped &&
++            host_direct_allocations() == whole_allocations,
++         "heap: a block that failed part way leaves no piece behind");
++   host_direct_piece_limit(0);
++
+    /* libc's blocks stay libc's. */
+    char *foreign = strdup("libc's own");
+    check(foreign && !ps5_heap_owns(foreign), "heap: a libc block is not the heap's");
