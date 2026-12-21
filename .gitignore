@@ -17,6 +17,7 @@
 *.log
 __pycache__/
 !/tools/vkcaps/
+!/tools/radv_pt/
 /tools/vkcaps/*.exe
 !/tools/innoextract/
 !/tools/netinput-sender/

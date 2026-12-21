@@ -1,0 +1,1 @@
+/* No optional heap extension in this host fixture. */
