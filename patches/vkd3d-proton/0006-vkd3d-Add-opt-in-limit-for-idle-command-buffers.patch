@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:14:48 +0100
+Subject: [PATCH] vkd3d: Add opt-in limit for idle command buffers.
+
+A command allocator keeps up to 256 idle command buffers after a reset, and
+a driver's command buffer can be tens of KiB even when it is empty.
+
+VKD3D_TRINITY_IDLE_CMD_BUFFERS=N keeps at most N. Below 256 the pool is also
+trimmed after some were freed, because a driver may hold on to them until
+then, and the counts of every 1024 pool resets are logged at the info level.
+Without the variable the limit stays 256 and nothing else changes.
+---
+ libs/vkd3d/command.c       | 38 +++++++++++++++++++++++++++++++++++---
+ libs/vkd3d/device.c        |  4 ++++
+ libs/vkd3d/vkd3d_private.h |  1 +
+ libs/vkd3d/vulkan_procs.h  |  1 +
+ 4 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 28663c1..31007c0 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -2503,12 +2503,36 @@ static void d3d12_command_allocator_free_vk_command_buffer(
+         pool->pending.command_buffers[pool->pending.command_buffer_count++] = vk_command_buffer;
+ }
+ 
++/* Only called with a lowered limit: tells how many command buffers a reset finds used. */
++static void d3d12_command_allocator_note_command_buffers(size_t used, size_t unused, size_t freed)
++{
++    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    static size_t used_sum, unused_sum, freed_sum, used_most;
++    static unsigned int resets;
++
++    pthread_mutex_lock(&lock);
++    used_sum += used;
++    unused_sum += unused;
++    freed_sum += freed;
++    used_most = max(used_most, used);
++    if (++resets % 1024 == 0)
++    {
++        INFO("command buffers, last 1024 of %u pool resets: %zu used, %zu left unused, %zu freed; most used at once %zu.\n",
++                resets, used_sum, unused_sum, freed_sum, used_most);
++        used_sum = unused_sum = freed_sum = used_most = 0;
++    }
++    pthread_mutex_unlock(&lock);
++}
++
+ static HRESULT d3d12_command_allocator_reset_command_pool(
+         struct d3d12_device *device,
+         struct d3d12_command_allocator_command_pool *pool)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+-    const size_t recycled_command_list_limit = 256;
++    const size_t recycled_command_list_limit = device->idle_command_buffer_limit;
++    const size_t used_count = pool->pending.command_buffer_count;
++    const size_t unused_count = pool->recycled.command_buffer_count;
++    size_t freed_count = 0;
+     VkResult vr;
+ 
+     if (!pool->vk_command_pool)
+@@ -2529,9 +2553,9 @@ static HRESULT d3d12_command_allocator_reset_command_pool(
+     /* Don't retain a ridiculous number of command buffer handles to avoid stressing the command pool. */
+     if (pool->recycled.command_buffer_count > recycled_command_list_limit)
+     {
++        freed_count = pool->recycled.command_buffer_count - recycled_command_list_limit;
+         VK_CALL(vkFreeCommandBuffers(device->vk_device, pool->vk_command_pool,
+-                pool->recycled.command_buffer_count - recycled_command_list_limit,
+-                pool->recycled.command_buffers + recycled_command_list_limit));
++                freed_count, pool->recycled.command_buffers + recycled_command_list_limit));
+         pool->recycled.command_buffer_count = recycled_command_list_limit;
+     }
+ 
+@@ -2542,6 +2566,14 @@ static HRESULT d3d12_command_allocator_reset_command_pool(
+         return hresult_from_vk_result(vr);
+     }
+ 
++    if (recycled_command_list_limit < 256)
++    {
++        /* The driver's pool may hold on to freed command buffers until it is trimmed. */
++        if (freed_count)
++            VK_CALL(vkTrimCommandPool(device->vk_device, pool->vk_command_pool, 0));
++        d3d12_command_allocator_note_command_buffers(used_count, unused_count, freed_count);
++    }
++
+     return S_OK;
+ }
+ 
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 24e10f6..24b4090 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -10654,6 +10654,10 @@ static void vkd3d_scratch_pool_init(struct d3d12_device *device)
+         }
+     }
+ 
++    /* How many idle command buffers an allocator keeps after a reset. A driver's
++     * command buffer can be tens of KiB even when empty. */
++    device->idle_command_buffer_limit = min(vkd3d_env_var_as_uint("VKD3D_TRINITY_IDLE_CMD_BUFFERS", 256), 256u);
++
+     /* Limit only the idle uniform-upload cache. Keep live command-list
+      * allocations and indirect-preprocess buffers under their existing rules. */
+     if (vkd3d_env_var_as_uint("VKD3D_TRINITY_UNIFORM_CACHE_BLOCKS", 0) == 8)
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 5a9e91d..f59342b 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -5948,6 +5948,7 @@ struct d3d12_device
+     uint64_t sparse_init_timeline_value;
+ 
+     struct d3d12_device_scratch_pool scratch_pools[VKD3D_SCRATCH_POOL_KIND_COUNT];
++    uint32_t idle_command_buffer_limit;
+ 
+     struct vkd3d_query_pool query_pools[VKD3D_VIRTUAL_QUERY_POOL_COUNT];
+     size_t query_pool_count;
+diff --git a/libs/vkd3d/vulkan_procs.h b/libs/vkd3d/vulkan_procs.h
+index af2a893..0ec8916 100644
+--- a/libs/vkd3d/vulkan_procs.h
++++ b/libs/vkd3d/vulkan_procs.h
+@@ -187,6 +187,7 @@ VK_DEVICE_PFN(vkQueueSubmit2)
+ VK_DEVICE_PFN(vkQueueWaitIdle)
+ VK_DEVICE_PFN(vkResetCommandBuffer)
+ VK_DEVICE_PFN(vkResetCommandPool)
++VK_DEVICE_PFN(vkTrimCommandPool)
+ VK_DEVICE_PFN(vkResetDescriptorPool)
+ VK_DEVICE_PFN(vkResetEvent)
+ VK_DEVICE_PFN(vkResetFences)
+-- 
+2.48.1.windows.1
+
