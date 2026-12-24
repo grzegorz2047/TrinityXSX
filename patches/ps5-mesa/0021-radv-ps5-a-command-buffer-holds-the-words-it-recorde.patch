@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:15:02 +0100
+Subject: [PATCH] radv/ps5: a command buffer holds the words it recorded, not
+ the room
+
+Every command buffer took 80 KiB of words when it was created and kept
+them while it waited in its pool. An application that keeps thousands of
+recorded or idle command buffers held most of a gigabyte that way, in the
+direct memory it shares with the driver.
+
+The stream now takes its first words when recording begins, gives back the
+room left over when recording ends, and gives back everything on a reset.
+What is recorded after that grows the stream as before. If there is no
+memory for the first words, vkBeginCommandBuffer returns
+VK_ERROR_OUT_OF_HOST_MEMORY.
+---
+ src/amd/vulkan/radv_cmd_buffer.c        |  9 +++++++++
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c | 22 ++++++++++++++++++++++
+ 2 files changed, 31 insertions(+)
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index ecf5939..be614ac 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1294,6 +1294,8 @@ radv_create_cmd_buffer(struct vk_command_pool *pool, VkCommandBufferLevel level,
+          radv_destroy_cmd_buffer(&cmd_buffer->vk);
+          return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+       }
++      /* Room for commands is taken when recording begins. */
++      radv_reset_cmd_stream(device, cmd_buffer->cs);
+ 
+       for (unsigned i = 0; i < MAX_BIND_POINTS; i++)
+          vk_object_base_init(&device->vk, &cmd_buffer->descriptors[i].push_set.set.base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+@@ -7993,6 +7995,13 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
+ 
+    cmd_buffer->usage_flags = pBeginInfo->flags;
+ 
++   /* The room a stream starts with: a reset gave it back (radv_ps5_cs_reset). */
++   if (cmd_buffer->cs->b->max_dw == 0) {
++      device->ws->cs_grow(cmd_buffer->cs->b, 0);
++      if (cmd_buffer->cs->b->max_dw == 0)
++         return vk_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
+    radv_init_default_state(cmd_buffer);
+ 
+    if (cmd_buffer->qf == RADV_QUEUE_COMPUTE || device->vk.enabled_features.taskShader) {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 83eabf2..eeb9e74 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -106,6 +106,12 @@ radv_ps5_cs_grow(struct ac_cmdbuf *base, size_t min_size)
+       cs->base.cdw = 0;
+       return;
+    }
++   if (!cs->base.buf) {
++      /* Emptied by a reset. */
++      if (!radv_ps5_cs_alloc(cs, (uint32_t)MAX2((uint64_t)min_size + 16, (uint64_t)RADV_PS5_CS_INITIAL_DW)))
++         cs->status = VK_ERROR_OUT_OF_HOST_MEMORY;
++      return;
++   }
+    /* The current chunk is finished as it stands: every packet RADV writes
+     * checks for its space first, so none straddles two chunks. */
+    const struct radv_ps5_cs_chunk done = {
+@@ -161,6 +167,17 @@ radv_ps5_cs_finalize(struct ac_cmdbuf *base)
+ {
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    assert(cs->base.cdw <= cs->base.reserved_dw || cs->status != VK_SUCCESS);
++   /* A title keeps thousands of recorded command buffers, most with little in
++    * them, and a submission copies the words: give back the room left over.
++    * What is recorded after this grows the stream as usual. */
++   const uint32_t keep = MAX2(cs->base.cdw, 16);
++   if (cs->status == VK_SUCCESS && cs->base.buf && cs->base.max_dw > keep) {
++      uint32_t *const words = realloc(cs->base.buf, (size_t)keep * sizeof(uint32_t));
++      if (words) {
++         cs->base.buf = words;
++         cs->base.max_dw = keep;
++      }
++   }
+    return cs->status;
+ }
+ 
+@@ -169,6 +186,11 @@ radv_ps5_cs_reset(struct ac_cmdbuf *base)
+ {
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    radv_ps5_cs_free_chunks(cs);
++   /* A command buffer waiting in its pool needs no words: the first ones
++    * recorded take room again (radv_ps5_cs_grow). */
++   free(cs->base.buf);
++   cs->base.buf = NULL;
++   cs->base.max_dw = 0;
+    cs->base.cdw = 0;
+    cs->base.reserved_dw = 0;
+    cs->buf_starts_submission = false;
+-- 
+2.48.1.windows.1
+
