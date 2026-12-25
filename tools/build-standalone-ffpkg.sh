@@ -183,7 +183,7 @@ if [ ! -f "$runtime_stage/opus.dll" ]; then
   if [ ! -f "$cached_opus" ]; then
     echo "==> Building Windows opus.dll (libopus $OPUS_VERSION)"
     opus_tar="$work/opus-${OPUS_VERSION}.tar.gz"
-    download_checked "https://github.com/xiph/opus/releases/download/v${OPUS_VERSION}/opus-${OPUS_VERSION}.tar.gz" \
+    download_checked "https://downloads.xiph.org/releases/opus/opus-${OPUS_VERSION}.tar.gz" \
       "$opus_tar" "$OPUS_SHA256"
     opus_build="$work/opus-build"
     rm -rf "$opus_build"
