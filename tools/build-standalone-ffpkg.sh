@@ -16,6 +16,7 @@ content_version="01.000.016"
 work="$root/.work/standalone-ffpkg"
 wine_cache="$root/.work/wine-cache"
 radv_build=""
+dxvk_ps5=""
 llvm_bin=""
 jobs=$(nproc 2>/dev/null || echo 4)
 
@@ -29,6 +30,7 @@ while [ $# -gt 0 ]; do
     --work) work=$2; shift 2 ;;
     --wine-cache) wine_cache=$2; shift 2 ;;
     --radv-build) radv_build=$2; shift 2 ;;
+    --dxvk-ps5) dxvk_ps5=$2; shift 2 ;;
     --llvm-bin) llvm_bin=$2; shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -37,6 +39,7 @@ done
 
 [ -n "$ucl_runtime" ] && [ -d "$ucl_runtime" ] || { echo "--ucl-runtime directory is required" >&2; exit 2; }
 [ -n "$library_exe" ] && [ -f "$library_exe" ] || { echo "--library-exe file is required" >&2; exit 2; }
+[ -f "$dxvk_ps5/d3d11.dll" ] || { echo "--dxvk-ps5 directory is required (tools/build-dxvk-ps5.sh)" >&2; exit 2; }
 [ -n "$output" ] || { echo "--output path/to/PPSA83601.ffpkg is required" >&2; exit 2; }
 
 if [ -z "$llvm_bin" ]; then
@@ -57,6 +60,7 @@ mkdir -p "$work" "$wine_cache"
 work=$(cd "$work" && pwd)
 wine_cache=$(cd "$wine_cache" && pwd)
 ucl_runtime=$(cd "$ucl_runtime" && pwd)
+dxvk_ps5=$(cd "$dxvk_ps5" && pwd)
 library_exe=$(cd "$(dirname "$library_exe")" && pwd)/$(basename "$library_exe")
 
 download_checked() {
@@ -205,6 +209,9 @@ if [ ! -f "$runtime_stage/opus.dll" ]; then
   cp "$cached_opus_lic" "$runtime_stage/licenses/opus-BSD-3-Clause.txt"
 fi
 
+mkdir -p "$runtime_stage/licenses"
+cp "$dxvk_ps5/LICENSE" "$runtime_stage/licenses/dxvk-ps5-zlib.txt"
+
 # 6. Patched wineserver.prx + ntdll.prx + win32u.prx + report.json (cached in wine_cache)
 cached_wine="$wine_cache/wine-build"
 if [ ! -f "$cached_wine/prx/sce_module/wineserver.prx" ] || [ ! -f "$cached_wine/prx/sce_module/ntdll.prx" ] || [ ! -f "$cached_wine/prx/sce_module/win32u.prx" ] || [ ! -f "$cached_wine/report.json" ]; then
@@ -259,6 +266,7 @@ if [ ! -f "$cached_prefix/system.reg" ] || [ ! -f "$cached_prefix/dosdevices/.pw
   rm -rf "$cached_prefix"
   PYTHONPATH="$root" python3 -m standalone.native.build_prefix_seed \
     --release-zip "$pw_zip" \
+    --dxvk "$dxvk_ps5" \
     --output "$cached_prefix"
 fi
 
@@ -328,6 +336,8 @@ PYTHONPATH="$root" python3 -m standalone.stage "$data_seed" \
   --library-exe "$library_exe" \
   --ucl-runtime "$runtime_stage" \
   --prefix-seed "$cached_prefix"
+# also for a seed that came from the cache
+PYTHONPATH="$root" python3 -m standalone.native.prefix_check "$data_seed/prefix"
 
 # 12. Assemble and fsck_ufs-verify PPSA83601.ffpkg (and optional ProsperoStore PPSA83601.zip)
 rm -f "$output"

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from zipfile import ZipFile
 
+from standalone.native.prefix_check import DXVK_DLLS, check_first_install, is_wine_builtin
 from standalone.stage import verify_prefix_seed
 
 
@@ -60,10 +61,15 @@ def sanitize_symlinks(prefix: Path) -> None:
 
 
 def overlay_prospero_pe_modules(prefix: Path, release_zip: Path) -> None:
-    """Match prefix system32/syswow64 PE modules to prospero-win's bundled Wine 11.17 runtime."""
+    """Give system32/syswow64 every PE module of prospero-win's bundled Wine 11.17 runtime.
+
+    The host's Wine is older: modules that Wine added since (cryptbase.dll, ...) must be added, not
+    only replaced. Drivers and theme files belong in other folders and stay as the host made them.
+    """
     sys32 = prefix / "drive_c/windows/system32"
     syswow64 = prefix / "drive_c/windows/syswow64"
     sys32.mkdir(parents=True, exist_ok=True)
+    syswow64.mkdir(parents=True, exist_ok=True)
     with ZipFile(release_zip) as archive:
         wow_member = "PPSA99995/win/wine/lib/wine/x86_64-windows/wowprospero.dll"
         with archive.open(wow_member) as src, (sys32 / "wowprospero.dll").open("wb") as dst:
@@ -77,18 +83,31 @@ def overlay_prospero_pe_modules(prefix: Path, release_zip: Path) -> None:
                 arch, filename = parts[5], parts[6]
                 if arch == "x86_64-windows":
                     target = sys32 / filename
-                elif arch == "i386-windows" and syswow64.is_dir():
+                elif arch == "i386-windows":
                     target = syswow64 / filename
                 else:
                     continue
-                if target.exists():
-                    with archive.open(entry) as src, target.open("wb") as dst:
-                        shutil.copyfileobj(src, dst)
+                if target.suffix.lower() in (".sys", ".msstyles") and not target.exists():
+                    continue
+                with archive.open(entry) as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+
+def install_dxvk(prefix: Path, dxvk: Path) -> None:
+    """Put DXVK in system32 for 64-bit PC games, which find no OpenGL for Wine's own Direct3D.
+
+    The library itself keeps loading the DXVK beside it in C:\\UCL."""
+    for name in DXVK_DLLS:
+        data = (dxvk / name).read_bytes()
+        if data[:2] != b"MZ" or is_wine_builtin(data):
+            raise ValueError(f"Expected a DXVK build: {dxvk / name}")
+        (prefix / "drive_c/windows/system32" / name).write_bytes(data)
 
 
 def build_prefix_seed(
     release_zip: Path,
     output: Path,
+    dxvk: Path,
     *,
     wine_bin: str = "wine",
     wineserver_bin: str = "wineserver",
@@ -111,6 +130,9 @@ def build_prefix_seed(
     subprocess.run([wine_bin, "wineboot", "--init"], env=env, check=True)
     if shutil.which(wineserver_bin):
         subprocess.run([wineserver_bin, "-w"], env=env, check=True)
+    # Only wineboot registers the 32-bit classes; a host without 32-bit Wine silently skips them.
+    if not (destination / "drive_c/windows/syswow64/kernel32.dll").exists():
+        raise ValueError("The host's Wine made no 32-bit half: install wine32:i386")
 
     # Strip host-only state and symlinks that PS5 UFS2 / safe_tree rejects.
     dosdevices = destination / "dosdevices"
@@ -134,6 +156,7 @@ def build_prefix_seed(
     system_reg.write_bytes(rewrite_system_reg(system_reg.read_bytes()))
 
     overlay_prospero_pe_modules(destination, release_zip.resolve())
+    install_dxvk(destination, dxvk)
 
     # Remove any transient .wineserver socket dirs or lock files if created.
     for extra in (".wineserver", "drive_c/UCL"):
@@ -142,18 +165,20 @@ def build_prefix_seed(
             shutil.rmtree(path)
 
     verify_prefix_seed(destination)
+    check_first_install(destination)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-zip", type=Path, required=True, help="Verified prospero-win-v0.3.0.zip")
     parser.add_argument("--output", type=Path, required=True, help="Output clean prefix seed directory")
+    parser.add_argument("--dxvk", type=Path, required=True, help="Folder with the 64-bit DXVK DLLs for PC games")
     parser.add_argument("--wine", default="wine", help="Host wine binary used for wineboot --init")
     parser.add_argument("--wineserver", default="wineserver", help="Host wineserver binary")
     args = parser.parse_args()
     try:
         build_prefix_seed(
-            args.release_zip, args.output, wine_bin=args.wine, wineserver_bin=args.wineserver
+            args.release_zip, args.output, args.dxvk, wine_bin=args.wine, wineserver_bin=args.wineserver
         )
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"build_prefix_seed: {error}\n")
