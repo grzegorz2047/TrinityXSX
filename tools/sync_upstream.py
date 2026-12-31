@@ -10,7 +10,7 @@ Checks latest upstream commits/releases for:
 - microsoft/DirectXShaderCompiler (GitHub release zip + SHA-256)
 - ps5-payload-dev/sdk (GitHub release zip + SHA-256; opt-in for --apply)
 - wine-mono/wine-mono (GitHub release tar.xz + SHA-256)
-- xiph/opus (GitHub release tar.gz + SHA-256)
+- Opus (downloads.xiph.org release tar.gz + SHA-256)
 - dscharrer/innoextract (pinned commit)
 - mpereiraesaa/ps5-native-app-boilerplate (pinned commit; opt-in for --apply)
 - SvenGDK/UFS2Tool (pinned commit)
@@ -39,6 +39,8 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent.parent
 PINS_PATH = ROOT / "pins.env"
 PROSPERO_WIN_OVERLAY_DIR = ROOT / "standalone" / "prospero-win-overlay"
+# xiph.org publishes every Opus release here; GitHub's release list stopped at 1.5.2.
+OPUS_RELEASES_URL = "https://downloads.xiph.org/releases/opus/"
 
 ALL_TARGETS = (
     "ucl",
@@ -184,6 +186,17 @@ def github_api_json(url: str) -> dict:
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_text(url: str) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "TrinityXSX-upstream-sync"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    """Order dotted release numbers as numbers: 1.10 is newer than 1.9."""
+    return tuple(int(part) for part in version.split("."))
 
 
 def sha256_url(url: str) -> str:
@@ -685,17 +698,19 @@ def check_opus(pins: dict[str, str]) -> RepoResult:
     if not old:
         return RepoResult("opus", old, old, "up-to-date", "not pinned")
     try:
-        rel = github_api_json("https://api.github.com/repos/xiph/opus/releases/latest")
-        tag = rel["tag_name"]
-        new = tag.lstrip("v")
+        # Final releases only: names such as opus-1.6-rc1.tar.gz do not match.
+        listing = fetch_text(OPUS_RELEASES_URL)
+        versions = re.findall(r'href="opus-(\d+(?:\.\d+)+)\.tar\.gz"', listing)
+        if not versions:
+            return RepoResult("opus", old, old, "error", f"no opus-X.Y.Z.tar.gz in {OPUS_RELEASES_URL}")
+        new = max(versions, key=version_key)
+        if version_key(new) < version_key(old):
+            return RepoResult("opus", old, old, "up-to-date", f"pin is newer than the latest listed release {new}")
         if new == old:
             return RepoResult("opus", old, new, "up-to-date", "latest release")
-        expected_name = f"opus-{new}.tar.gz"
-        asset = next((a for a in rel.get("assets", []) if a["name"] == expected_name), None)
-        url = asset["browser_download_url"] if asset else f"https://github.com/xiph/opus/releases/download/{tag}/{expected_name}"
-        digest = sha256_url(url)
+        digest = sha256_url(f"{OPUS_RELEASES_URL}opus-{new}.tar.gz")
         return RepoResult(
-            "opus", old, new, "updated", f"release {tag}",
+            "opus", old, new, "updated", f"release {new}",
             extra_updates={"OPUS_VERSION": new, "OPUS_SHA256": digest},
         )
     except Exception as exc:
