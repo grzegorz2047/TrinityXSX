@@ -265,9 +265,23 @@ fi
 # 8. Bundled MIT lapy.elf one-shot helper for PPSA83601
 lapy_src="$work/PS5-Lapy-JB-Daemon"
 fetch_commit "$LAPY_REPO" "$LAPY_REV" "$lapy_src"
+# lapy.elf finds the kernel through the firmware table in the SDK's crt1.o. Link it with the crt of
+# LAPY_SDK_REV, in a copy of the SDK: everything else keeps using the PS5_SDK_TAG release.
+lapy_sdk_src="$work/lapy-sdk-src"
+lapy_sdk="$work/ps5-payload-sdk-lapy"
+fetch_commit "$LAPY_SDK_REPO" "$LAPY_SDK_REV" "$lapy_sdk_src"
+rm -rf "$lapy_sdk"
+cp -a "$sdk" "$lapy_sdk"
+echo "==> Building the SDK crt for lapy.elf (${LAPY_SDK_REV:0:12})"
+make -s -C "$lapy_sdk_src/crt" install DESTDIR="$lapy_sdk" \
+  CC="$llvm_bin/clang" AR="$llvm_bin/llvm-ar" LD="$llvm_bin/ld.lld"
+if cmp -s "$sdk/target/lib/crt1.o" "$lapy_sdk/target/lib/crt1.o"; then
+  echo "lapy.elf would still link the crt of ${PS5_SDK_TAG}" >&2
+  exit 1
+fi
 echo "==> Building lapy.elf for PPSA83601"
 python3 "$lapy_src/tools/build_owned_daemon.py" \
-  --sdk "$sdk" \
+  --sdk "$lapy_sdk" \
   --logging-client "$pw_src/native/ps5log" \
   --elf-helper \
   --title PPSA83601
