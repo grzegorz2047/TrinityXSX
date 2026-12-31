@@ -124,7 +124,7 @@ jobs:
         if: steps.out.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy bison flex gcc-mingw-w64-x86-64 mingw-w64-tools libx11-dev libxext-dev \
+          sudo apt-get install -qy bison flex gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 mingw-w64-tools libx11-dev libxext-dev \
             libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxrender-dev libxcomposite-dev \
             libfreetype-dev libvulkan-dev
           bash tools/build-host-wine.sh out/host-wine

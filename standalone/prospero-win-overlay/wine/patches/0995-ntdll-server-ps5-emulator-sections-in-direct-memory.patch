@@ -41,6 +41,17 @@ diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
          /* file mappings must always be accessible */
          mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
  
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1142,6 +1142,7 @@ SOURCES = \
+ 	wine/plugplay.idl \
+ 	wine/ps5_mutex_backend.h \
+ 	wine/ps5_mutex_word.h \
++	wine/ps5_section.h \
+ 	wine/ps5_sync_backend.h \
+ 	wine/ps5_sync_word.h \
+ 	wine/rbtree.h \
 diff --git a/include/wine/ps5_section.h b/include/wine/ps5_section.h
 new file mode 100644
 --- /dev/null
