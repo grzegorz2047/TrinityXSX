@@ -320,6 +320,17 @@ PYTHONPATH="$root" python3 -m standalone.native.build_runner \
   --wine-mono-version "$WINE_MONO_VERSION" \
   "${radv_args[@]}"
 
+# A core that needs a DLL which neither UCL nor the console's Wine has would not load there.
+for core in "$runtime_stage"/cores/*.dll; do
+  [ -e "$core" ] || continue
+  x86_64-w64-mingw32-objdump -p "$core" | sed -n 's/^\tDLL Name: //p' | tr 'A-Z' 'a-z' | sort -u |
+    while read -r dll; do
+      case $dll in api-ms-win-*) continue ;; esac # names of API sets, which ntdll maps to DLLs
+      [ -e "$runtime_stage/$dll" ] || [ -e "$runner_dir/win/wine/lib/wine/x86_64-windows/$dll" ] ||
+        { echo "$(basename "$core") needs $dll, which the package does not have" >&2; exit 1; }
+    done
+done
+
 # 11. Stage PPSA83601 data seed (prefix + profiles + UCL runtime + ucl-library.exe)
 data_seed="$work/PPSA83601-seed"
 rm -rf "$data_seed"
