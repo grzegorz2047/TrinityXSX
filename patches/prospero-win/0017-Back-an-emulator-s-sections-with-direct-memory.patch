@@ -131,7 +131,7 @@ diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
          for (size_t b = 0; b < bytes; b++) assert(((unsigned char *)at)[b] == 0);
          if (store_at_map) *(uint64_t *)((unsigned char *)at + 0x440) = 0x5ec0ad;
      }
-@@ -458,6 +461,92 @@ static void test_heap_defaults(void)
+@@ -458,6 +461,102 @@ static void test_heap_defaults(void)
      assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
  }
  
@@ -147,6 +147,13 @@ diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
 +    return fd;
 +}
 +
++/* Keeps a range that a view is to have from every other mapping, such as the
++ * sections' own tables. */
++static void hold(uint8_t *address, size_t bytes)
++{
++    assert(mmap(address, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == address);
++}
++
 +static void test_sections(void)
 +{
 +    enum { SPACE = 256, CHUNK = 0x100000 / PAGE, LAZY = 4096 };
@@ -159,6 +166,7 @@ diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
 +
 +    /* The first half is ntdll's reserved area, the rest nobody's. */
 +    outside = base + SPACE / 2 * PAGE;
++    hold(outside, SPACE / 2 * PAGE);
 +    assert(!sceKernelReserveVirtualRange((void **)&base, SPACE / 2 * PAGE, 0x90, PAGE));
 +    __wine_ps5_dmem_region(base, SPACE / 2 * PAGE);
 +    section_views = 1;
@@ -192,6 +200,7 @@ diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
 +    close(fd);
 +
 +    /* One that is committed later, larger than all direct memory there is. */
++    hold(outside, 4 * PAGE);
 +    assert(!sceKernelReserveVirtualRange((void **)&base, 9 * PAGE, 0x90, PAGE));
 +    fd = section_file(12, (size_t)LAZY * PAGE, 1, &header);
 +    assert(__wine_ps5_mmap(base, 100 * PAGE, PROT_NONE, MAP_SHARED | MAP_FIXED, fd, 0) == base);
@@ -210,6 +219,7 @@ diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
 +    close(fd);
 +
 +    /* Without the header it is shared memory, as ever. */
++    hold(outside, PAGE);
 +    fd = section_file(13, CHUNK * PAGE, 0, &plain);
 +    plain->magic = 0;
 +    munmap(plain, PAGE);
@@ -224,7 +234,7 @@ diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
  int main(void)
  {
      uint8_t *base, *outside, *view;
-@@ -621,9 +710,10 @@ int main(void)
+@@ -621,9 +720,10 @@ int main(void)
          refuse_large_alloc = 0;
          assert(!__wine_ps5_munmap(aligned, span) && used() == 0);
      }
@@ -281,8 +291,8 @@ diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
 +static void section_drop(void *context, void *table, size_t bytes, const volatile uint32_t *closed)
 +{
 +    (void)context;
-+    munmap(table, page_span(table, bytes));
-+    munmap((void *)((uintptr_t)closed & ~(uintptr_t)(PAGE - 1)), PAGE);
++    munmap(table, page_span(NULL, bytes));
++    munmap((char *)(uintptr_t)closed - offsetof(PwWineSectionHeader, closed), PAGE);
 +}
 +
 +static int section_of(int fd)
