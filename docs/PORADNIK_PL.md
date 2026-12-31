@@ -43,7 +43,7 @@ Prosta instrukcja krok po kroku: jak zainstalować **TrinityXSX (`PPSA83601`)**,
 
 ## 3. Jak i gdzie wgrać gry (wszystkie sposoby)
 
-TrinityXSX obsługuje **4 sposoby dodawania gier** — przez **pendrive / dysk USB (bez FTP)**, przez **FTP**, przez **wbudowany instalator GOG bezpośrednio na PS5** oraz przez **własne foldery** dodawane z pada.
+TrinityXSX obsługuje **5 sposobów dodawania gier** — przez **pendrive / dysk USB (bez FTP)**, przez **FTP**, przez **wbudowany instalator GOG bezpośrednio na PS5** przez **własne foldery** dodawane z pada oraz jako gry z **Xbox 360 / pierwszego Xboxa**.
 
 ### Sposób 1 — Rozpakowana gra Xbox Series X|S (`[XSX]`)
 1. Skopiuj rozpakowany folder gry (musi zawierać `MicrosoftGame.config` z `TargetDeviceFamily="Scarlett"` oraz wskazany `.exe`) do **osobnego podfolderu** w jednej z domyślnych lokalizacji:
@@ -82,6 +82,13 @@ Nie musisz trzymać gier w `xboxseries/` — możesz wskazać dowolny istniejąc
 2. Naciśnij **Kwadrat (□)** (*Dodaj folder*) -> przeglądarka katalogów (startuje w `/mnt`).
 3. **Krzyżyk (X)** wchodzi do folderu, **Kółko (O)** cofa poziom wyżej (do `/`), **Trójkąt (Δ)** dodaje bieżący folder do listy skanowania.
 4. Usunięcie folderu z listy (**Trójkąt** w *Foldery gier*) **nigdy nie kasuje plików gier z dysku**.
+
+### Sposób 5 — Gry z Xbox 360 i pierwszego Xboxa (`[X360]` / `[XBOX]`, eksperymentalne)
+1. Skopiuj własny obraz płyty (`.iso`), rozpakowaną grę (folder z `default.xex` lub `default.xbe`) albo pakiet z Xbox 360 do dowolnego z powyższych folderów. Plik `.iso` może leżeć bezpośrednio w folderze, obok gier Xbox Series i Xbox One.
+2. Wciśnij **Trójkąt (Δ)**, aby odświeżyć listę. Biblioteka ma filtr dla tych gier.
+3. Zapisy, ustawienia i logi są w `/data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/UCL/X360-<title ID>/` albo `XBOX-<title ID>/`.
+
+Te gry uruchamiają rdzenie emulatorów (Xenia Canary i hakuX). Żadna gra sklepowa nie została jeszcze sprawdzona na PS5: możliwe są awarie, błędy obrazu i niska wydajność. Do zgłoszenia dołącz `logs/ucl.log`, a dla Xbox 360 także `logs/xenia.log`.
 
 ### Jak kopiować pliki na PS5 (USB vs FTP)
 - **Pendrive / dysk USB (exFAT):** najszybsze przy dużych grach i bez konfiguracji sieci — podłącz do PS5 (pojawi się jako `/mnt/usb0` lub `/mnt/usb1`) i odpalaj gry prosto z USB albo instaluj z niego instalatory GOG na `/mnt/ext1`.

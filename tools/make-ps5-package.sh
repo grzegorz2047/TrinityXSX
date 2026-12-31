@@ -29,6 +29,20 @@ cp "$rel/ucl.exe" "$vk/d3d12/d3d12.dll" "$vk/d3d12core/d3d12core.dll" "$dxvk/dxg
 cp -r "$ucl/tests/data/testgame/." "$dir/testtitle/"
 cp "$rel/ucl_testtitle.exe" "$rel/testgame_mw.dll" "$dir/testtitle/"
 
+# UCL's emulator cores with their licences (.github/workflows/cores.yml, or UCL's cores/*/build.py
+# with --out cores). UCL runs without them, so only CI insists.
+cores=$root/cores
+if [ -f "$cores/ucl_x360.dll" ] && [ -f "$cores/ucl_xbox.dll" ]; then
+  mkdir -p "$dir/cores"
+  cp "$cores/ucl_x360.dll" "$cores/ucl_xbox.dll" "$dir/cores/"
+  cp "$cores/ucl_x360.LICENSE.txt" "$dir/licenses/"
+  cp -r "$cores/ucl_xbox.licenses" "$dir/licenses/ucl_xbox"
+elif [ -n "${CI:-}" ]; then
+  echo "missing $cores/ucl_x360.dll or ucl_xbox.dll" >&2; exit 1
+else
+  echo "no emulator cores in $cores: the package will not run Xbox 360 and original Xbox titles" >&2
+fi
+
 cp "$ucl/LICENSE" "$dir/licenses/UCL-GPL-3.0.txt"
 cp "$root/vkd3d-proton/LICENSE" "$dir/licenses/vkd3d-proton-LGPL-2.1.txt"
 cp "$root/vkd3d-proton/COPYING" "$dir/licenses/vkd3d-proton-COPYING.txt"
@@ -88,6 +102,7 @@ cat > "$dir/VERSION.txt" <<EOF
 UCL test package for prospero-win
 UCL          $(rev "$ucl" "$UCL_REV") (release build)
 vkd3d-proton $(rev "$root/vkd3d-proton" "$VKD3D_REV"), dxil-spirv $(rev "$root/vkd3d-proton/subprojects/dxil-spirv" "$DXIL_SPIRV_REV") (meson release, b_ndebug=true)
+Cores        $([ -d "$dir/cores" ] && echo "ucl_x360.dll (Xenia Canary), ucl_xbox.dll (hakuX) of the same UCL" || echo none)
 DXVK         $DXVK_VERSION dxgi.dll + d3d11.dll (upstream release)
 DXC          $DXC_TAG dxcompiler.dll + dxil.dll (official GitHub release)
 EOF

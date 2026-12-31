@@ -27,6 +27,8 @@ RUNTIME_DLLS = (
     "dxcompiler.dll", "dxil.dll", "opus.dll",
 )
 RUNTIME_FILES = ("ucl.exe", *RUNTIME_DLLS)
+# UCL's emulator cores, for titles of the Xbox 360 and the first Xbox. UCL runs without them.
+CORE_DLLS = ("cores/ucl_x360.dll", "cores/ucl_xbox.dll")
 USER_DATA = Path("drive_c/users/prospero/AppData/Local/UCL")
 
 
@@ -242,18 +244,23 @@ def stage(
         inno_dll = runtime / "trinity_innoextract.dll"
         if inno_dll.is_file():
             shutil.copy2(inno_dll, ucl / "trinity_innoextract.dll")
+        for name in CORE_DLLS:
+            if (runtime / name).is_file():
+                (ucl / name).parent.mkdir(exist_ok=True)
+                shutil.copy2(runtime / name, ucl / name)
         if library_exe is not None:
             (ucl / LIBRARY_EXE).write_bytes(library_code)
         hashes = {}
-        for binary in sorted(ucl.iterdir()):
-            with binary.open("rb") as stream:
-                hashes[binary.name] = file_digest(stream, "sha256").hexdigest()
+        for binary in sorted(ucl.rglob("*")):
+            if binary.is_file():
+                with binary.open("rb") as stream:
+                    hashes[binary.relative_to(ucl).as_posix()] = file_digest(stream, "sha256").hexdigest()
         stamp = sha256()
         for name in sorted(hashes):
             stamp.update(f"{name}:{hashes[name]}\n".encode("ascii"))
         (ucl / "runtime-stamp.txt").write_text(f"{stamp.hexdigest()}\n", encoding="ascii", newline="\n")
         shutil.copytree(runtime / "licenses", ucl / "licenses")
-        # after the runtime-stamp hashes above, which read every entry of UCL as a file
+        # after the runtime-stamp hashes above, which are of programs only
         cache = vkd3d_cache_folder(profile)
         if cache is not None:
             (ucl / "cache" / cache).mkdir(parents=True)

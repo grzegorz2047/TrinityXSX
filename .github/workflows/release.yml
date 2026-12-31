@@ -79,10 +79,11 @@ jobs:
                "tests/test_pw_launcher_render.c src/pw_launcher_render.c" \
                "tests/test_pw_toast.c src/pw_toast.c" \
                "tests/test_pw_wine_dmem.c wine/ps5/pw_wine_dmem.c" \
+               "tests/test_pw_wine_sections.c wine/ps5/pw_wine_sections.c" \
                "tests/test_pw_page_tables.c"; do
              cc -std=c11 -O1 -Wall -Wextra -Werror $t -o test && ./test; done
            cc -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -DPW_WINE_HEAP_SLOTS=16 \
-             tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_heap.c -o test && ./test)
+             tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_sections.c wine/ps5/pw_wine_heap.c -o test && ./test)
           rm -rf "$tmp"
 
       - name: Verify patches/ps5-mesa apply cleanly to pinned PS5_Mesa
@@ -210,6 +211,11 @@ jobs:
           name: ucl-release
           path: out/
           if-no-files-found: error
+
+  cores:
+    name: Emulator cores
+    needs: [prepare]
+    uses: ./.github/workflows/cores.yml
 
   vkd3d-proton:
     name: Build vkd3d-proton (MSYS2 UCRT64)
@@ -359,7 +365,7 @@ jobs:
 
   standalone-ffpkg:
     name: Build standalone PPSA83601.ffpkg
-    needs: [prepare, ucl, vkd3d-proton, innoextract, radv-ps5]
+    needs: [prepare, ucl, cores, vkd3d-proton, innoextract, radv-ps5]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -392,10 +398,20 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .work/wine-cache
-          key: wine-cache-v5-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/0001-*', 'patches/prospero-win/0002-*', 'patches/prospero-win/0008-*', 'patches/prospero-win/0016-*', 'standalone/native/build_prefix_seed.py') }}
+          key: wine-cache-v5-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/0001-*', 'patches/prospero-win/0002-*', 'patches/prospero-win/0008-*', 'patches/prospero-win/0016-*', 'patches/prospero-win/0017-*', 'standalone/native/build_prefix_seed.py') }}
 
       - name: Fetch DXVK and DXC
         run: tools/fetch-deps.sh
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: core-xbox
+          path: cores
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: core-x360
+          path: cores
 
       - uses: actions/download-artifact@v8
         with:
@@ -448,7 +464,7 @@ jobs:
 
   package:
     name: Assemble release files & SHA256SUMS.txt
-    needs: [prepare, ucl, vkd3d-proton, innoextract, standalone-ffpkg, netinput-sender]
+    needs: [prepare, ucl, cores, vkd3d-proton, innoextract, standalone-ffpkg, netinput-sender]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
@@ -470,6 +486,16 @@ jobs:
 
       - name: Fetch DXVK and DXC
         run: tools/fetch-deps.sh
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: core-xbox
+          path: cores
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: core-x360
+          path: cores
 
       - uses: actions/download-artifact@v8
         with:
