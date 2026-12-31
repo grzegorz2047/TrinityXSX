@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 from tools.rebase_patches import (
     PatchTarget,
@@ -17,6 +18,7 @@ from tools.rebase_patches import (
     verify_target,
 )
 from tools.sync_upstream import (
+    check_opus,
     git_env,
     init_clean_git_repo,
     read_pins,
@@ -45,6 +47,42 @@ def _commit_file(repo: Path, rel: str, content: str, message: str) -> str:
     _git(repo, "add", rel)
     _git(repo, "commit", "-q", "-m", message)
     return _git(repo, "rev-parse", "HEAD")
+
+
+def _opus_listing(*names: str) -> str:
+    return "\n".join(f'<td><a href="{name}">{name}</a></td>' for name in names)
+
+
+class OpusCheckTests(unittest.TestCase):
+    def _check(self, pinned: str, *names: str):
+        with (
+            mock.patch("tools.sync_upstream.fetch_text", return_value=_opus_listing(*names)),
+            mock.patch("tools.sync_upstream.sha256_url", return_value="ab" * 32) as sha,
+        ):
+            return check_opus({"OPUS_VERSION": pinned}), sha
+
+    def test_newer_release_is_an_update(self) -> None:
+        result, sha = self._check(
+            "1.6.1", "opus-1.6.1.tar.gz", "opus-1.10.tar.gz", "opus-1.9.tar.gz", "opus-1.11-rc1.tar.gz",
+            "libopusenc-2.0.tar.gz", "opusfile-3.0.tar.gz",
+        )
+        self.assertEqual(result.status, "updated")
+        self.assertEqual(result.extra_updates, {"OPUS_VERSION": "1.10", "OPUS_SHA256": "ab" * 32})
+        sha.assert_called_once_with("https://downloads.xiph.org/releases/opus/opus-1.10.tar.gz")
+
+    def test_pin_is_never_moved_back(self) -> None:
+        result, sha = self._check("1.6.1", "opus-1.5.2.tar.gz")
+        self.assertEqual((result.status, result.new_rev), ("up-to-date", "1.6.1"))
+        self.assertEqual(result.extra_updates, {})
+        sha.assert_not_called()
+
+    def test_same_release_is_up_to_date(self) -> None:
+        result, _ = self._check("1.6.1", "opus-1.5.2.tar.gz", "opus-1.6.1.tar.gz")
+        self.assertEqual((result.status, result.extra_updates), ("up-to-date", {}))
+
+    def test_empty_listing_is_an_error(self) -> None:
+        result, _ = self._check("1.6.1", "opusfile-0.12.tar.gz")
+        self.assertEqual((result.status, result.new_rev), ("error", "1.6.1"))
 
 
 class SyncAndRebaseTests(unittest.TestCase):
