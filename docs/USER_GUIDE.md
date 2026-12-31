@@ -42,7 +42,7 @@ Step-by-step instructions to install **TrinityXSX (`PPSA83601`)**, add your own 
 
 ## 3. Adding Your Games (All Installation Methods)
 
-TrinityXSX supports **4 ways to add games** — via **USB drive (no FTP needed)**, via **FTP**, via the **built-in on-PS5 GOG installer**, or by adding **custom folders** straight from the DualSense.
+TrinityXSX supports **5 ways to add games** — via **USB drive (no FTP needed)**, via **FTP**, via the **built-in on-PS5 GOG installer**, by adding **custom folders** straight from the DualSense, or as **Xbox 360 / original Xbox** titles.
 
 ### Method 1 — Unpacked Xbox Series X|S Game (`[XSX]`)
 1. Copy each unpacked game folder (containing `MicrosoftGame.config` with `TargetDeviceFamily="Scarlett"` and its `.exe`) into its **own subfolder** inside any default scan folder:
@@ -80,6 +80,13 @@ You do not have to keep games inside `xboxseries/` — you can add any existing 
 1. Press **Square (□)** in the library -> **Game folders**.
 2. Press **Square (□)** (*Add folder*) to browse `/mnt`, `/data`, `/mnt/usb0`, `/mnt/ext1`, etc.
 3. **Cross (X)** enters a subfolder, **Circle (O)** goes up, **Triangle (Δ)** adds the current folder. Removing a folder from the list **never deletes game files**.
+
+### Method 5 — Xbox 360 and Original Xbox Titles (`[X360]` / `[XBOX]`, experimental)
+1. Copy your own disc image (`.iso`), unpacked title (folder with `default.xex` or `default.xbe`) or Xbox 360 content package into any of the folders above. An `.iso` can lie directly in the folder, next to the Xbox Series and Xbox One titles.
+2. Press **Triangle (Δ)** to rescan. The library has a filter for these titles.
+3. Saves, settings and logs are in `/data/homebrew/PPSA83601/prefix/drive_c/users/prospero/AppData/Local/UCL/X360-<title ID>/` or `XBOX-<title ID>/`.
+
+These titles run in emulator cores (Xenia Canary and hakuX). No retail title has been verified on a PS5 yet: expect crashes, wrong pictures and low speed, and send both `logs/ucl.log` and, for the Xbox 360, `logs/xenia.log` with a report.
 
 ### Transferring Files to PS5 (USB vs FTP)
 - **USB drive (exFAT):** fastest for large games with zero network setup — plug into PS5 (`/mnt/usb0` or `/mnt/usb1`) to play directly from USB or unpack GOG installers from USB onto `/mnt/ext1`.

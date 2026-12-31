@@ -13,7 +13,8 @@ python -m unittest standalone.test_standalone -v
 The catalog scans immediate child directories, reports rejected entries and gives
 relative paths to available cover and splash images. The stage command selects the
 tested Minecraft Preview 1.18.3064.0 preset, writes one profile and `profiles.lst`,
-and copies the UCL runtime into the console prefix layout. It leaves an empty game
+and copies the UCL runtime, with the emulator cores in `cores/` when it has them, into the
+console prefix layout. It leaves an empty game
 directory for the local copy. `TRINITYXSX-BUILD.json` records what the stage contains
 and the SHA-256 of each UCL runtime binary. Output must be a new directory.
 

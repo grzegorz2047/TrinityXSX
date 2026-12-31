@@ -20,6 +20,8 @@ on:
       - tools/build-standalone-ffpkg.sh
       - tools/build-radv-ps5.sh
       - tools/build-innoextract.sh
+      - tools/build-host-wine.sh
+      - tools/test-cores.sh
       - tools/innoextract/**
       - tools/netinput-sender/**
       - tools/sync_upstream.py
@@ -37,6 +39,7 @@ on:
       - docs/COMPATIBILITY.md
       - docs/release-notes/**
       - .github/workflows/ci.yml
+      - .github/workflows/cores.yml
       - .github/workflows/release.yml
   pull_request:
     paths:
@@ -52,6 +55,8 @@ on:
       - tools/build-standalone-ffpkg.sh
       - tools/build-radv-ps5.sh
       - tools/build-innoextract.sh
+      - tools/build-host-wine.sh
+      - tools/test-cores.sh
       - tools/innoextract/**
       - tools/netinput-sender/**
       - tools/sync_upstream.py
@@ -69,6 +74,7 @@ on:
       - docs/COMPATIBILITY.md
       - docs/release-notes/**
       - .github/workflows/ci.yml
+      - .github/workflows/cores.yml
       - .github/workflows/release.yml
   workflow_dispatch:
     inputs:
@@ -128,6 +134,9 @@ jobs:
           bash -n tools/build-radv-ps5.sh
           bash -n tools/setup-sources.sh
           bash -n tools/apply-prospero-win.sh
+          bash -n tools/make-ps5-package.sh
+          bash -n tools/build-host-wine.sh
+          bash -n tools/test-cores.sh
 
       # library/ is TrinityXSX's own code, formatted with library/rustfmt.toml. UCL's own tree is
       # not rustfmt-clean (see its CONTRIBUTING.md), so only library/ is checked.
@@ -162,10 +171,11 @@ jobs:
                "tests/test_pw_launcher_render.c src/pw_launcher_render.c" \
                "tests/test_pw_toast.c src/pw_toast.c" \
                "tests/test_pw_wine_dmem.c wine/ps5/pw_wine_dmem.c" \
+               "tests/test_pw_wine_sections.c wine/ps5/pw_wine_sections.c" \
                "tests/test_pw_page_tables.c"; do
              cc -std=c11 -O1 -Wall -Wextra -Werror $t -o test && ./test; done
            cc -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -DPW_WINE_HEAP_SLOTS=16 \
-             tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_heap.c -o test && ./test)
+             tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_sections.c wine/ps5/pw_wine_heap.c -o test && ./test)
           rm -rf "$tmp"
 
       - name: Verify patches/ps5-mesa apply cleanly to pinned PS5_Mesa
@@ -304,6 +314,51 @@ jobs:
           path: out/
           if-no-files-found: error
 
+  cores:
+    name: Emulator cores
+    uses: ./.github/workflows/cores.yml
+    with:
+      host_wine: true
+
+  # The cores as the console runs them, but for its kernel and its GPU: UCL and its test titles in
+  # the PS5's Wine, with pages of 16 KiB.
+  cores-test:
+    name: Emulator cores in the PS5's Wine
+    needs: [ucl, cores]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch UCL (the test titles)
+        run: tools/setup-sources.sh --only ucl
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: core-*
+          path: cores
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ucl-release
+          path: ucl-release
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: host-wine
+          path: host-wine
+
+      - name: Wine, an X display, Vulkan on the CPU, assemblers
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends xvfb zstd mesa-vulkan-drivers libvulkan1 \
+            libx11-6 libxext6 libxrandr2 libxcursor1 libxi6 libxfixes3 libxrender1 libxcomposite1 \
+            libfreetype6 binutils binutils-powerpc-linux-gnu
+          tar -C host-wine -xaf host-wine/host-wine.tar.zst
+
+      - name: Run the test titles
+        run: xvfb-run -a -s '-screen 0 1280x1024x24' tools/test-cores.sh host-wine/usr/bin/wine ucl-release/ucl/target/release/ucl.exe cores
+
   vkd3d-proton:
     name: vkd3d-proton (MSYS2 UCRT64)
     runs-on: windows-2025
@@ -440,7 +495,7 @@ jobs:
 
   package:
     name: PS5 package (prospero-win & ucl-library)
-    needs: [ucl, vkd3d-proton, innoextract, standalone]
+    needs: [ucl, cores, vkd3d-proton, innoextract, standalone]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -455,6 +510,16 @@ jobs:
 
       - name: DXVK and DXC (checksums verified)
         run: tools/fetch-deps.sh
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: core-xbox
+          path: cores
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: core-x360
+          path: cores
 
       - uses: actions/download-artifact@v8
         with:
@@ -493,7 +558,7 @@ jobs:
   standalone-ffpkg:
     name: Standalone PPSA83601.ffpkg (optional / dispatch)
     if: github.event_name == 'workflow_dispatch' && inputs.build_ffpkg == true
-    needs: [ucl, vkd3d-proton, innoextract, standalone, radv-ps5]
+    needs: [ucl, cores, vkd3d-proton, innoextract, standalone, radv-ps5]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -522,10 +587,20 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .work/wine-cache
-          key: wine-cache-v5-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/0001-*', 'patches/prospero-win/0002-*', 'patches/prospero-win/0008-*', 'patches/prospero-win/0016-*', 'standalone/native/build_prefix_seed.py') }}
+          key: wine-cache-v5-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/0001-*', 'patches/prospero-win/0002-*', 'patches/prospero-win/0008-*', 'patches/prospero-win/0016-*', 'patches/prospero-win/0017-*', 'standalone/native/build_prefix_seed.py') }}
 
       - name: Fetch DXVK and DXC
         run: tools/fetch-deps.sh
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: core-xbox
+          path: cores
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: core-x360
+          path: cores
 
       - uses: actions/download-artifact@v8
         with:

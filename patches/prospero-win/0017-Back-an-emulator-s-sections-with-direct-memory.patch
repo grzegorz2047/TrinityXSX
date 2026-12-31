@@ -1,0 +1,441 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 06:00:00 +0100
+Subject: [PATCH] Back an emulator's sections with direct memory
+
+UCL's cores for the Xbox 360 and the first Xbox keep the console's memory in
+one named section that they map at several addresses: 192 MiB for the first
+Xbox, 512 MiB and more for the Xbox 360. Sections are shared memory objects
+here, which count against a title's 440 MiB of flexible memory, so the one
+could barely run and the other not at all.
+
+A view of such a section now shows direct memory. Only sections with the
+names in pw_wine_section_abi.h are affected; if a step is refused, the
+section is what it was. A reserved section takes memory as it is committed.
+
+The new files (pw_wine_sections.c, its header and test, Wine patch 0995) are
+in standalone/prospero-win-overlay. This patch calls them from the console
+glue and adds them to the build, the tests, the allowlist and the manual.
+---
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -46,7 +46,8 @@ $(eval $(call test_rule,test_pw_profile_catalog,tests/test_pw_profile_catalog.c
+ $(eval $(call test_rule,test_pw_present,tests/test_pw_present.c src/pw_present.c,))
+ $(eval $(call test_rule,test_pw_wine_heap,tests/test_pw_wine_heap.c wine/ps5/pw_wine_heap.c,-pthread))
+ $(eval $(call test_rule,test_pw_wine_dmem,tests/test_pw_wine_dmem.c wine/ps5/pw_wine_dmem.c,))
+-$(eval $(call test_rule,test_pw_wine_dmem_ps5,tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_heap.c,-std=gnu11 -pthread -DPW_WINE_HEAP_SLOTS=16))
++$(eval $(call test_rule,test_pw_wine_sections,tests/test_pw_wine_sections.c wine/ps5/pw_wine_sections.c,))
++$(eval $(call test_rule,test_pw_wine_dmem_ps5,tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_sections.c wine/ps5/pw_wine_heap.c,-std=gnu11 -pthread -DPW_WINE_HEAP_SLOTS=16))
+ $(eval $(call test_rule,test_pw_wine_prx,tests/test_pw_wine_prx.c wine/ps5/pw_wine_prx.c,-I.))
+ $(eval $(call test_rule,test_pw_wine_threads,tests/test_pw_wine_threads.c wine/ps5/pw_wine_threads.c,-pthread))
+ $(eval $(call test_rule,test_pw_wine_sink,tests/test_pw_wine_sink.c wine/ps5/pw_wine_sink.c,-pthread))
+@@ -151,7 +152,7 @@ $(eval $(call test_rule,test_pw_qpc_clock,tests/test_pw_qpc_clock.c,))
+ $(eval $(call test_rule,test_pw_key_shared,tests/test_pw_key_shared.c,))
+ 
+ TESTS := test_pw_qpc_clock test_pw_key_shared test_pw_diagnostics test_pw_x86_hostexec test_pw_app_profile test_pw_profile_catalog test_pw_present \
+-	test_pw_wine_heap test_pw_wine_dmem test_pw_wine_dmem_ps5 test_pw_wine_prx test_pw_wine_start test_pw_wine_launch test_pw_script_input test_pw_game_profile test_pw_prefix_temp test_pw_tsc_calibrate test_pw_wine_prefix_cpu test_vk_command_stream test_vk_spsc test_vk_replay test_vk_wire test_vk_codec \
++	test_pw_wine_heap test_pw_wine_dmem test_pw_wine_dmem_ps5 test_pw_wine_sections test_pw_wine_prx test_pw_wine_start test_pw_wine_launch test_pw_script_input test_pw_game_profile test_pw_prefix_temp test_pw_tsc_calibrate test_pw_wine_prefix_cpu test_vk_command_stream test_vk_spsc test_vk_replay test_vk_wire test_vk_codec \
+ 	test_pw_wine_library test_pw_wine_display test_pw_hid test_pw_hid_ps5 test_pw_netinput test_pw_netinput_ps5 test_pw_webinput test_pw_spinner test_pw_wine_dl test_pw_wine_sink \
+ 	test_pw_wine_threads test_pw_wine_compat test_pw_wine_cwd test_pw_wine_cwd_listing test_pw_ws2_32_libc test_pw_launcher_render test_pw_pad test_pw_game_menu test_pw_toast test_pw_osk test_pw_osk_ps5 \
+ 	test_pw_guest_fp test_pw_vm test_pw_x86_block test_pw_x86_flat test_pw_x86_cache test_pw_x86_code_pages test_pw_wow_smc_pages test_pw_wow_thread_budget test_pw_wow_tsc_clock test_pw_wow_call_top \
+diff --git a/PUBLICATION_ALLOWLIST.txt b/PUBLICATION_ALLOWLIST.txt
+--- a/PUBLICATION_ALLOWLIST.txt
++++ b/PUBLICATION_ALLOWLIST.txt
+@@ -197,6 +197,10 @@ wine/ps5/pw_wine_heap.h
+ tests/test_pw_wine_dmem.c
+ wine/ps5/pw_wine_dmem.c
+ wine/ps5/pw_wine_dmem.h
++tests/test_pw_wine_sections.c
++wine/ps5/pw_wine_section_abi.h
++wine/ps5/pw_wine_sections.c
++wine/ps5/pw_wine_sections.h
+ tests/test_pw_wine_dmem_ps5.c
+ wine/ps5/pw_wine_dmem_ps5.c
+ wine/patches/0101-server-realpath-into-server-memory.patch
+@@ -532,6 +536,7 @@ wine/ps5/input/pw_key_shared.h
+ wine/ps5/menu/pw_title_menu.h
+ wine/ps5/menu/pw_title_toast.h
+ wine/patches/0992-win32u-ps5-vulkan-toast-overlay.patch
++wine/patches/0995-ntdll-server-ps5-emulator-sections-in-direct-memory.patch
+ tests/lab/pw_qpc_bridge.c
+ tests/lab/pw_key_bridge.c
+ tools/test_wine_qpc_bridge.py
+diff --git a/docs/WINE_PS5_BUILD.md b/docs/WINE_PS5_BUILD.md
+--- a/docs/WINE_PS5_BUILD.md
++++ b/docs/WINE_PS5_BUILD.md
+@@ -240,6 +240,19 @@ area, where the guest saw its base truncated to 32 bits. The host tests run the
+ for physical memory, reservations that refuse to overlap, execute refused at
+ map time) with 20,000 random operations checked page by page.
+ 
++An anonymous section is a shared memory object (0730), so it takes flexible
++memory. Patch 0995 leaves that so but for the sections an emulator keeps its
++guest memory in, which their names tell (`wine/ps5/pw_wine_section_abi.h`,
++the same file as the patch's `include/wine/ps5_section.h`): wineserver adds a
++page with a header behind the object's end, and `__wine_ps5_mmap` maps direct
++memory for a view of such an object (`wine/ps5/pw_wine_sections.c`), at
++several addresses if there are several views. A section created with
++`SEC_RESERVE` takes memory, in chunks of 1 MiB, when a view commits a page,
++which all views then have. The memory is given back when the section is closed
++and has no view. The log has a line for each such section.
++`tests/test_pw_wine_sections.c` runs the policy against a model of the
++kernel, and `tests/test_pw_wine_dmem_ps5.c` the calls ntdll makes.
++
+ Patch 0603 reports the title's direct-memory pool to Windows memory queries
+ instead of the BSD sysctls, which can return zero inside the title sandbox.
+ `virtual_get_system_info` uses the pool for physical pages;
+diff --git a/tests/test_build_wine_ps5.py b/tests/test_build_wine_ps5.py
+--- a/tests/test_build_wine_ps5.py
++++ b/tests/test_build_wine_ps5.py
+@@ -132,6 +132,10 @@ def main() -> int:
+     listed = result.stdout.split()
+     assert listed == sorted(p.name for p in (ROOT / "wine/patches").glob("*.patch"))
+     assert listed and all(100 <= int(name[:4]) <= 999 for name in listed)
++    # wineserver and ntdll's half in wine/ps5 have the same header.
++    patch = next((ROOT / "wine/patches").glob("0995-*.patch")).read_text(encoding="latin-1")
++    header = (ROOT / "wine/ps5/pw_wine_section_abi.h").read_text()
++    assert "".join("+" + line for line in header.splitlines(keepends=True)) in patch
+     assert check(["0900-clock.patch", "0901-input.patch", "0999-boundary.patch"]).returncode == 0
+     # Numeric order across owners' ranges.
+     result = check(["0500-core-b.patch", "0100-services-a.patch", "0101-services-c.patch"])
+diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
+--- a/tests/test_pw_wine_dmem_ps5.c
++++ b/tests/test_pw_wine_dmem_ps5.c
+@@ -11,6 +11,7 @@
+ #define _GNU_SOURCE
+ #include "../wine/ps5/pw_wine_dmem.h"
+ #include "../wine/ps5/pw_wine_heap.h"
++#include "../wine/ps5/pw_wine_section_abi.h"
+ #include <assert.h>
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -25,10 +26,12 @@ void __wine_ps5_dmem_region(void *base, size_t size);
+ void *__wine_ps5_mmap(void *address, size_t bytes, int protection, int flags, int fd, off_t offset);
+ int __wine_ps5_munmap(void *address, size_t bytes);
+ int __wine_ps5_mprotect(void *address, size_t bytes, int protection);
++int __wine_ps5_section_view(void *address, int protection);
+ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count);
+ void __wine_ps5_memory_budget(unsigned long long *total, unsigned long long *available);
+ 
+ enum { PAGE = 0x4000, LARGE_PAGE = 0x200000, PHYS_PAGES = 1024, COUNTERS = 10 };
++static int section_views;                 /* the pages mapped can be in use already */
+ static int store_at_map;                  /* another thread uses a range as soon as it is mapped */
+ static size_t largest_hole = (size_t)-1; /* what a mapping the kernel places can have at most */
+ static int refuse_read_only, read_only_maps, refuse_large_read_only;
+@@ -150,7 +153,7 @@ int sceKernelMapDirectMemory(void **address, size_t bytes, int protection, int f
+               MAP_SHARED | (flags ? MAP_FIXED : 0), phys_fd, offset);
+     if (at == MAP_FAILED) return (int)0x8002000c;
+     /* A range at its final address is the title's at once: it is zero. */
+-    if (flags) {
++    if (flags && !section_views) {
+         for (size_t b = 0; b < bytes; b++) assert(((unsigned char *)at)[b] == 0);
+         if (store_at_map) *(uint64_t *)((unsigned char *)at + 0x440) = 0x5ec0ad;
+     }
+@@ -458,6 +461,102 @@ static void test_heap_defaults(void)
+     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+ }
+ 
++/* What wineserver makes for a section that asks for direct memory. */
++static int section_file(uint64_t id, size_t bytes, uint32_t lazy, PwWineSectionHeader **header)
++{
++    int fd = memfd_create("section", 0);
++
++    assert(fd >= 0 && !ftruncate(fd, (off_t)bytes + PAGE));
++    *header = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bytes);
++    assert(*header != MAP_FAILED);
++    **header = (PwWineSectionHeader){ PW_WINE_SECTION_MAGIC, id, bytes, lazy, 0 };
++    return fd;
++}
++
++/* Keeps a range that a view is to have from every other mapping, such as the
++ * sections' own tables. */
++static void hold(uint8_t *address, size_t bytes)
++{
++    assert(mmap(address, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == address);
++}
++
++static void test_sections(void)
++{
++    enum { SPACE = 256, CHUNK = 0x100000 / PAGE, LAZY = 4096 };
++    PwWineSectionHeader *header, *plain;
++    /* (volatile: two addresses can be the same memory) */
++    uint8_t *volatile base = space_for(SPACE), *volatile outside;
++    const unsigned before = used();
++    char bytes[4];
++    int fd;
++
++    /* The first half is ntdll's reserved area, the rest nobody's. */
++    outside = base + SPACE / 2 * PAGE;
++    hold(outside, SPACE / 2 * PAGE);
++    assert(!sceKernelReserveVirtualRange((void **)&base, SPACE / 2 * PAGE, 0x90, PAGE));
++    __wine_ps5_dmem_region(base, SPACE / 2 * PAGE);
++    section_views = 1;
++
++    /* Two views of a committed section, inside and outside, one memory. */
++    fd = section_file(11, 2 * CHUNK * PAGE, 0, &header);
++    assert(__wine_ps5_mmap(base, 8 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == base);
++    assert(used() == before + CHUNK);
++    assert(__wine_ps5_mmap(outside, 4 * PAGE, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 2 * PAGE) == outside);
++    assert(!__wine_ps5_section_view(base, PROT_READ | PROT_WRITE));
++    base[2 * PAGE + 5] = 0x55;
++    assert(outside[5] == 0x55 && base[0] == 0);
++    /* The shared memory object itself is not touched. */
++    assert(pread(fd, bytes, 4, 2 * PAGE + 4) == 4 && !bytes[1]);
++    assert(!__wine_ps5_mprotect(base + 2 * PAGE, PAGE, PROT_NONE) && outside[5] == 0x55);
++    assert(!__wine_ps5_mprotect(base + 2 * PAGE, PAGE, PROT_READ | PROT_WRITE) && base[2 * PAGE + 5] == 0x55);
++    /* An mprotect across the end of a view does both sides. */
++    assert(__wine_ps5_mmap(base + 8 * PAGE, PAGE, PROT_READ | PROT_WRITE,
++                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base + 8 * PAGE);
++    assert(!__wine_ps5_mprotect(base + 7 * PAGE, 2 * PAGE, PROT_READ) && base[8 * PAGE] == 0);
++    /* Anonymous memory over a view is not the section's. */
++    assert(__wine_ps5_mmap(base + 2 * PAGE, PAGE, PROT_READ | PROT_WRITE,
++                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base + 2 * PAGE);
++    assert(base[2 * PAGE + 5] == 0 && outside[5] == 0x55);
++    /* Unmapped and closed, in this order and in the other. */
++    assert(!__wine_ps5_munmap(base, 9 * PAGE) && used() == before + CHUNK);
++    assert(free_space(base, 9 * PAGE));
++    header->closed = 1;
++    assert(!__wine_ps5_munmap(outside, 4 * PAGE) && used() == before && free_space(outside, 4 * PAGE));
++    munmap(header, PAGE);
++    close(fd);
++
++    /* One that is committed later, larger than all direct memory there is. */
++    hold(outside, 4 * PAGE);
++    assert(!sceKernelReserveVirtualRange((void **)&base, 9 * PAGE, 0x90, PAGE));
++    fd = section_file(12, (size_t)LAZY * PAGE, 1, &header);
++    assert(__wine_ps5_mmap(base, 100 * PAGE, PROT_NONE, MAP_SHARED | MAP_FIXED, fd, 0) == base);
++    assert(__wine_ps5_mmap(outside, 100 * PAGE, PROT_NONE, MAP_SHARED | MAP_FIXED, fd, 0) == outside);
++    assert(__wine_ps5_section_view(base, PROT_READ | PROT_WRITE) == 1);
++    assert(__wine_ps5_section_view(outside, PROT_READ | PROT_WRITE) == 1 && used() == before);
++    assert(!__wine_ps5_mprotect(base + 70 * PAGE, 2 * PAGE, PROT_READ | PROT_WRITE) && used() == before + CHUNK);
++    base[71 * PAGE] = 0x66;
++    assert(outside[71 * PAGE] == 0x66);
++    outside[70 * PAGE] = 0x67;
++    assert(base[70 * PAGE] == 0x67);
++    header->closed = 1;
++    assert(!__wine_ps5_munmap(outside, 100 * PAGE) && !__wine_ps5_munmap(base, SPACE / 2 * PAGE));
++    assert(used() == before);
++    munmap(header, PAGE);
++    close(fd);
++
++    /* Without the header it is shared memory, as ever. */
++    hold(outside, PAGE);
++    fd = section_file(13, CHUNK * PAGE, 0, &plain);
++    plain->magic = 0;
++    munmap(plain, PAGE);
++    assert(__wine_ps5_mmap(outside, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == outside);
++    outside[1] = 'x';
++    assert(pread(fd, bytes, 2, 0) == 2 && bytes[1] == 'x' && used() == before);
++    assert(!__wine_ps5_section_view(outside, PROT_READ) && !__wine_ps5_munmap(outside, PAGE));
++    close(fd);
++    section_views = 0;
++}
++
+ int main(void)
+ {
+     uint8_t *base, *outside, *view;
+@@ -621,9 +720,10 @@ int main(void)
+         refuse_large_alloc = 0;
+         assert(!__wine_ps5_munmap(aligned, span) && used() == 0);
+     }
++    test_sections();
+     test_heap();
+     printf("wine dmem ps5 glue passed: pass-through before and outside the regions, commit, protect, "
+            "a mapping across the edge, private and shared file views, munmap, a region given back and taken again, "
+-           "a refused self-check, and the heap's blocks in direct memory with headroom and spill\n");
++           "sections in direct memory, a refused self-check, and the heap's blocks in direct memory with headroom and spill\n");
+     return 0;
+ }
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -318,7 +318,7 @@ for unit in pw_wine_heap pw_wine_heap_libc; do
+ done
+ # ntdll's anonymous memory comes from direct memory (patch 0600).
+ dmem=""
+-for unit in pw_wine_dmem pw_wine_dmem_ps5; do
++for unit in pw_wine_dmem pw_wine_sections pw_wine_dmem_ps5; do
+     "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
+         -c "$root/wine/ps5/$unit.c" -o "$work/heap/$unit.o" || fail "cannot compile $unit.c"
+     dmem="$dmem $work/heap/$unit.o"
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -13,12 +13,16 @@
+  * regions stay ordinary reservations and every call passes through. */
+ #include "pw_wine_dmem.h"
+ #include "pw_wine_heap.h"
++#include "pw_wine_section_abi.h"
++#include "pw_wine_sections.h"
+ #include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ extern int sceKernelReserveVirtualRange(void **address, size_t bytes, int flags, size_t alignment);
+ extern int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type, int64_t *offset);
+@@ -458,12 +462,105 @@ void __wine_ps5_dmem_region(void *base, size_t size)
+     }
+ }
+ 
++/* The sections in direct memory (pw_wine_sections.h). An fd is one's when the
++ * last page of the shared memory object behind it is wineserver's header. */
++enum { SECTION_VIEWS = 32768, SECTION_LEAST = 0x100000 };
++static PwWineSections sections;
++static PwWineSectionView *section_views;
++
++static void section_drop(void *context, void *table, size_t bytes, const volatile uint32_t *closed)
++{
++    (void)context;
++    munmap(table, page_span(NULL, bytes));
++    munmap((char *)(uintptr_t)closed - offsetof(PwWineSectionHeader, closed), PAGE);
++}
++
++static int section_of(int fd)
++{
++    PwWineSectionHeader copy, *header;
++    struct stat info;
++    size_t table_bytes;
++    void *table;
++    int number;
++
++    if (fd < 0 || fstat(fd, &info) || info.st_size < SECTION_LEAST || info.st_size & (PAGE - 1)) return -1;
++    if (pread(fd, &copy, sizeof(copy), info.st_size - PAGE) == (ssize_t)sizeof(copy)) {
++        if (copy.magic != PW_WINE_SECTION_MAGIC) return -1;
++        if (section_views && (number = pw_wine_sections_find(&sections, copy.id)) >= 0) return number;
++    }
++    header = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, info.st_size - PAGE);
++    if (header == MAP_FAILED) return -1;
++    if (header->magic != PW_WINE_SECTION_MAGIC || header->bytes != (uint64_t)info.st_size - PAGE) goto not_one;
++    if (!section_views) {
++        const size_t bytes = SECTION_VIEWS * sizeof(*section_views);
++        void *views = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++        if (views == MAP_FAILED || pw_wine_sections_init(&sections, &ops, views, SECTION_VIEWS, section_drop))
++            goto not_one;
++        section_views = views;
++    }
++    if ((number = pw_wine_sections_find(&sections, header->id)) >= 0) {
++        munmap(header, PAGE);
++        return number;
++    }
++    table_bytes = page_span(NULL, pw_wine_sections_table_bytes(&sections, header->bytes));
++    table = mmap(NULL, table_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (table == MAP_FAILED) goto not_one;
++    number = pw_wine_sections_open(&sections, header->id, header->bytes, header->lazy, &header->closed, table);
++    if (number >= 0) {
++        fprintf(stderr, "wine-ps5: section of %llu MiB in direct memory%s\n",
++                (unsigned long long)(header->bytes >> 20), header->lazy ? ", as it is committed" : "");
++        return number;
++    }
++    munmap(table, table_bytes);
++not_one:
++    munmap(header, PAGE);
++    return -1;
++}
++
++/* A view of such a section, in place of a mapping of its fd. */
++static void *section_map(int number, void *address, size_t bytes, int protection, off_t offset)
++{
++    uintptr_t at = page_down(address), end = at + page_span(address, bytes);
++    size_t piece;
++
++    pw_wine_sections_unmap(&sections, at, end - at);
++    for (; at < end; at += piece) {
++        if (pw_wine_dmem_split(&dmem, at, end - at, &piece)) {
++            /* the caller's, so that it is protected and freed, never backed */
++            if (!pw_wine_dmem_replace(&dmem, at, piece, 0) && !pw_wine_dmem_adopt(&dmem, at, piece)) continue;
++        } else {
++            sceKernelMunmap((void *)at, piece);
++            if (!reserve(NULL, at, piece)) continue;
++        }
++        errno = ENOMEM;
++        return MAP_FAILED;
++    }
++    if (!pw_wine_sections_map(&sections, number, (uintptr_t)address, end - (uintptr_t)address, (size_t)offset,
++                              (unsigned)protection & 7))
++        return address;
++    errno = ENOMEM;
++    return MAP_FAILED;
++}
++
++/* 1 when the view at address is of a section that gets its memory as it is
++ * committed: ntdll must not make all of it accessible. Its pages have this
++ * protection when another view commits them. */
++int __wine_ps5_section_view(void *address, int protection)
++{
++    return section_views &&
++           pw_wine_sections_view_protection(&sections, (uintptr_t)address, (unsigned)protection & 7);
++}
++
+ void *__wine_ps5_mmap(void *address, size_t bytes, int protection, int flags, int fd, off_t offset)
+ {
+     uintptr_t at = page_down(address), end = at + page_span(address, bytes);
+     size_t piece;
+-    int status = 0;
++    int status = 0, section;
+ 
++    if (state > 0 && (flags & (MAP_FIXED | MAP_SHARED | MAP_ANON)) == (MAP_FIXED | MAP_SHARED) &&
++        (uintptr_t)address == at && !(offset & (PAGE - 1)) && (section = section_of(fd)) >= 0)
++        return section_map(section, address, bytes, protection, offset);
++    if (section_views && (flags & MAP_FIXED)) pw_wine_sections_unmap(&sections, at, end - at);
+     if (state <= 0 || !(flags & MAP_FIXED) || (uintptr_t)address != at ||
+         (!pw_wine_dmem_split(&dmem, at, end - at, &piece) && piece == end - at))
+         return mmap(address, bytes, protection, flags, fd, offset);
+@@ -509,6 +606,7 @@ int __wine_ps5_munmap(void *address, size_t bytes)
+     int status = 0;
+ 
+     if (state <= 0) return munmap(address, bytes);
++    if (section_views) pw_wine_sections_unmap(&sections, at, end - at);
+     for (; at < end; at += piece)
+         if (pw_wine_dmem_split(&dmem, at, end - at, &piece))
+             status |= pw_wine_dmem_replace(&dmem, at, piece, 0) | sceKernelMunmap((void *)at, piece);
+@@ -519,7 +617,7 @@ int __wine_ps5_munmap(void *address, size_t bytes)
+     return status ? -1 : 0;
+ }
+ 
+-int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
++static int protect_range(void *address, size_t bytes, int protection)
+ {
+     uintptr_t at = page_down(address), end = at + page_span(address, bytes);
+     size_t piece;
+@@ -535,6 +633,24 @@ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
+     return status ? -1 : 0;
+ }
+ 
++int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
++{
++    uintptr_t at = page_down(address), end = at + page_span(address, bytes);
++    size_t piece;
++    int status = 0;
++
++    if (state <= 0 || !section_views) return protect_range(address, bytes, protection);
++    for (; at < end; at += piece) {
++        if (!pw_wine_sections_split(&sections, at, end - at, &piece)) {
++            status |= protect_range((void *)at, piece, protection);
++        } else if (pw_wine_sections_protect(&sections, at, piece, (unsigned)protection & 7)) {
++            errno = ENOMEM;
++            status = -1;
++        }
++    }
++    return status ? -1 : 0;
++}
++
+ /* For the title's log, as __wine_virtual_stats: direct memory backed now and
+  * at most, its runs and refused calls, the heap's mapped and peak mapped
+  * bytes, the direct memory backed below 4 GiB now and at most, then the
+@@ -547,6 +663,11 @@ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count)
+     uint64_t values[10];
+ 
+     if (state > 0) pw_wine_dmem_stats(&dmem, &dmem_stats);
++    if (section_views) {
++        const uint64_t bytes = pw_wine_sections_backed(&sections);
++        dmem_stats.backed_bytes += bytes;
++        if (dmem_stats.peak_backed_bytes < dmem_stats.backed_bytes) dmem_stats.peak_backed_bytes = dmem_stats.backed_bytes;
++    }
+     pw_wine_heap_stats(&heap_stats);
+     values[0] = dmem_stats.backed_bytes;
+     values[1] = dmem_stats.peak_backed_bytes;

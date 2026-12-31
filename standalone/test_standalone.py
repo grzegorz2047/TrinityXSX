@@ -12,7 +12,7 @@ import zipfile
 from .catalog import ManifestError, read_game, scan
 from .image import write_app_zip
 from .native.build_prefix_seed import CONSOLE_CPU, CPU_KEY, PC_CPU, rewrite_system_reg, sanitize_symlinks
-from .stage import RUNNER_EXECUTABLE, RUNTIME_FILES, profile_text, stage, vkd3d_cache_folder
+from .stage import CORE_DLLS, RUNNER_EXECUTABLE, RUNTIME_FILES, profile_text, stage, vkd3d_cache_folder
 
 
 MANIFEST = """<Game>
@@ -152,6 +152,20 @@ class StandaloneTests(unittest.TestCase):
         stamp2 = (library_output_v2 / "prefix/drive_c/UCL/runtime-stamp.txt").read_text(encoding="ascii").strip()
         self.assertEqual(len(stamp2), 64)
         self.assertNotEqual(stamp1, stamp2)
+        self.assertFalse((library_output_v2 / "prefix/drive_c/UCL/cores").exists())
+
+        # the emulator cores are staged when the runtime has them, and an update delivers them
+        (runtime / "cores").mkdir()
+        for name in CORE_DLLS:
+            (runtime / name).write_bytes(b"MZ " + name.encode())
+        library_output_cores = self.root / "library_cores/PPSA83601"
+        stage(None, runtime, library_output_cores, runner, seed, library_exe=library, launcher=launcher)
+        ucl = library_output_cores / "prefix/drive_c/UCL"
+        record = json.loads((library_output_cores / "TRINITYXSX-BUILD.json").read_text(encoding="utf-8"))
+        for name in CORE_DLLS:
+            self.assertEqual((ucl / name).read_bytes(), b"MZ " + name.encode())
+            self.assertIn(name, record["ucl_runtime_sha256"])
+        self.assertNotEqual((ucl / "runtime-stamp.txt").read_text(encoding="ascii").strip(), stamp2)
 
     def test_vkd3d_cache_folder_comes_from_the_profile_and_stays_under_ucl_cache(self):
         self.assertEqual(vkd3d_cache_folder(b"[debug]\nenv = VKD3D_SHADER_CACHE_PATH=C:/UCL/cache/game\n"), "game")

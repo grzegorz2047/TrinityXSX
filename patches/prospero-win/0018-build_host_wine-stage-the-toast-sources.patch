@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 06:30:00 +0100
+Subject: [PATCH] build_host_wine: stage the toast sources, allow one architecture
+
+Wine patch 0992 includes the toast sources, which only the console build
+staged, so the PC's Wine did not compile. PROSPERO_HOST_WINE_ARCHS=x86_64
+leaves the 32-bit half out, for TrinityXSX's tests of the emulator cores.
+---
+diff --git a/tools/build_host_wine.sh b/tools/build_host_wine.sh
+--- a/tools/build_host_wine.sh
++++ b/tools/build_host_wine.sh
+@@ -24,6 +24,8 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ source_dir=${PROSPERO_WINE_SOURCE:-$root/.deps/wine/source}
+ work=${PROSPERO_HOST_WINE_WORK:-$root/.deps/wine-host}
+ jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
++# x86_64 alone builds in half the time, for tests of 64-bit programs.
++archs=${PROSPERO_HOST_WINE_ARCHS:-i386,x86_64}
+ 
+ fail() { echo "build_host_wine: $*" >&2; exit 1; }
+ while [ $# -gt 0 ]; do
+@@ -44,6 +46,7 @@ ordered=$(sh "$root/tools/build_wine_ps5.sh" --check-patches) || fail "the patch
+ git -C "$source_dir" cat-file -e "$commit^{commit}" 2>/dev/null ||
+     fail "$source_dir does not have the pinned Wine revision $commit"
+ for tool in i686-w64-mingw32-gcc x86_64-w64-mingw32-gcc i686-w64-mingw32-strip x86_64-w64-mingw32-strip; do
++    case $archs/$tool in x86_64/i686-*) continue ;; esac
+     command -v "$tool" >/dev/null || fail "$tool is required"
+ done
+ 
+@@ -68,7 +71,12 @@ cp "$root/wine/ps5/menu/pw_title_menu.h" "$tree/dlls/ntdll/pw_title_menu.h" ||
+ cp "$root/wine/ps5/input/pw_key_shared.h" "$tree/dlls/win32u/pw_key_shared.h" ||
+     fail "cannot stage shared-input ABI"
+ 
+-configure_args="--prefix=/usr --enable-archs=i386,x86_64 --disable-tests"
++cp "$root/wine/ps5/menu/pw_title_toast.h" "$tree/dlls/ntdll/pw_title_toast.h" &&
++    cp "$root/src/pw_toast.h" "$tree/dlls/win32u/pw_toast.h" &&
++    cp "$root/src/pw_toast.c" "$tree/dlls/win32u/pw_toast_impl.h" ||
++    fail "cannot stage toast sources"
++
++configure_args="--prefix=/usr --enable-archs=$archs --disable-tests"
+ stamp=$({ printf '%s\n' "$commit" "$configure_args"
+           for patch in $ordered; do cat "$patches/$patch"; done; } | sha256sum | cut -c1-64)
+ build=$work/build

@@ -1,6 +1,7 @@
 # upstream checkouts (tools/setup-sources.sh) and other local clones
 /ucl/
 /vkd3d-proton/
+/cores/
 /AnyPS5/
 /TrinityX360/
 

@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 06:00:00 +0100
+Subject: [PATCH] ntdll, server: Back an emulator's sections with direct memory.
+
+An anonymous section is a shared memory object (0730) and counts against a
+title's 440 MiB of flexible memory. The guest memory of an emulator is one
+section with several views: 512 MiB and more for an Xbox 360, 192 MiB for the
+first Xbox as UCL's cores have them.
+
+wineserver marks a section with one of the names in wine/ps5_section.h by a
+page behind its end, and wine/ps5/pw_wine_sections.c in ntdll then maps direct
+memory in its views in place of the object's pages. A section that was only
+reserved gets memory as it is committed: ntdll makes the whole of such a view
+accessible otherwise, which would take all of it at once (4.5 GiB for Xenia).
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -190,6 +190,7 @@ extern void *__wine_ps5_mmap( void *addr, size_t len, int prot, int flags, int f
+ extern int __wine_ps5_munmap( void *addr, size_t len );
+ extern int __wine_ps5_mprotect( void *addr, size_t len, int prot );
+ extern void __wine_ps5_dmem_region( void *base, size_t size );
++extern int __wine_ps5_section_view( void *addr, int prot );
+ #define host_mmap __wine_ps5_mmap
+ #define host_munmap __wine_ps5_munmap
+ #define host_mprotect __wine_ps5_mprotect
+@@ -4493,6 +4494,15 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
+     if (res == STATUS_SUCCESS)
+     {
++#ifdef __PROSPERO__
++        /* A section in direct memory that was only reserved gets its memory as
++         * it is committed (pw_wine_sections.h), and a page committed in one
++         * view then becomes accessible in all of them by itself. */
++        if ((sec_flags & SEC_RESERVE) &&
++            __wine_ps5_section_view( view->base, get_unix_prot( vprot | VPROT_COMMITTED )))
++            host_prot_record( view->base, view->size, 0 );
++        else
++#endif
+         /* file mappings must always be accessible */
+         mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
+ 
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1142,6 +1142,7 @@ SOURCES = \
+ 	wine/plugplay.idl \
+ 	wine/ps5_mutex_backend.h \
+ 	wine/ps5_mutex_word.h \
++	wine/ps5_section.h \
+ 	wine/ps5_sync_backend.h \
+ 	wine/ps5_sync_word.h \
+ 	wine/rbtree.h \
+diff --git a/include/wine/ps5_section.h b/include/wine/ps5_section.h
+new file mode 100644
+--- /dev/null
++++ b/include/wine/ps5_section.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef PW_WINE_SECTION_ABI_H
++#define PW_WINE_SECTION_ABI_H
++#include <stdint.h>
++
++/* How wineserver tells ntdll that an anonymous section wants direct memory
++ * (pw_wine_sections.h): its shared memory object is one host page longer than
++ * the section, and that page starts with this. The section itself stays
++ * usable as shared memory where ntdll cannot do better. Only sections with
++ * one of these names are so; nothing changes for any other program. */
++#define PW_WINE_SECTION_MAGIC 0x31544345534d4450ull /* "PDMSECT1" */
++
++typedef struct PwWineSectionHeader {
++    uint64_t magic;
++    uint64_t id;              /* never used twice */
++    uint64_t bytes;           /* in whole host pages */
++    uint32_t lazy;            /* SEC_RESERVE */
++    volatile uint32_t closed; /* no handle is left */
++} PwWineSectionHeader;
++
++/* The names of the guest memory and the translated code of Xenia, and what
++ * other programs can call theirs. */
++#define PW_WINE_SECTION_NAMES { "xenia_memory_", "xenia_code_cache_", "ucl_direct_" }
++
++#endif
+diff --git a/server/mapping.c b/server/mapping.c
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -45,6 +45,9 @@
+ #include "process.h"
+ #include "request.h"
+ #include "security.h"
++#ifdef __PROSPERO__
++#include "wine/ps5_section.h"
++#endif
+ 
+ /* list of memory ranges, used to store committed info */
+ struct ranges
+@@ -132,6 +135,9 @@ struct mapping
+     struct pe_image_info image;      /* image info (for PE image mapping) */
+     struct ranges       *committed;  /* list of committed ranges in this mapping */
+     struct shared_map   *shared;     /* temp file for shared PE mapping */
++#ifdef __PROSPERO__
++    PwWineSectionHeader *direct;     /* tells ntdll to back it with direct memory */
++#endif
+     char                *exp_name;   /* export name (for PE image mapping) */
+     void                *ver_res;    /* version resource (for PE image mapping) */
+     data_size_t          exp_len;    /* length of export name (for PE image mapping) */
+@@ -398,6 +404,47 @@ static int create_anonymous_mapping_fd( file_pos_t size )
+     return create_temp_file( size );
+ }
+ 
++#ifdef __PROSPERO__
++/* Sections with one of these names want the console's direct memory: they are
++ * an emulator's guest memory, far larger than a title's flexible memory. */
++static bool wants_direct_memory( struct object *obj, const struct mapping *mapping )
++{
++    static const char * const names[] = PW_WINE_SECTION_NAMES;
++    const WCHAR *name;
++    data_size_t len;
++    unsigned int i, j;
++
++    if (mapping->size < 0x100000 || !(name = get_object_name( obj, &len ))) return false;
++    len /= sizeof(WCHAR);
++    for (i = 0; i < ARRAY_SIZE( names ); i++)
++    {
++        for (j = 0; names[i][j] && j < len && name[j] == names[i][j]; j++) /* nothing */;
++        if (!names[i][j]) return true;
++    }
++    return false;
++}
++
++/* The shared memory object of such a section, with the page behind its end
++ * that tells ntdll. Without that page it is an ordinary one. */
++static int create_direct_mapping_fd( struct mapping *mapping )
++{
++    static unsigned long long last_id;
++    const file_pos_t size = round_size( mapping->size, host_page_mask );
++    PwWineSectionHeader *header;
++    int fd = create_anonymous_mapping_fd( size + host_page_mask + 1 );
++
++    if (fd == -1) return -1;
++    header = mmap( NULL, host_page_mask + 1, PROT_READ | PROT_WRITE, MAP_SHARED, fd, size );
++    if (header == MAP_FAILED) return fd;
++    header->magic = PW_WINE_SECTION_MAGIC;
++    header->id    = ++last_id;
++    header->bytes = size;
++    header->lazy  = !!(mapping->flags & SEC_RESERVE);
++    mapping->direct = header;
++    return fd;
++}
++#endif
++
+ /* find a memory view from its base address */
+ struct memory_view *find_mapped_view( struct process *process, client_ptr_t base )
+ {
+@@ -1117,6 +1164,9 @@ static bool mapping_init( struct object *obj, const void *init_data )
+     mapping->flags       = data->flags;
+     mapping->fd          = NULL;
+     mapping->shared      = NULL;
++#ifdef __PROSPERO__
++    mapping->direct      = NULL;
++#endif
+     mapping->committed   = NULL;
+     mapping->exp_name    = NULL;
+     mapping->ver_res     = NULL;
+@@ -1179,7 +1229,12 @@ static bool mapping_init( struct object *obj, const void *init_data )
+         }
+         if ((data->flags & SEC_RESERVE) && !(mapping->committed = create_ranges())) return false;
+         mapping->size = round_size( mapping->size, page_mask );
+-        if ((unix_fd = create_anonymous_mapping_fd( mapping->size )) == -1) goto error;
++#ifdef __PROSPERO__
++        if (wants_direct_memory( obj, mapping )) unix_fd = create_direct_mapping_fd( mapping );
++        else
++#endif
++        unix_fd = create_anonymous_mapping_fd( mapping->size );
++        if (unix_fd == -1) goto error;
+         if (!(mapping->fd = create_anonymous_fd( &mapping_fd_ops, unix_fd, &mapping->obj,
+                                                  FILE_SYNCHRONOUS_IO_NONALERT ))) goto error;
+         allow_fd_caching( mapping->fd );
+@@ -1332,6 +1387,13 @@ static void mapping_destroy( struct object *obj )
+     }
+     if (mapping->committed) release_object( mapping->committed );
+     if (mapping->shared) release_object( mapping->shared );
++#ifdef __PROSPERO__
++    if (mapping->direct)
++    {
++        mapping->direct->closed = 1;
++        munmap( mapping->direct, host_page_mask + 1 );
++    }
++#endif
+     free( mapping->exp_name );
+     free( mapping->ver_res );
+ }

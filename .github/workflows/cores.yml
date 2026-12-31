@@ -1,0 +1,137 @@
+# The emulator cores of UCL for the PS5 package: ucl_x360.dll (Xenia Canary) and ucl_xbox.dll
+# (hakuX), built from the UCL revision in pins.env by UCL's own scripts. Called by ci.yml and
+# release.yml. A core is cached by its own files, so a new UCL_REV alone does not build it again.
+name: Emulator cores
+
+on:
+  workflow_call:
+    inputs:
+      host_wine:
+        description: "Also build the PS5's Wine for Linux and the test titles (job cores-test of ci.yml)"
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  xbox:
+    name: Original Xbox core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch UCL
+        run: tools/setup-sources.sh --only ucl
+
+      - name: Restore cached core
+        id: out
+        uses: actions/cache@v6
+        with:
+          path: out/xbox
+          key: core-xbox-ps5-v1-${{ hashFiles('ucl/cores/ucl_core.h', 'ucl/cores/xbox/build.py', 'ucl/cores/xbox/pins.env', 'ucl/cores/xbox/CMakeLists.txt', 'ucl/cores/xbox/*/**', 'ucl/crates/x86-jit/**') }}
+
+      # --ps5: the console maps memory in pages of 16 KiB (ucl/cores/xbox/README.md).
+      - name: Build
+        if: steps.out.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ninja-build g++-mingw-w64-x86-64-posix libz-mingw-w64-dev
+          rustup target add x86_64-pc-windows-gnu
+          python3 ucl/cores/xbox/build.py --ps5 --work .work/xbox --out out/xbox
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: core-xbox
+          path: out/xbox
+          if-no-files-found: error
+
+  x360:
+    name: Xbox 360 core
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - name: Keep line endings as they are (the patches apply byte for byte)
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - name: Fetch UCL
+        shell: bash
+        run: tools/setup-sources.sh --only ucl
+
+      - name: Restore cached core
+        id: out
+        uses: actions/cache/restore@v6
+        with:
+          path: out/x360
+          key: core-x360-v1-${{ hashFiles('ucl/cores/ucl_core.h', 'ucl/cores/x360/build.py', 'ucl/cores/x360/pins.env', 'ucl/cores/x360/CMakeLists.txt', 'ucl/cores/x360/src/**', 'ucl/cores/x360/patches/**') }}
+
+      - uses: actions/cache@v6
+        if: steps.out.outputs.cache-hit != 'true'
+        with:
+          path: C:\VulkanSDK
+          key: vulkan-sdk-1
+
+      - name: Vulkan SDK (the shader compilers)
+        if: steps.out.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path C:\VulkanSDK)) {
+            Invoke-WebRequest https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe -OutFile $env:RUNNER_TEMP\vulkan-sdk.exe
+            Start-Process $env:RUNNER_TEMP\vulkan-sdk.exe -ArgumentList '--accept-licenses', '--default-answer', '--confirm-command', 'install' -NoNewWindow -Wait
+          }
+          $sdk = (Get-ChildItem C:\VulkanSDK -Directory | Select-Object -First 1).FullName
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk\Bin" >> $env:GITHUB_PATH
+
+      - name: Build
+        if: steps.out.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          python ucl/cores/x360/build.py --work C:\x360 --out out/x360
+          exit $LASTEXITCODE
+
+      - uses: actions/cache/save@v6
+        if: steps.out.outputs.cache-hit != 'true'
+        with:
+          path: out/x360
+          key: ${{ steps.out.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: core-x360
+          path: out/x360
+          if-no-files-found: error
+
+  host-wine:
+    name: The PS5's Wine for Linux (tests)
+    if: inputs.host_wine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore cached build
+        id: out
+        uses: actions/cache@v6
+        with:
+          path: out/host-wine
+          key: host-wine-v1-${{ hashFiles('pins.env', 'tools/build-host-wine.sh', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/**') }}
+
+      - name: Build
+        if: steps.out.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bison flex gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 mingw-w64-tools libx11-dev libxext-dev \
+            libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxrender-dev libxcomposite-dev \
+            libfreetype-dev libvulkan-dev
+          bash tools/build-host-wine.sh out/host-wine
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: host-wine
+          path: out/host-wine
+          if-no-files-found: error
+          retention-days: 3
