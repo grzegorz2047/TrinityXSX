@@ -29,24 +29,19 @@ if [ -z "$only" ] || [ "$only" = ucl ]; then
       git -C "$dest/ucl" log --oneline -n 1
     fi
   fi
-  # UCL builds the TrinityXSX library from <ucl_root>/library/mod.rs (or legacy library.rs).
-  ucl_lib_entry=
-  if [ -e "$dest/ucl/crates/ucl/src/lib.rs" ]; then
-    if grep -q '#\[path = "../../../library/mod.rs"\]' "$dest/ucl/crates/ucl/src/lib.rs"; then
-      ucl_lib_entry="mod.rs"
-    elif grep -q '#\[path = "../../../library/library.rs"\]' "$dest/ucl/crates/ucl/src/lib.rs"; then
-      ucl_lib_entry="library.rs"
-    else
-      cat >&2 <<EOF2
-error: $dest/ucl does not load library/ from ../../../library/mod.rs or ../../../library/library.rs.
-       Move $dest/ucl aside and rerun tools/setup-sources.sh --only ucl.
-EOF2
+  # UCL has its own copy of library/. The package must be built from ours, so every file UCL's
+  # sources load from library/ has to exist here under the same name. Stop when one does not:
+  # v0.3.1 silently shipped UCL's older copy instead.
+  if [ -d "$dest/ucl" ]; then
+    wanted=$(grep -rhoE '#\[path = "(\.\./)+library/[^"]+"\]' "$dest/ucl/crates" --include='*.rs' |
+      sed -E 's#.*library/([^"]+)".*#\1#' | sort -u)
+    missing=
+    for f in $wanted; do [ -e "$root/library/$f" ] || missing="$missing $f"; done
+    if [ -z "$wanted" ] || [ -n "$missing" ]; then
+      echo "error: $dest/ucl loads library files this repository does not have:${missing:- (none found in its sources)}" >&2
+      echo "       Rename the files in $root/library to match UCL, or move $dest/ucl aside and rerun." >&2
       exit 1
     fi
-  fi
-  # Point DEST/ucl/library at TrinityXSX's own $root/library only when the entrypoint layout
-  # matches (otherwise keep UCL's bundled library/ intact).
-  if [ -n "$ucl_lib_entry" ] && [ -d "$dest/ucl" ] && [ -e "$root/library/$ucl_lib_entry" ]; then
     root_lib_real=$(cd "$root/library" && pwd -P)
     ucl_lib_real=$(cd "$dest/ucl/library" 2>/dev/null && pwd -P || true)
     if [ "$ucl_lib_real" != "$root_lib_real" ]; then

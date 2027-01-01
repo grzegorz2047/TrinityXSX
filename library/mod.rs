@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::{config::Config, launcher, library_gog::PcInputMode, library_i18n::Lang};
 
-pub const TRINITYXSX_VERSION: &str = "v0.3.1";
+pub const TRINITYXSX_VERSION: &str = "v0.3.2";
 
 const PS5_STORAGE_ROOT: &str = "Z:\\data\\homebrew\\PPSA83601";
 const MAX_STORED_PATH_LEN: usize = 1024;
@@ -1766,7 +1766,7 @@ fn shader_cache_dirs() -> Vec<PathBuf> {
 
 /// The library profile's vkd3d-proton cache folder (`configs/trinityxsx-library.profile`).
 const LIBRARY_VKD3D_CACHE: &str = "C:\\UCL\\cache\\trinityxsx-library";
-/// The vkd3d-proton cache folder of PC games handed off to prospero-win (`library_gog.rs`).
+/// The vkd3d-proton cache folder of PC games handed off to prospero-win (`gog.rs`).
 const PC_GAME_VKD3D_CACHE: &str = "C:\\UCL\\cache\\pc-game";
 
 /// Create the vkd3d-proton cache folders. vkd3d-proton writes its cache into
