@@ -19,6 +19,7 @@ on:
       - tools/make-ps5-package.sh
       - tools/build-standalone-ffpkg.sh
       - tools/build-radv-ps5.sh
+      - tools/build-dxvk-ps5.sh
       - tools/build-innoextract.sh
       - tools/innoextract/**
       - tools/netinput-sender/**
@@ -51,6 +52,7 @@ on:
       - tools/make-ps5-package.sh
       - tools/build-standalone-ffpkg.sh
       - tools/build-radv-ps5.sh
+      - tools/build-dxvk-ps5.sh
       - tools/build-innoextract.sh
       - tools/innoextract/**
       - tools/netinput-sender/**
@@ -162,7 +164,8 @@ jobs:
                "tests/test_pw_launcher_render.c src/pw_launcher_render.c" \
                "tests/test_pw_toast.c src/pw_toast.c" \
                "tests/test_pw_wine_dmem.c wine/ps5/pw_wine_dmem.c" \
-               "tests/test_pw_page_tables.c"; do
+               "tests/test_pw_page_tables.c" \
+               "-D_POSIX_C_SOURCE=200809L tests/test_trinityxsx_seed_repair.c"; do
              cc -std=c11 -O1 -Wall -Wextra -Werror $t -o test && ./test; done
            cc -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -DPW_WINE_HEAP_SLOTS=16 \
              tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_heap.c -o test && ./test)
@@ -368,6 +371,33 @@ jobs:
           path: out/
           if-no-files-found: error
 
+  dxvk-ps5:
+    name: DXVK for PC games on the PS5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Outputs of these inputs, if built before
+        id: out
+        uses: actions/cache@v6
+        with:
+          path: out/dxvk-ps5
+          key: dxvk-ps5-v1-${{ hashFiles('pins.env', 'tools/build-dxvk-ps5.sh') }}
+
+      - name: Build
+        if: steps.out.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 meson ninja-build glslang-tools
+          bash tools/build-dxvk-ps5.sh out/dxvk-ps5
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dxvk-ps5
+          path: out/dxvk-ps5/
+          if-no-files-found: error
+
   innoextract:
     name: trinity_innoextract.dll (MSYS2 UCRT64)
     runs-on: windows-2025
@@ -493,7 +523,7 @@ jobs:
   standalone-ffpkg:
     name: Standalone PPSA83601.ffpkg (optional / dispatch)
     if: github.event_name == 'workflow_dispatch' && inputs.build_ffpkg == true
-    needs: [ucl, vkd3d-proton, innoextract, standalone, radv-ps5]
+    needs: [ucl, vkd3d-proton, dxvk-ps5, innoextract, standalone, radv-ps5]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -505,11 +535,13 @@ jobs:
 
       - name: Install PS5 cross-build & Wine prefix toolchain
         run: |
+          # wineboot sets up the 32-bit half of the prefix seed only with 32-bit Wine
+          sudo dpkg --add-architecture i386
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang-18 lld-18 llvm-18 \
             mingw-w64 bison flex pkg-config zlib1g-dev \
-            wine64 wine zip unzip xz-utils
+            wine64 wine32:i386 wine zip unzip xz-utils
 
       - uses: actions/cache@v6
         with:
@@ -522,7 +554,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .work/wine-cache
-          key: wine-cache-v5-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/0001-*', 'patches/prospero-win/0002-*', 'patches/prospero-win/0008-*', 'patches/prospero-win/0016-*', 'standalone/native/build_prefix_seed.py') }}
+          key: wine-cache-v6-${{ hashFiles('pins.env', 'standalone/prospero-win-overlay/wine/**', 'patches/prospero-win/0001-*', 'patches/prospero-win/0002-*', 'patches/prospero-win/0008-*', 'patches/prospero-win/0016-*', 'standalone/native/build_prefix_seed.py', 'standalone/native/prefix_check.py', 'tools/build-dxvk-ps5.sh') }}
 
       - name: Fetch DXVK and DXC
         run: tools/fetch-deps.sh
@@ -545,6 +577,11 @@ jobs:
           name: radv-ps5
           path: out/radv-ps5
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: dxvk-ps5
+          path: out/dxvk-ps5
+
       - name: Assemble UCL runtime & build PPSA83601.ffpkg
         run: |
           set -euo pipefail
@@ -557,6 +594,7 @@ jobs:
             --content-version "$CONTENT_VERSION" \
             --wine-cache .work/wine-cache \
             --radv-build out/radv-ps5 \
+            --dxvk-ps5 out/dxvk-ps5 \
             --output dist/ffpkg/PPSA83601.ffpkg \
             --zip-output dist/ffpkg/PPSA83601.zip
           python3 -I tools/release_guard.py check-zip-sce-sys \

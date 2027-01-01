@@ -28,6 +28,7 @@ RUNTIME_DLLS = (
 )
 RUNTIME_FILES = ("ucl.exe", *RUNTIME_DLLS)
 USER_DATA = Path("drive_c/users/prospero/AppData/Local/UCL")
+SEED_ID = ".trinityxsx-seed-id"
 
 
 def require_files(root: Path, names: tuple[str, ...]) -> None:
@@ -122,6 +123,18 @@ def verify_prefix_seed(seed: Path) -> None:
         raise ValueError("Prefix seed is missing the console C: drive mapping or Windows folder")
     if (seed / "drive_c/UCL").exists() or (seed / USER_DATA).exists():
         raise ValueError("Use a clean prefix seed without installed UCL files or saves")
+
+
+def prefix_seed_id(prefix: Path) -> str:
+    """Names the Windows files of a seed. The runner completes a prefix again when it changes."""
+    digest = sha256(b"32-bit registry\n")
+    windows = prefix / "drive_c/windows"
+    for entry in sorted(windows.rglob("*"), key=lambda path: path.relative_to(windows).as_posix()):
+        if entry.is_file():
+            with entry.open("rb") as stream:
+                content = file_digest(stream, "sha256").hexdigest()
+            digest.update(f"{entry.relative_to(windows).as_posix()}:{content}\n".encode("utf-8"))
+    return digest.hexdigest()
 
 
 def profile_text(name: str) -> str:
@@ -235,6 +248,8 @@ def stage(
             copy_title(runner, tree, launcher)
         if seed is not None:
             shutil.copytree(seed, tree / "prefix")
+            (tree / "prefix" / SEED_ID).write_text(
+                f"{prefix_seed_id(tree / 'prefix')}\n", encoding="ascii", newline="\n")
         ucl = tree / "prefix/drive_c/UCL"
         ucl.mkdir(parents=True)
         for name in runtime_files:

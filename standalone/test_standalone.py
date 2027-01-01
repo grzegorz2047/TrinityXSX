@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,8 +12,13 @@ import zipfile
 
 from .catalog import ManifestError, read_game, scan
 from .image import write_app_zip
-from .native.build_prefix_seed import CONSOLE_CPU, CPU_KEY, PC_CPU, rewrite_system_reg, sanitize_symlinks
-from .stage import RUNNER_EXECUTABLE, RUNTIME_FILES, profile_text, stage, vkd3d_cache_folder
+from .native.build_prefix_seed import (
+    CONSOLE_CPU, CPU_KEY, PC_CPU, install_dxvk, overlay_prospero_pe_modules, rewrite_system_reg, sanitize_symlinks,
+)
+from .native.prefix_check import DXVK_DLLS, PeModule, check_first_install, missing_modules
+from .stage import (
+    RUNNER_EXECUTABLE, RUNTIME_FILES, prefix_seed_id, profile_text, stage, vkd3d_cache_folder,
+)
 
 
 MANIFEST = """<Game>
@@ -25,6 +31,42 @@ MANIFEST = """<Game>
     <Executable Id="Game" Name="minecraft.windows.exe" TargetDeviceFamily="Scarlett" />
   </ExecutableList>
 </Game>"""
+
+
+def pe_file(exports, *, imports=(), is_64bit=True, builtin=True):
+    """A PE file with one section that holds only its import and export tables."""
+    base = 0x1000
+    body = bytearray(40 + 4 * len(exports) + 20 * (len(imports) + 1))
+    struct.pack_into("<IIIIIII", body, 12, 0, 1, len(exports), 0, base + 40, 0, 0)
+
+    def text(value):
+        at = base + len(body)
+        body.extend(value.encode("ascii") + b"\0")
+        return at
+
+    for index, (_, forward) in enumerate(exports):
+        struct.pack_into("<I", body, 40 + 4 * index, text(forward) if forward else 0x9000)
+    export_size = len(body)
+    table = 40 + 4 * len(exports)
+    for index, name in enumerate(imports):
+        struct.pack_into("<I", body, table + 20 * index + 12, text(name))
+    optional = bytearray(240 if is_64bit else 224)
+    struct.pack_into("<H", optional, 0, 0x20B if is_64bit else 0x10B)
+    struct.pack_into("<IIII", optional, 112 if is_64bit else 96, base, export_size, base + table, 40)
+    head = bytearray(0x80)
+    head[:2] = b"MZ"
+    struct.pack_into("<I", head, 0x3C, 0x80)
+    if builtin:
+        head[0x40:0x51] = b"Wine builtin DLL\0"
+    header = b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664 if is_64bit else 0x14C, 1, 0, 0, 0, len(optional), 0)
+    raw = 0x80 + len(header) + len(optional) + 40
+    section = b".rdata\0\0" + struct.pack("<IIII", len(body), base, len(body), raw) + bytes(16)
+    return bytes(head) + header + bytes(optional) + section + bytes(body)
+
+
+def missing_modules_without_kernel(folder):
+    (folder / "kernel32.dll").unlink()
+    return missing_modules(folder)
 
 
 class StandaloneTests(unittest.TestCase):
@@ -116,6 +158,7 @@ class StandaloneTests(unittest.TestCase):
         record = json.loads((output / "TRINITYXSX-BUILD.json").read_text(encoding="utf-8"))
         self.assertTrue(record["contains_native_runner_and_prefix_seed"])
         self.assertEqual((output / "prefix/system.reg").read_text(), "test registry")
+        self.assertEqual((output / "prefix/.trinityxsx-seed-id").read_text().strip(), prefix_seed_id(seed))
         self.assertEqual((output / "profiles/profiles.lst").read_text(), "minecraft-beta.profile\n")
         self.assertEqual(list((output / record["game_install_path"]).iterdir()), [])
         # vkd3d-proton does not create its cache folder: the staged prefix has it, empty
@@ -173,6 +216,80 @@ class StandaloneTests(unittest.TestCase):
         self.assertIn(b"[Software\\\\Microsoft\\\\Other]\n" + PC_CPU, rewritten)
         self.assertIn(b"[Software\\\\Trailing]\n@=\"keep\"", rewritten)
         sanitize_symlinks(self.root / "games")
+
+    def test_first_install_seed_is_complete_for_64_and_32_bit_programs(self):
+        module = "PPSA99995/win/wine/lib/wine"
+        kernel = [("Sleep", None)]
+        advapi = [("RegOpenKeyExW", None), ("SystemFunction036", "cryptbase.SystemFunction036")]
+        release = self.root / "release.zip"
+        with zipfile.ZipFile(release, "w") as archive:
+            for arch, is_64bit in (("x86_64-windows", True), ("i386-windows", False)):
+                archive.writestr(f"{module}/{arch}/kernel32.dll", pe_file(kernel, is_64bit=is_64bit))
+                archive.writestr(f"{module}/{arch}/advapi32.dll",
+                                 pe_file(advapi, imports=("KERNEL32.dll",), is_64bit=is_64bit))
+                archive.writestr(f"{module}/{arch}/cryptbase.dll",
+                                 pe_file([("SystemFunction036", None)], is_64bit=is_64bit))
+                archive.writestr(f"{module}/{arch}/d3d11.dll", pe_file(kernel, is_64bit=is_64bit))
+                archive.writestr(f"{module}/{arch}/mountmgr.sys", pe_file(kernel, is_64bit=is_64bit))
+            archive.writestr(f"{module}/x86_64-windows/wowprospero.dll", pe_file(kernel))
+            archive.writestr(f"{module}/x86_64-unix/ntdll.so", b"unix")
+        prefix = self.root / "seed"
+        sys32 = prefix / "drive_c/windows/system32"
+        syswow64 = prefix / "drive_c/windows/syswow64"
+        sys32.mkdir(parents=True)
+        # what the host's older Wine leaves: no cryptbase.dll and no 32-bit half
+        (sys32 / "kernel32.dll").write_bytes(b"older")
+        (sys32 / "advapi32.dll").write_bytes(pe_file(advapi))
+        (prefix / "system.reg").write_bytes(b"WINE REGISTRY Version 2\n")
+        # and modules that the package does not have: Wine's own, another maker's, a 16-bit stand-in
+        syswow64.mkdir()
+        (syswow64 / "winegstreamer.dll").write_bytes(pe_file(kernel, is_64bit=False))
+        (syswow64 / "other.dll").write_bytes(pe_file(kernel, is_64bit=False, builtin=False))
+        (syswow64 / "ole2.dll").write_bytes(
+            b"MZ" + bytes(0x3A) + struct.pack("<I", 0x80) + b"Wine placeholder DLL".ljust(0x40, b"\0") + b"NE" + bytes(60))
+        self.assertEqual(missing_modules_without_kernel(sys32), {"cryptbase.dll": ["advapi32.dll"]})
+
+        overlay_prospero_pe_modules(prefix, release)
+        self.assertEqual(missing_modules(sys32), {})
+        self.assertEqual(missing_modules(syswow64), {})
+        self.assertFalse(PeModule((syswow64 / "kernel32.dll").read_bytes()).is_64bit)
+        self.assertFalse((sys32 / "mountmgr.sys").exists())
+        self.assertFalse((syswow64 / "winegstreamer.dll").exists())
+        self.assertTrue((syswow64 / "other.dll").exists())
+        self.assertTrue((syswow64 / "ole2.dll").exists())
+        self.assertFalse((sys32 / "ntdll.so").exists())
+        with self.assertRaisesRegex(ValueError, "d3d11.dll is not DXVK.*lacks the 32-bit classes"):
+            check_first_install(prefix)
+
+        dxvk = self.root / "dxvk"
+        dxvk.mkdir()
+        for name in DXVK_DLLS:
+            (dxvk / name).write_bytes(pe_file(kernel, builtin=False))
+        install_dxvk(prefix, dxvk)
+        (prefix / "system.reg").write_bytes(
+            b"WINE REGISTRY Version 2\n\n"
+            b"[Software\\\\Classes\\\\Wow6432Node\\\\CLSID\\\\{BCDE0395-E52F-467C-8E3D-C4579291692E}] 1\n")
+        check_first_install(prefix)
+        (syswow64 / "broken.dll").write_bytes(b"MZ" + bytes(200))
+        with self.assertRaisesRegex(ValueError, "broken.dll: not a PE file"):
+            check_first_install(prefix)
+        (syswow64 / "broken.dll").unlink()
+        (syswow64 / "cryptbase.dll").unlink()
+        with self.assertRaisesRegex(ValueError, "syswow64 lacks cryptbase.dll"):
+            check_first_install(prefix)
+        (dxvk / "d3d11.dll").write_bytes(pe_file(kernel))
+        with self.assertRaisesRegex(ValueError, "Expected a DXVK build"):
+            install_dxvk(prefix, dxvk)
+
+    def test_seed_id_follows_the_windows_files_only(self):
+        prefix = self.root / "prefix"
+        (prefix / "drive_c/windows/system32").mkdir(parents=True)
+        (prefix / "drive_c/windows/system32/a.dll").write_bytes(b"1")
+        first = prefix_seed_id(prefix)
+        (prefix / "system.reg").write_bytes(b"other time stamps")
+        self.assertEqual(prefix_seed_id(prefix), first)
+        (prefix / "drive_c/windows/system32/b.dll").write_bytes(b"1")
+        self.assertNotEqual(prefix_seed_id(prefix), first)
 
     def test_write_app_zip_preserves_top_level_title_id_and_exec_bits(self):
         app = self.root / "staged"

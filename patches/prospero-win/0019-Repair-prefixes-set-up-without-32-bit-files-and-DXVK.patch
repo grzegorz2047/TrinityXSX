@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@localhost>
+Date: Fri, 1 Jan 2027 00:46:00 +0100
+Subject: [PATCH] Repair prefixes set up without 32-bit files and DXVK
+
+---
+ native/wine64_main.c | 51 +++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 43 insertions(+), 8 deletions(-)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index ccf037e..e2559d8 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -27,6 +27,7 @@
+ #include "ps5log/ps5log.h"
+ #include "pw_diagnostics.h"
+ #include "pw_page_tables.h"
++#include "trinityxsx_seed_repair.h"
+ #undef PS5LOG_LOG
+ #define PS5LOG_LOG(...) pw_diagnostics_log(__VA_ARGS__)
+ #ifndef PW_BUILD_ID
+@@ -1349,7 +1350,9 @@ static int trinityxsx_copy_ucl_tree(const char *src_dir, const char *dst_dir, in
+ /* Copy what is missing from src_dir to dst_dir, keeping every file that is already there (the
+  * user's saves and settings). Folders get mode 0777 so that eboot.bin, which runs as the sandbox
+  * user before Lapy, may write in them on later starts. runtime-stamp.txt is left to the runtime
+- * sync, which decides from it whether the UCL binaries are current. */
++ * sync, which decides from it whether the UCL binaries are current. One file that exists is
++ * replaced: a DLL Wine built where the seed has a native one (DXVK), without which PC games fall
++ * back to Wine's Direct3D on an OpenGL that is not there. */
+ static int trinityxsx_fill_missing_tree(const char *src_dir, const char *dst_dir, unsigned *copied)
+ {
+     if (mkdir(dst_dir, 0777) != 0 && errno != EEXIST) return -1;
+@@ -1360,7 +1363,8 @@ static int trinityxsx_fill_missing_tree(const char *src_dir, const char *dst_dir
+     struct dirent *ent;
+     while ((ent = readdir(dir)) != NULL) {
+         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+-        if (strcmp(ent->d_name, "runtime-stamp.txt") == 0) continue;
++        if (strcmp(ent->d_name, "runtime-stamp.txt") == 0 ||
++            strcmp(ent->d_name, ".trinityxsx-seed-id") == 0) continue;
+         char from[PATH_MAX], to[PATH_MAX];
+         if (snprintf(from, sizeof(from), "%s/%s", src_dir, ent->d_name) >= (int)sizeof(from) ||
+             snprintf(to, sizeof(to), "%s/%s", dst_dir, ent->d_name) >= (int)sizeof(to)) {
+@@ -1378,7 +1382,10 @@ static int trinityxsx_fill_missing_tree(const char *src_dir, const char *dst_dir
+                 rc = -1;
+                 break;
+             }
+-        } else if (S_ISREG(st.st_mode) && lstat(to, &have) != 0) {
++        } else if (S_ISREG(st.st_mode) &&
++                   (lstat(to, &have) != 0 || (S_ISREG(have.st_mode) && have.st_size != st.st_size &&
++                                              trinityxsx_wine_builtin(from) == 0 &&
++                                              trinityxsx_wine_builtin(to) == 1))) {
+             if (trinityxsx_copy_file_atomic(from, to) != 0) {
+                 int err = errno;
+                 PS5LOG_LOG("PW_WINE64 seed_repair copy failed %s errno=%d", to, err);
+@@ -1396,18 +1403,21 @@ static int trinityxsx_fill_missing_tree(const char *src_dir, const char *dst_dir
+ }
+ 
+ #define TRINITYXSX_SEED_COMPLETE "/prefix/.trinityxsx-seed-complete"
++#define TRINITYXSX_SEED_ID "/data-seed/prefix/.trinityxsx-seed-id"
+ 
+ /* Finish a first-time setup that eboot.bin could not: as the sandbox user it may be refused
+  * (EPERM / EACCES on folders or files the system owns, for example after a ProsperoStore install)
+  * or interrupted, and then hands over to the runner instead of going home. Elevated, the runner
+  * copies the missing parts of the seed's prefix/ and profiles/ and marks the prefix complete, so a
+- * later start skips the walk. */
++ * later start skips the walk. The mark holds the seed's id: a package whose seed has files that an
++ * earlier one lacked (up to v0.3.1: cryptbase.dll, all 32-bit DLLs, DXVK and the 32-bit registry)
++ * repairs the prefix once more. */
+ static void trinityxsx_complete_seed_elevated(const char *root)
+ {
+     char marker[PATH_MAX], seed[PATH_MAX], dst[PATH_MAX];
+     if (snprintf(marker, sizeof(marker), "%s" TRINITYXSX_SEED_COMPLETE, root) >= (int)sizeof(marker)) return;
+     struct stat st;
+-    if (lstat(marker, &st) == 0) return;
++    const int marked = lstat(marker, &st) == 0;
+     const char *seed_root = NULL;
+     for (size_t i = 0; i < sizeof(runtime_roots) / sizeof(runtime_roots[0]); i++) {
+         if (snprintf(seed, sizeof(seed), "%s/data-seed/profiles/profiles.lst", runtime_roots[i]) < (int)sizeof(seed) &&
+@@ -1416,6 +1426,15 @@ static void trinityxsx_complete_seed_elevated(const char *root)
+             break;
+         }
+     }
++    char seed_id[128] = "", done_id[128] = "";
++    size_t seed_id_length = 0, done_id_length = 0;
++    if (seed_root && (snprintf(seed, sizeof(seed), "%s" TRINITYXSX_SEED_ID, seed_root) >= (int)sizeof(seed) ||
++                      trinityxsx_read_stamp(seed, seed_id, sizeof(seed_id), &seed_id_length) != 0))
++        seed_id_length = 0;
++    /* a seed that cannot be read, or has no id, has nothing new to offer */
++    if (marked && (!seed_id_length ||
++                   (trinityxsx_read_stamp(marker, done_id, sizeof(done_id), &done_id_length) == 0 &&
++                    done_id_length == seed_id_length && !memcmp(done_id, seed_id, seed_id_length)))) return;
+     if (!seed_root) {
+         trinityxsx_startup("seed-repair-elevated", 4, errno);
+         PS5LOG_LOG("PW_WINE64 seed_repair status=seed-unreadable uid=%ld", (long)getuid());
+@@ -1443,10 +1462,26 @@ static void trinityxsx_complete_seed_elevated(const char *root)
+             return;
+         }
+     }
+-    int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0666);
+-    if (fd >= 0) close(fd);
++    char registry[PATH_MAX], backup[PATH_MAX];
++    int keys = -1;
++    if (snprintf(seed, sizeof(seed), "%s/data-seed/prefix/system.reg", seed_root) < (int)sizeof(seed) &&
++        snprintf(registry, sizeof(registry), "%s/prefix/system.reg", root) < (int)sizeof(registry) &&
++        snprintf(backup, sizeof(backup), "%s/prefix/system.reg.before-repair", root) < (int)sizeof(backup)) {
++        keys = trinityxsx_repair_registry(seed, registry, backup);
++        if (keys > 0) (void)chmod(registry, 0666);
++    }
++    if (keys < 0) {
++        /* the library and 64-bit games run without these keys: log it, and try again next time */
++        int err = errno;
++        trinityxsx_startup("seed-repair-registry", 1, err);
++        PS5LOG_LOG("PW_WINE64 seed_repair status=registry-failed errno=%d copied=%u", err, copied);
++        return;
++    }
++    if (trinityxsx_write_whole(marker, seed_id, seed_id_length) != 0)
++        PS5LOG_LOG("PW_WINE64 seed_repair marker errno=%d", errno);
+     trinityxsx_startup("seed-repair-elevated", 0, (int)copied);
+-    PS5LOG_LOG("PW_WINE64 seed_repair status=complete copied=%u uid=%ld", copied, (long)getuid());
++    PS5LOG_LOG("PW_WINE64 seed_repair status=complete copied=%u registry_keys=%d uid=%ld", copied, keys,
++               (long)getuid());
+ }
+ 
+ /* Refresh prefix/drive_c/UCL runtime binaries after Lapy elevates this process
