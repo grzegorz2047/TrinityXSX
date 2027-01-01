@@ -27,7 +27,7 @@ def make_repo(root: Path, version: str = "0.2.21", cv: str = "01.002.021") -> No
     )
     (root / "sce_sys" / "icon0.png").write_bytes(PNG_512)
     (root / "library").mkdir()
-    (root / "library" / "library.rs").write_text(
+    (root / "library" / "mod.rs").write_text(
         f'pub const TRINITYXSX_VERSION: &str = "v{version}";\n',
         encoding="utf-8",
     )
@@ -66,10 +66,10 @@ class ReleaseGuardTests(unittest.TestCase):
             (root / "docs" / "release-notes" / "v0.2.21.md").write_text("ok\n", encoding="utf-8")
 
             # Mismatched library version refused
-            (root / "library" / "library.rs").write_text('pub const TRINITYXSX_VERSION: &str = "v0.2.20";\n')
+            (root / "library" / "mod.rs").write_text('pub const TRINITYXSX_VERSION: &str = "v0.2.20";\n')
             with self.assertRaises(rg.Refused):
                 rg.check_repo(root, "0.2.21")
-            (root / "library" / "library.rs").write_text('pub const TRINITYXSX_VERSION: &str = "v0.2.21";\n')
+            (root / "library" / "mod.rs").write_text('pub const TRINITYXSX_VERSION: &str = "v0.2.21";\n')
 
             # Mismatched param.json contentVersion refused
             (root / "sce_sys" / "param.json").write_text(

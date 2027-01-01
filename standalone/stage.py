@@ -5,6 +5,7 @@ import argparse
 from hashlib import file_digest, sha256
 import json
 from pathlib import Path
+import re
 import shutil
 from tempfile import TemporaryDirectory
 import tomllib
@@ -187,10 +188,23 @@ def vkd3d_cache_folder(profile: bytes) -> str | None:
     return None
 
 
+def library_version() -> str:
+    source = (ROOT / "library" / "mod.rs").read_text(encoding="utf-8")
+    found = re.search(r'pub const TRINITYXSX_VERSION: &str = "([^"]+)";', source)
+    if not found:
+        raise ValueError("library/mod.rs has no TRINITYXSX_VERSION")
+    return found.group(1)
+
+
 def read_library_executable(binary: Path) -> bytes:
     code = binary.read_bytes()
     if not code.startswith(b"MZ") or b"TrinityXSX: library window opened" not in code:
         raise ValueError("Expected an UCL release executable containing the TrinityXSX library")
+    # UCL carries an older copy of library/; the runner reports a failed start on every quick exit
+    # when the library does not leave this flag.
+    for text in ("library-window.flag", library_version()):
+        if text.encode() not in code:
+            raise ValueError(f"The library was not built from this repository's library/: {text!r} is missing")
     return code
 
 

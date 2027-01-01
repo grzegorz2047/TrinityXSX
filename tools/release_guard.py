@@ -117,7 +117,7 @@ def check_repo(root: Path, version: str) -> None:
         raise Refused(f"{icon_path.as_posix()}: missing")
     _check_png_512(icon_path.read_bytes(), icon_path.as_posix())
 
-    lib_path = root / "library" / "library.rs"
+    lib_path = root / "library" / "mod.rs"
     if not lib_path.is_file():
         raise Refused(f"{lib_path.as_posix()}: missing")
     lib_text = lib_path.read_text(encoding="utf-8")

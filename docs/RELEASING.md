@@ -10,7 +10,7 @@ TrinityXSX uses a **draft-first release flow** (adapted from `TrinityX360`): rel
    git checkout -b release/0.2.21
    ```
 2. **Bump version metadata in one commit:**
-   - `library/library.rs`: update `TRINITYXSX_VERSION` to `"v0.2.21"`.
+   - `library/mod.rs`: update `TRINITYXSX_VERSION` to `"v0.2.21"`.
    - `sce_sys/param.json`: update `contentVersion` to `"01.002.021"` (`NN.NNN.NNN`, matching `tools/release_guard.py content-version --version 0.2.21`).
    - `docs/release-notes/v0.2.21.md`: write the release notes for this version. Use explicit verification tags where helpful:
      - `[console]` — confirmed on a PS5.

@@ -17,7 +17,8 @@ from .native.build_prefix_seed import (
 )
 from .native.prefix_check import DXVK_DLLS, PeModule, check_first_install, missing_modules
 from .stage import (
-    RUNNER_EXECUTABLE, RUNTIME_FILES, prefix_seed_id, profile_text, stage, vkd3d_cache_folder,
+    RUNNER_EXECUTABLE, RUNTIME_FILES, library_version, prefix_seed_id, profile_text, read_library_executable, stage,
+    vkd3d_cache_folder,
 )
 
 
@@ -168,7 +169,12 @@ class StandaloneTests(unittest.TestCase):
             stage(self.game, runtime, output, runner, seed)
 
         library = self.root / "ucl-library.exe"
-        library.write_bytes(b"MZ TrinityXSX: library window opened")
+        built = b"MZ TrinityXSX: library window opened library-window.flag " + library_version().encode()
+        for foreign in (b"MZ TrinityXSX: library window opened", built.replace(library_version().encode(), b"v0.2.21")):
+            library.write_bytes(foreign)
+            with self.assertRaisesRegex(ValueError, "not built from this repository"):
+                read_library_executable(library)
+        library.write_bytes(built)
         launcher = self.root / "launcher.bin"
         launcher.write_bytes(b"\x7fELF native launcher fixture")
         library_output = self.root / "library/PPSA83601"
@@ -189,7 +195,7 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(len(stamp1), 64)
         self.assertFalse((runner / RUNNER_EXECUTABLE).exists())
 
-        library.write_bytes(b"MZ TrinityXSX: library window opened v2")
+        library.write_bytes(built + b" v2")
         library_output_v2 = self.root / "library_v2/PPSA83601"
         stage(None, runtime, library_output_v2, runner, seed, library_exe=library, launcher=launcher)
         stamp2 = (library_output_v2 / "prefix/drive_c/UCL/runtime-stamp.txt").read_text(encoding="ascii").strip()
