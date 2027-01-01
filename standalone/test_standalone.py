@@ -260,7 +260,13 @@ class StandaloneTests(unittest.TestCase):
         (prefix / "system.reg").write_bytes(
             b"WINE REGISTRY Version 2\n\n"
             b"[Software\\\\Classes\\\\Wow6432Node\\\\CLSID\\\\{BCDE0395-E52F-467C-8E3D-C4579291692E}] 1\n")
+        # 32-bit Wine's stand-ins for its 16-bit modules are no PE files
+        (syswow64 / "ole2.dll").write_bytes(b"MZ" + bytes(0x3A) + struct.pack("<I", 0x80) + bytes(0x40) + b"NE" + bytes(60))
         check_first_install(prefix)
+        (syswow64 / "broken.dll").write_bytes(b"MZ" + bytes(200))
+        with self.assertRaisesRegex(ValueError, "broken.dll: not a PE file"):
+            check_first_install(prefix)
+        (syswow64 / "broken.dll").unlink()
         (syswow64 / "cryptbase.dll").unlink()
         with self.assertRaisesRegex(ValueError, "syswow64 lacks cryptbase.dll"):
             check_first_install(prefix)

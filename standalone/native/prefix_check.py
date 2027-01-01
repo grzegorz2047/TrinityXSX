@@ -74,6 +74,14 @@ class PeModule:
         return names
 
 
+def is_16bit(data: bytes) -> bool:
+    """A Windows 3.x module. 32-bit Wine puts a stand-in for each of its own in syswow64."""
+    if data[:2] != b"MZ" or len(data) < 0x40:
+        return False
+    header = struct.unpack_from("<I", data, 0x3C)[0]
+    return data[header:header + 2] == b"NE"
+
+
 def is_wine_builtin(data: bytes) -> bool:
     return data[0x40:].startswith((b"Wine builtin DLL", b"Wine placeholder DLL"))
 
@@ -85,7 +93,13 @@ def missing_modules(folder: Path) -> dict[str, list[str]]:
     for name, entry in sorted(present.items()):
         if not name.endswith(".dll"):
             continue
-        module = PeModule(entry.read_bytes())
+        data = entry.read_bytes()
+        if is_16bit(data):
+            continue
+        try:
+            module = PeModule(data)
+        except ValueError as error:
+            raise ValueError(f"{name}: {error}") from error
         for needed in module.imports() | module.forwards():
             if needed in present or needed in NOT_SHIPPED or needed.startswith(("api-", "ext-")):
                 continue
