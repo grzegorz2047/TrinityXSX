@@ -65,11 +65,14 @@ def overlay_prospero_pe_modules(prefix: Path, release_zip: Path) -> None:
 
     The host's Wine is older: modules that Wine added since (cryptbase.dll, ...) must be added, not
     only replaced. Drivers and theme files belong in other folders and stay as the host made them.
+    32-bit modules that only the host has are removed: with its older winegstreamer.dll a game
+    crashes as soon as a video codec loads it, and without it the codec is just left out.
     """
     sys32 = prefix / "drive_c/windows/system32"
     syswow64 = prefix / "drive_c/windows/syswow64"
     sys32.mkdir(parents=True, exist_ok=True)
     syswow64.mkdir(parents=True, exist_ok=True)
+    packaged_32bit = set()
     with ZipFile(release_zip) as archive:
         wow_member = "PPSA99995/win/wine/lib/wine/x86_64-windows/wowprospero.dll"
         with archive.open(wow_member) as src, (sys32 / "wowprospero.dll").open("wb") as dst:
@@ -85,12 +88,17 @@ def overlay_prospero_pe_modules(prefix: Path, release_zip: Path) -> None:
                     target = sys32 / filename
                 elif arch == "i386-windows":
                     target = syswow64 / filename
+                    packaged_32bit.add(filename.lower())
                 else:
                     continue
                 if target.suffix.lower() in (".sys", ".msstyles") and not target.exists():
                     continue
                 with archive.open(entry) as src, target.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
+    for entry in list(syswow64.iterdir()):
+        if entry.is_file() and entry.name.lower() not in packaged_32bit:
+            if entry.read_bytes()[0x40:0x50] == b"Wine builtin DLL":
+                entry.unlink()
 
 
 def install_dxvk(prefix: Path, dxvk: Path) -> None:

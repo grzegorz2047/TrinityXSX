@@ -241,6 +241,12 @@ class StandaloneTests(unittest.TestCase):
         (sys32 / "kernel32.dll").write_bytes(b"older")
         (sys32 / "advapi32.dll").write_bytes(pe_file(advapi))
         (prefix / "system.reg").write_bytes(b"WINE REGISTRY Version 2\n")
+        # and modules that the package does not have: Wine's own, another maker's, a 16-bit stand-in
+        syswow64.mkdir()
+        (syswow64 / "winegstreamer.dll").write_bytes(pe_file(kernel, is_64bit=False))
+        (syswow64 / "other.dll").write_bytes(pe_file(kernel, is_64bit=False, builtin=False))
+        (syswow64 / "ole2.dll").write_bytes(
+            b"MZ" + bytes(0x3A) + struct.pack("<I", 0x80) + b"Wine placeholder DLL".ljust(0x40, b"\0") + b"NE" + bytes(60))
         self.assertEqual(missing_modules_without_kernel(sys32), {"cryptbase.dll": ["advapi32.dll"]})
 
         overlay_prospero_pe_modules(prefix, release)
@@ -248,6 +254,9 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(missing_modules(syswow64), {})
         self.assertFalse(PeModule((syswow64 / "kernel32.dll").read_bytes()).is_64bit)
         self.assertFalse((sys32 / "mountmgr.sys").exists())
+        self.assertFalse((syswow64 / "winegstreamer.dll").exists())
+        self.assertTrue((syswow64 / "other.dll").exists())
+        self.assertTrue((syswow64 / "ole2.dll").exists())
         self.assertFalse((sys32 / "ntdll.so").exists())
         with self.assertRaisesRegex(ValueError, "d3d11.dll is not DXVK.*lacks the 32-bit classes"):
             check_first_install(prefix)
@@ -260,8 +269,6 @@ class StandaloneTests(unittest.TestCase):
         (prefix / "system.reg").write_bytes(
             b"WINE REGISTRY Version 2\n\n"
             b"[Software\\\\Classes\\\\Wow6432Node\\\\CLSID\\\\{BCDE0395-E52F-467C-8E3D-C4579291692E}] 1\n")
-        # 32-bit Wine's stand-ins for its 16-bit modules are no PE files
-        (syswow64 / "ole2.dll").write_bytes(b"MZ" + bytes(0x3A) + struct.pack("<I", 0x80) + bytes(0x40) + b"NE" + bytes(60))
         check_first_install(prefix)
         (syswow64 / "broken.dll").write_bytes(b"MZ" + bytes(200))
         with self.assertRaisesRegex(ValueError, "broken.dll: not a PE file"):
