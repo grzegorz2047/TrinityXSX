@@ -1,0 +1,89 @@
+name: PS5 IDE · UCL for Wine
+
+on:
+  workflow_dispatch:
+    inputs:
+      ucl_sha:
+        description: Full 40-digit commit SHA from grzegorz2047/ucl
+        required: true
+        type: string
+      mode:
+        description: Windows x64 UCL task
+        required: true
+        type: choice
+        default: check
+        options: [check, test, release]
+      shard:
+        description: Unit test shard for test mode
+        required: true
+        type: choice
+        default: t-d3d12x-vram
+        options:
+          - t-core-host
+          - t-d3d12x-sparse
+          - t-d3d12x-vram
+          - t-d3d12x-real
+          - t-d3d12x-bind-pso
+          - t-d3d12x-misc
+          - t-recomp
+          - t-dxil
+
+permissions:
+  contents: read
+
+jobs:
+  ucl:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      UCL_SHA: ${{ inputs.ucl_sha }}
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Validate the requested commit
+        shell: pwsh
+        run: |
+          if ($env:UCL_SHA -cnotmatch '\A[0-9a-fA-F]{40}\z') {
+            throw 'Enter the complete 40-digit UCL commit SHA.'
+          }
+
+      - name: Check out the IDE helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: trinity
+          persist-credentials: false
+
+      - name: Check out UCL separately with its branch and tag history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: grzegorz2047/ucl
+          ref: ${{ inputs.ucl_sha }}
+          path: ucl
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require a commit reachable from a UCL branch or tag
+        shell: pwsh
+        run: |
+          $refs = git -C ucl for-each-ref --contains=HEAD --format='%(refname)' refs/remotes/origin refs/tags
+          if ($LASTEXITCODE -ne 0 -or !$refs) { throw 'Commit outside the UCL branch and tag history.' }
+
+      - name: Run the selected UCL task
+        id: build
+        working-directory: trinity
+        shell: pwsh
+        env:
+          MODE: ${{ inputs.mode }}
+          SHARD: ${{ inputs.shard }}
+        run: >-
+          python -B -X utf8 tools/ps5_ide.py --ucl ../ucl --output "$env:RUNNER_TEMP/ucl-artifacts"
+          --ci --expected-sha $env:UCL_SHA $env:MODE --shard $env:SHARD
+
+      - name: Save IDE results
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ucl-${{ inputs.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ucl-artifacts/
+          if-no-files-found: error
+          retention-days: 3
