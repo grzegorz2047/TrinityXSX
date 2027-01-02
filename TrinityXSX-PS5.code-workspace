@@ -1,0 +1,356 @@
+{
+  "folders": [
+    {
+      "name": "TrinityXSX",
+      "path": "."
+    },
+    {
+      "name": "UCL",
+      "path": "../ucl"
+    }
+  ],
+  "settings": {
+    "window.title": "TrinityXSX • PS5 | ${activeEditorShort}${separator}${remoteName}",
+    "files.watcherExclude": {
+      "**/.work/**": true,
+      "**/target/**": true,
+      "**/analysis/**": true,
+      "**/games/**": true,
+      "**/xcl/**": true,
+      "**/vkd3d-proton/**": true,
+      "**/dist/**": true,
+      "**/ps5-logs/**": true,
+      "**/spirv-dump/**": true,
+      "**/TrinityX360/**": true,
+      "**/AnyPS5/**": true,
+      "**/.git/objects/**": true,
+      "**/.git/subtree-cache/**": true
+    },
+    "search.exclude": {
+      "**/.work/**": true,
+      "**/target/**": true,
+      "**/analysis/**": true,
+      "**/games/**": true,
+      "**/xcl/**": true,
+      "**/vkd3d-proton/**": true,
+      "**/dist/**": true,
+      "**/ps5-logs/**": true,
+      "**/spirv-dump/**": true,
+      "**/TrinityX360/**": true,
+      "**/AnyPS5/**": true
+    },
+    "git.autofetch": false,
+    "rust-analyzer.checkOnSave": false,
+    "rust-analyzer.cargo.buildScripts.enable": false,
+    "rust-analyzer.cargo.allTargets": false,
+    "rust-analyzer.procMacro.enable": false,
+    "rust-analyzer.numThreads": 1,
+    "rust-analyzer.cargo.targetDir": "${workspaceFolder:TrinityXSX}/.work/ps5-ide/analysis",
+    "C_Cpp.intelliSenseCacheSize": 128,
+    "C_Cpp.workspaceParsingPriority": "low",
+    "C_Cpp.default.browse.path": [
+      "${workspaceFolder:TrinityXSX}/standalone/native"
+    ],
+    "C_Cpp.default.compileCommands": [
+      "${workspaceFolder:TrinityXSX}/.work/ps5-ide/compile_commands.json"
+    ],
+    "python.analysis.indexing": false,
+    "task.allowAutomaticTasks": "off"
+  },
+  "extensions": {
+    "recommendations": [
+      "ms-vscode-remote.remote-ssh",
+      "rust-lang.rust-analyzer",
+      "ms-vscode.cpptools",
+      "ms-python.python"
+    ]
+  },
+  "tasks": {
+    "version": "2.0.0",
+    "options": { "cwd": "${workspaceFolder:TrinityXSX}" },
+    "presentation": {
+      "reveal": "always",
+      "panel": "shared",
+      "clear": true
+    },
+    "tasks": [
+      {
+        "label": "PS5 · Diagnostyka środowiska",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ps5_ide.py", "--ucl", "${workspaceFolder:UCL}", "doctor"],
+        "problemMatcher": []
+      },
+      {
+        "label": "PS5 · Lekkie testy offline",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ps5_ide.py", "offline"],
+        "problemMatcher": [],
+        "group": {
+          "kind": "build",
+          "isDefault": true
+        }
+      },
+      {
+        "label": "PS5 · Launcher C (tylko pliki obiektowe)",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ps5_ide.py", "native"],
+        "problemMatcher": "$gcc"
+      },
+      {
+        "label": "PS5 · Odczytaj raport z dysku",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ide_results.py", "${input:report}"],
+        "problemMatcher": []
+      },
+      {
+        "label": "PS5 · Zweryfikuj wyniki lokalne",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ps5_ide.py", "verify", "--output", "${input:folder}"],
+        "problemMatcher": []
+      },
+      {
+        "label": "UCL · Kolejka · Sprawdź bibliotekę",
+        "type": "process",
+        "command": "python",
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ide_queue.py", "check", "--ucl", "${workspaceFolder:UCL}", "--agent", "vscode"],
+        "problemMatcher": []
+      },
+      {
+        "label": "UCL · Kolejka · Testuj grupę",
+        "type": "process",
+        "command": "python",
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ide_queue.py", "test", "--ucl", "${workspaceFolder:UCL}", "--agent", "vscode", "--shard", "${input:shard}", "--filter", "${input:filter}"],
+        "problemMatcher": []
+      },
+      {
+        "label": "UCL · Kolejka · Stan",
+        "type": "process",
+        "command": "python",
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ide_queue.py", "status"],
+        "problemMatcher": []
+      },
+      {
+        "label": "UCL · Sprawdź bibliotekę",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ps5_ide.py", "--ucl", "${workspaceFolder:UCL}", "check"],
+        "problemMatcher": {
+          "owner": "ucl",
+          "fileLocation": [
+            "relative",
+            "${workspaceFolder:UCL}"
+          ],
+          "pattern": {
+            "regexp": "^(.+?):(\\d+):(\\d+): (error|warning)(?:\\[[^\\]]+\\])?: (.*)$",
+            "file": 1,
+            "line": 2,
+            "column": 3,
+            "severity": 4,
+            "message": 5
+          }
+        }
+      },
+      {
+        "label": "UCL · Testuj jedną grupę",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ps5_ide.py", "--ucl", "${workspaceFolder:UCL}", "test", "--shard", "${input:shard}", "--filter", "${input:filter}"],
+        "problemMatcher": {
+          "owner": "ucl",
+          "fileLocation": [
+            "relative",
+            "${workspaceFolder:UCL}"
+          ],
+          "pattern": {
+            "regexp": "^(.+?):(\\d+):(\\d+): (error|warning)(?:\\[[^\\]]+\\])?: (.*)$",
+            "file": 1,
+            "line": 2,
+            "column": 3,
+            "severity": 4,
+            "message": 5
+          }
+        }
+      },
+      {
+        "label": "UCL · Debug (Windows x64)",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ps5_ide.py", "--ucl", "${workspaceFolder:UCL}", "debug"],
+        "problemMatcher": {
+          "owner": "ucl",
+          "fileLocation": [
+            "relative",
+            "${workspaceFolder:UCL}"
+          ],
+          "pattern": {
+            "regexp": "^(.+?):(\\d+):(\\d+): (error|warning)(?:\\[[^\\]]+\\])?: (.*)$",
+            "file": 1,
+            "line": 2,
+            "column": 3,
+            "severity": 4,
+            "message": 5
+          }
+        }
+      },
+      {
+        "label": "UCL · Release (Windows x64)",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ps5_ide.py", "--ucl", "${workspaceFolder:UCL}", "release"],
+        "problemMatcher": {
+          "owner": "ucl",
+          "fileLocation": [
+            "relative",
+            "${workspaceFolder:UCL}"
+          ],
+          "pattern": {
+            "regexp": "^(.+?):(\\d+):(\\d+): (error|warning)(?:\\[[^\\]]+\\])?: (.*)$",
+            "file": 1,
+            "line": 2,
+            "column": 3,
+            "severity": 4,
+            "message": 5
+          }
+        }
+      },
+      {
+        "label": "Actions · Podgląd lokalny",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ide_cloud.py", "--ucl", "${workspaceFolder:UCL}", "--mode", "${input:mode}", "--shard", "${input:shard}"],
+        "problemMatcher": []
+      },
+      {
+        "label": "Actions · Zleć kompilację lub test na GitHub",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ide_cloud.py", "--ucl", "${workspaceFolder:UCL}", "--mode", "${input:mode}", "--shard", "${input:shard}", "--submit"],
+        "problemMatcher": []
+      },
+      {
+        "label": "Actions · Pokaż ostatnie zadania",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ide_cloud.py", "--list"],
+        "problemMatcher": []
+      },
+      {
+        "label": "Actions · Zweryfikuj pobrany wynik i SHA",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/ps5_ide.py", "verify", "--output", "${input:folder}", "--expected-sha", "${input:sha}"],
+        "problemMatcher": []
+      },
+      {
+        "label": "PS5 · Spakuj IDE dla drugiego komputera",
+        "type": "process",
+        "command": "python",
+        "linux": { "command": "python3" },
+        "osx": { "command": "python3" },
+        "args": ["-B", "-X", "utf8", "${workspaceFolder:TrinityXSX}/tools/pack_ps5_ide.py"],
+        "problemMatcher": []
+      }
+    ],
+    "inputs": [
+      {
+        "id": "shard",
+        "type": "pickString",
+        "description": "Grupa testów UCL",
+        "options": [
+          "t-core-host",
+          "t-d3d12x-sparse",
+          "t-d3d12x-vram",
+          "t-d3d12x-real",
+          "t-d3d12x-bind-pso",
+          "t-d3d12x-misc",
+          "t-recomp",
+          "t-dxil"
+        ],
+        "default": "t-d3d12x-vram"
+      },
+      {
+        "id": "mode",
+        "type": "pickString",
+        "description": "Zadanie Windows x64",
+        "options": [
+          "check",
+          "test",
+          "release"
+        ],
+        "default": "check"
+      },
+      {
+        "id": "filter",
+        "type": "promptString",
+        "description": "Fragment nazwy testu Rust (puste pole uruchamia całą grupę)"
+      },
+      {
+        "id": "report",
+        "type": "promptString",
+        "description": "Ścieżka do lokalnego raportu JSON lub katalogu wyników"
+      },
+      {
+        "id": "folder",
+        "type": "promptString",
+        "description": "Katalog z manifest.json oraz plikami zadania"
+      },
+      {
+        "id": "sha",
+        "type": "promptString",
+        "description": "Pełny SHA UCL zleconego zadania (40 znaków)"
+      }
+    ]
+  },
+  "launch": {
+    "configurations": [
+      {
+        "name": "UCL · Pomoc CLI na Windows (F5)",
+        "type": "cppvsdbg",
+        "request": "launch",
+        "program": "${workspaceFolder:TrinityXSX}/.work/ps5-ide/target/x86_64-pc-windows-msvc/debug/ucl.exe",
+        "args": ["--help"],
+        "cwd": "${workspaceFolder:UCL}",
+        "console": "internalConsole",
+        "stopAtEntry": true,
+        "preLaunchTask": "UCL · Debug (Windows x64)"
+      },
+      {
+        "name": "UCL · Dołącz do procesu Windows",
+        "type": "cppvsdbg",
+        "request": "attach",
+        "processId": "${command:pickProcess}"
+      }
+    ]
+  }
+}

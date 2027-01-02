@@ -24,6 +24,20 @@ def content_version() -> str:
 APP_STUBS = ("libkernel.so", "libSceLibcInternal.so", "libSceSystemService.so")
 
 
+def compile_flags(include: Path) -> tuple[str, ...]:
+    """The C flags of the launcher build, also used by the editor's object-only check."""
+    return (
+        "-target", "x86_64-sie-ps5",
+        "-fvisibility-nodllstorageclass=default",
+        "-isystem", str(include),
+        "-fno-stack-protector",
+        "-fno-plt",
+        "-femulated-tls",
+        "-O2", "-Wall", "-Wextra", "-Werror",
+        "-ffunction-sections", "-fdata-sections",
+    )
+
+
 def build_launcher(
     sdk: Path,
     llvm_bin: Path,
@@ -48,16 +62,7 @@ def build_launcher(
         if not required.exists():
             raise FileNotFoundError(f"Missing build input: {required}")
 
-    flags = (
-        "-target", "x86_64-sie-ps5",
-        "-fvisibility-nodllstorageclass=default",
-        "-isystem", str(include),
-        "-fno-stack-protector",
-        "-fno-plt",
-        "-femulated-tls",
-        "-O2", "-Wall", "-Wextra", "-Werror",
-        "-ffunction-sections", "-fdata-sections",
-    )
+    flags = compile_flags(include)
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent, prefix="trinity-launcher-") as temp:
